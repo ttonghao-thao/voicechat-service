@@ -1,0 +1,73 @@
+import { fileURLToPath } from 'node:url'
+import { ZodError } from 'zod'
+import { profileSchema } from './config.mjs'
+
+const asset = name => fileURLToPath(new URL(`./portal/${name}`, import.meta.url))
+
+export function voicechatRoutes(config, monitor) {
+  return function register(app) {
+    const owner = req => req.identity.ownerId
+    const wrap = handler => (req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store')
+      try {
+        return handler(req, res)
+      } catch (error) {
+        if (error instanceof ZodError) return res.status(400).json({ error: '参数无效。' })
+        return next(error)
+      }
+    }
+    const ops = handler => wrap((req, res) => {
+      if (!config.monitor.adminOwners.has(owner(req))) return res.status(403).json({ error: '当前账户没有运维权限。' })
+      return handler(req, res)
+    })
+    const serve = name => wrap((_req, res) => {
+      if (name === 'index.html') {
+        res.set('Content-Security-Policy', "default-src 'self'; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'")
+        res.set('Referrer-Policy', 'no-referrer')
+      }
+      return res.sendFile(asset(name), { cacheControl: false })
+    })
+    app.get('/', serve('index.html'))
+    app.get('/voicechat/portal.js', serve('portal.js'))
+    app.get('/voicechat/portal.css', serve('portal.css'))
+
+    app.get('/api/voicechat/status', wrap((req, res) => res.json({
+      ready: true,
+      mode: monitor.profile(owner(req), config.defaults).mode,
+      canMonitor: config.monitor.adminOwners.has(owner(req)),
+      configured: {
+        live: true, realtime: true, llm: true,
+        weather: Boolean(config.tools.weather.baseUrl && (config.tools.weather.key || config.tools.weather.token)),
+        cuekb: Boolean(config.tools.cuekb.baseUrl && config.tools.cuekb.key && config.tools.cuekb.kbScopes.has(owner(req))),
+        tavily: Boolean(config.tools.tavily.key),
+      },
+    })))
+    app.get('/api/voicechat/profile', wrap((req, res) => res.json(monitor.profile(owner(req), config.defaults))))
+    app.put('/api/voicechat/profile', wrap((req, res) => {
+      const value = profileSchema.parse(req.body)
+      monitor.saveProfile(owner(req), value)
+      return res.json(value)
+    }))
+    app.delete('/api/voicechat/profile', wrap((req, res) => {
+      monitor.resetProfile(owner(req))
+      return res.json(config.defaults)
+    }))
+    app.get('/api/voicechat/turns', ops((req, res) => res.json(monitor.list(owner(req), req.query))))
+    app.get('/api/voicechat/turns.jsonl', ops((req, res) => {
+      const { rows, total, page, monitorDropped } = monitor.list(owner(req), req.query)
+      res.set('Content-Disposition', 'attachment; filename="voicechat-turns.jsonl"')
+      res.type('application/x-ndjson')
+      const metadata = { type: 'export', page, total, monitorDropped }
+      const lines = [metadata, ...rows.map(({ id }) => monitor.detail(owner(req), id))]
+      return res.send(`${lines.map(row => JSON.stringify(row)).join('\n')}\n`)
+    }))
+    app.get('/api/voicechat/turns/:id', ops((req, res) => {
+      const result = monitor.detail(owner(req), req.params.id)
+      return result ? res.json(result) : res.status(404).json({ error: '找不到此轮次。' })
+    }))
+    app.put('/api/voicechat/turns/:id/evaluation', ops((req, res) => {
+      const result = monitor.saveEvaluation(owner(req), req.params.id, req.body)
+      return result ? res.json(result) : res.status(404).json({ error: '找不到此轮次。' })
+    }))
+  }
+}

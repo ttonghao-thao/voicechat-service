@@ -1,0 +1,160 @@
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
+import WebSocket from 'ws'
+import { loadSophonConfig } from '../integration/config.mjs'
+import { pcmActivity } from '../integration/providers/audio.mjs'
+import { realtimeTools } from '../integration/tools/index.mjs'
+
+const [mode, file, expected, bargeFile] = process.argv.slice(2)
+if (!['live', 'realtime'].includes(mode) || !file || !['direct', 'delegation', 'function'].includes(expected)
+  || (expected === 'delegation' && mode !== 'live') || (expected === 'function' && mode !== 'realtime')) {
+  console.error('Usage: npm run probe:sophon -- live|realtime input.pcm direct|delegation|function [barge-in.pcm]')
+  process.exit(2)
+}
+
+const stats = {
+  mode, expected, stage: 'configuration', events: {}, trace: [], callCount: 0, completeTasks: 0,
+  receiptCount: 0, nonSilentFrames: 0, nonSilentAfterResult: 0, inputTranscript: false,
+}
+const timeout = AbortSignal.timeout(45_000)
+let socket
+
+try {
+  const config = loadSophonConfig()
+  const live = mode === 'live'
+  const rate = live ? config.liveSampleRate : 24000
+  const input = await readFile(file)
+  const barge = bargeFile ? await readFile(bargeFile) : null
+  if (input.length < rate / 5 || input.length > rate * 2 * 15 || input.length % 2
+    || (barge && (barge.length < rate / 5 || barge.length > rate * 2 * 5 || barge.length % 2))) {
+    throw new Error('PCM must be mono PCM16 with a 0.1–15 second first segment and optional 0.1–5 second second segment')
+  }
+  const url = new URL(live ? config.liveUrl : config.realtimeUrl)
+  if (!live) url.searchParams.set('model', config.model)
+  const key = live ? config.liveKey : config.realtimeKey
+  stats.stage = 'upgrade'
+  socket = new WebSocket(url, { headers: key ? { Authorization: `Bearer ${key}` } : {}, handshakeTimeout: 8000 })
+  const send = value => socket.send(JSON.stringify(value))
+  const ready = Promise.withResolvers()
+  const callIds = new Map()
+  const receipts = new Set()
+  const pendingResponses = new Set()
+  let sent = false
+  const start = performance.now()
+  const addTrace = (type, fields = {}) => {
+    if (stats.trace.length < 250) stats.trace.push({ type, ms: Math.round(performance.now() - start), ...fields })
+  }
+  socket.on('error', () => {})
+  socket.on('message', raw => {
+    let event
+    try { event = JSON.parse(raw.toString()) } catch { return }
+    const type = event.type
+    stats.events[type] = (stats.events[type] || 0) + 1
+    if (type === 'session.started' || type === 'session.updated') ready.resolve(true)
+    if (type === 'error') {
+      addTrace(type, { code: String(event.error?.code || 'UNKNOWN').slice(0, 80) })
+      if (stats.stage === 'session') ready.resolve(false)
+    } else if (type === 'session.delegation.created') {
+      const delegation = event.delegation
+      if (!delegation?.id || callIds.has(delegation.id)) return
+      const seq = ++stats.callCount
+      const hasTask = Boolean(delegation.task?.trim())
+      if (hasTask) stats.completeTasks++
+      callIds.set(delegation.id, seq)
+      addTrace(type, { seq, target: delegation.target, hasTask })
+      if (expected === 'delegation') {
+        const id = 'probe_' + randomUUID()
+        receipts.add(id)
+        send({ type: 'session.commentary.append', event_id: id, delegation_id: delegation.id,
+          content: hasTask ? '这是一条协议测试结果，查询结果是晴天。' : '没有收到完整查询任务，请重新说明。' })
+        addTrace('session.commentary.append', { seq })
+        sent = true
+      }
+    } else if (type === 'session.commentary.appended' && receipts.delete(event.client_event_id)) {
+      stats.receiptCount++
+      addTrace(type, { correlated: true })
+    } else if (type === 'response.function_call_arguments.done' && event.call_id && !callIds.has(event.call_id)) {
+      const seq = ++stats.callCount
+      callIds.set(event.call_id, seq)
+      const hasArguments = typeof event.arguments === 'string' && Boolean(event.arguments.trim())
+      if (hasArguments) stats.completeTasks++
+      addTrace(type, { seq, name: realtimeTools.some(tool => tool.name === event.name) ? event.name : 'unknown', hasArguments })
+      if (expected === 'function') {
+        pendingResponses.add(event.response_id)
+        send({ type: 'conversation.item.create', item: { type: 'function_call_output', id: `fco_probe_${seq}`,
+          call_id: event.call_id, output: '{"status":"ok","condition":"晴","test":true}' } })
+        addTrace('conversation.item.create', { seq })
+      }
+    } else if (type === 'response.done' && pendingResponses.delete(event.response?.id)) {
+      send({ type: 'response.create' })
+      addTrace('response.create')
+      sent = true
+    } else if (type === 'conversation.item.created' && event.item?.type === 'function_call_output'
+      && callIds.has(event.item.call_id) && !receipts.has(event.item.call_id)) {
+      stats.receiptCount++
+      receipts.add(event.item.call_id)
+      addTrace(type, { correlated: true })
+    } else if (type === 'session.input_transcript.delta' || type === 'conversation.item.input_audio_transcription.completed') {
+      stats.inputTranscript = true
+    } else if (['session.output_audio.delta', 'response.output_audio.delta', 'response.audio.delta'].includes(type)) {
+      if (pcmActivity(event.delta, rate).voiced) {
+        stats.nonSilentFrames++
+        if (sent) stats.nonSilentAfterResult++
+      }
+    } else if (['session.closed', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped', 'response.interrupted'].includes(type)) {
+      addTrace(type)
+    }
+  })
+  try {
+    await once(socket, 'open', { signal: timeout })
+  } catch (error) {
+    stats.error = error.code || error.name
+    throw error
+  }
+  stats.stage = 'session'
+  const fmt = { type: 'audio/pcm', rate }
+  const instructions = '你是语音助手。普通问题直接答；天气和外部实时查询使用已提供的查询能力。'
+  const voice = config.voice ? { voice: config.voice } : {}
+  if (live) {
+    send({ type: 'session.start', session: { model: config.model, instructions, delegation: { type: 'client' },
+      audio: { format: fmt, output: voice }, store: false } })
+  } else {
+    send({ type: 'session.update', session: { type: 'realtime', instructions, tools: realtimeTools, tool_choice: 'auto',
+      audio: { input: { format: fmt }, output: { format: fmt, ...voice } }, output_modalities: ['audio'] } })
+  }
+  const sessionDeadline = delay(12000, false, { signal: timeout, ref: false })
+  if (await Promise.race([ready.promise, sessionDeadline]) !== true) throw new Error('session not confirmed')
+  stats.stage = 'audio'
+  const stream = async buffer => {
+    const bytes = rate / 5
+    for (let offset = 0; offset < buffer.length; offset += bytes) {
+      send({ type: live ? 'session.input_audio.append' : 'input_audio_buffer.append',
+        audio: buffer.subarray(offset, offset + bytes).toString('base64') })
+      await delay(100, undefined, { signal: timeout })
+    }
+  }
+  await stream(input)
+  if (barge) {
+    await stream(Buffer.alloc(rate * 2))
+    addTrace('probe.barge_audio')
+    await stream(barge)
+  }
+  await stream(Buffer.alloc(rate * 2 * 10))
+  if (live) {
+    send({ type: 'session.close' })
+    await Promise.race([once(socket, 'close'), delay(1500)])
+  }
+  stats.stage = 'completed'
+  stats.protocolPassed = expected === 'direct'
+    ? stats.callCount === 0 && stats.nonSilentFrames > 0
+    : stats.completeTasks > 0 && stats.receiptCount > 0 && stats.nonSilentAfterResult > 0
+  if (!stats.protocolPassed) process.exitCode = 1
+} catch (error) {
+  stats.error ??= error.code || error.name
+  process.exitCode = 1
+} finally {
+  socket?.close()
+  console.log(JSON.stringify(stats, null, 2))
+}

@@ -1,0 +1,153 @@
+import { resolve } from 'node:path'
+import { z } from 'zod'
+
+export const modes = ['live', 'realtime']
+export const providerKey = mode => `sophon-${mode}`
+const text = (env, name) => String(env[name] || '').trim()
+
+function required(env, name) {
+  const value = text(env, name)
+  if (!value) throw new Error(`${name} is required`)
+  return value
+}
+
+function endpoint(env, name, protocols, optional = false) {
+  const value = optional ? text(env, name) : required(env, name)
+  if (!value) return ''
+  const url = URL.parse(value)
+  if (!url || !protocols.includes(url.protocol) || url.username || url.password || url.hash || url.search) {
+    throw new Error(`${name} must be a ${protocols.join(' or ')} URL without embedded credentials or parameters`)
+  }
+  return url.href.replace(/\/+$/, '')
+}
+
+function integer(env, name, fallback, min, max) {
+  const value = text(env, name)
+  const number = value ? Number(value) : fallback
+  if (!Number.isSafeInteger(number) || number < min || number > max) {
+    throw new Error(`${name} must be an integer from ${min} to ${max}`)
+  }
+  return number
+}
+
+function flag(env, name, fallback) {
+  const value = text(env, name).toLowerCase()
+  if (!value) return fallback
+  if (value === 'true') return true
+  if (value === 'false') return false
+  throw new Error(`${name} must be true or false`)
+}
+
+function readJson(env, name, schema, fallback) {
+  const value = text(env, name)
+  if (!value) return fallback
+  try {
+    return schema.parse(JSON.parse(value))
+  } catch {
+    throw new Error(`${name} has an invalid JSON value`)
+  }
+}
+
+export function validTimeZone(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 80) return null
+  try {
+    return new Intl.DateTimeFormat('en', { timeZone: value.trim() }).resolvedOptions().timeZone
+  } catch {
+    return null
+  }
+}
+
+const owner = z.string().regex(/^user_[A-Za-z0-9._-]{1,123}$/)
+export const profileSchema = z.strictObject({
+  mode: z.enum(modes),
+  name: z.string().trim().min(1).max(50),
+  instructions: z.string().trim().min(1).max(1600),
+  style: z.string().trim().max(160),
+  timeZone: z.string().trim().max(80).refine(value => !value || Boolean(validTimeZone(value))),
+  publicSearch: z.boolean(),
+})
+
+export function loadSophonConfig(env = process.env) {
+  return {
+    liveUrl: endpoint(env, 'SOPHON_LIVE_URL', ['wss:', 'ws:']),
+    realtimeUrl: endpoint(env, 'SOPHON_REALTIME_URL', ['wss:', 'ws:']),
+    model: required(env, 'SOPHON_MODEL'),
+    voice: text(env, 'SOPHON_VOICE'),
+    liveKey: text(env, 'SOPHON_LIVE_API_KEY') || text(env, 'SOPHON_API_KEY'),
+    realtimeKey: text(env, 'SOPHON_REALTIME_API_KEY') || text(env, 'SOPHON_API_KEY'),
+    liveSampleRate: z.union([z.literal(16000), z.literal(24000)]).parse(
+      integer(env, 'SOPHON_LIVE_PCM_RATE', 16000, 16000, 24000),
+    ),
+  }
+}
+
+export function loadAgentConfig(env = process.env) {
+  return {
+    baseUrl: endpoint(env, 'LLM_BASE_URL', ['https:', 'http:']),
+    model: required(env, 'LLM_MODEL'),
+    key: text(env, 'LLM_API_KEY'),
+    maxSteps: integer(env, 'AGENT_MAX_STEPS', 5, 1, 12),
+    maxToolCalls: integer(env, 'AGENT_MAX_TOOL_CALLS', 6, 1, 24),
+    timeoutMs: integer(env, 'AGENT_TIMEOUT_MS', 30000, 1000, 120000),
+  }
+}
+
+export function loadToolConfig(env = process.env) {
+  const kbScopes = readJson(env, 'CUEKB_OWNER_KB_IDS', z.record(owner, z.array(z.uuid()).min(1).max(50)), {})
+  return {
+    timeoutMs: integer(env, 'TOOL_TIMEOUT_MS', 8000, 100, 60000),
+    weather: {
+      baseUrl: endpoint(env, 'QWEATHER_API_BASE_URL', ['https:', 'http:'], true),
+      key: text(env, 'QWEATHER_API_KEY'),
+      token: text(env, 'QWEATHER_BEARER_TOKEN'),
+    },
+    cuekb: {
+      baseUrl: endpoint(env, 'CUEKB_API_BASE_URL', ['https:', 'http:'], true),
+      key: text(env, 'CUEKB_API_KEY'),
+      kbScopes: new Map(Object.entries(kbScopes).map(([id, values]) => [id, [...new Set(values.map(value => value.toLowerCase()))]])),
+      tokenBudget: integer(env, 'CUEKB_VOICE_TOKEN_BUDGET', 120, 32, 4096),
+    },
+    tavily: { key: text(env, 'TAVILY_API_KEY'), url: 'https://api.tavily.com/search' },
+  }
+}
+
+export function loadConfig(env = process.env) {
+  const mode = text(env, 'SOPHON_MODE') || 'live'
+  if (!modes.includes(mode)) throw new Error('SOPHON_MODE must be live or realtime')
+  const secret = required(env, 'GATEWAY_AUTH_SECRET')
+  if (secret.length < 32) throw new Error('GATEWAY_AUTH_SECRET must contain at least 32 characters')
+  const access = readJson(env, 'GATEWAY_ACCESS_KEYS', z.array(z.strictObject({
+    owner_id: owner,
+    token: z.string().trim().min(24).max(256),
+    label: z.string().max(80).optional(),
+  })).min(1).max(100), [])
+  if (!access.length) throw new Error('GATEWAY_ACCESS_KEYS must contain at least one owner credential')
+  const adminOwners = new Set(text(env, 'MONITOR_ADMIN_OWNERS').split(',').map(value => value.trim()).filter(Boolean))
+  if ([...adminOwners].some(id => !access.some(entry => entry.owner_id === id))) {
+    throw new Error('MONITOR_ADMIN_OWNERS must reference configured Gateway owners')
+  }
+  return {
+    host: text(env, 'APP_HOST') || '127.0.0.1',
+    port: integer(env, 'APP_PORT', 8080, 0, 65535),
+    stateDir: resolve(text(env, 'APP_STATE_DIR') || 'state'),
+    origins: text(env, 'APP_ALLOWED_ORIGINS').split(',').map(value => value.trim()).filter(Boolean),
+    gatewaySecret: secret,
+    accessKeys: access,
+    sophon: loadSophonConfig(env),
+    agent: loadAgentConfig(env),
+    tools: loadToolConfig(env),
+    monitor: {
+      adminOwners,
+      includeContent: flag(env, 'MONITOR_CONTENT_ENABLED', false),
+      retentionDays: integer(env, 'MONITOR_RETENTION_DAYS', 30, 1, 365),
+    },
+    defaults: {
+      mode,
+      name: '闹闹',
+      instructions: '你是闹闹，一个开朗、幽默的语音伙伴，说话简短而自信，像朋友之间的聊天。',
+      style: '自然口语，简短清晰，使用用户的语言。',
+      timeZone: '',
+      publicSearch: false,
+    },
+  }
+}

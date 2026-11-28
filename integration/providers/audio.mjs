@@ -1,0 +1,16 @@
+export function pcmActivity(audio, sampleRate) {
+  if (typeof audio !== 'string' || !sampleRate || audio.length > sampleRate * 8) return { voiced: false, durationMs: 0 }
+  const pcm = Buffer.from(audio, 'base64')
+  const samples = pcm.length >>> 1
+  let sum = 0
+  let peak = 0
+  for (let offset = 0; offset + 1 < pcm.length; offset += 4) {
+    const sample = pcm.readInt16LE(offset)
+    sum += sample * sample
+    peak = Math.max(peak, Math.abs(sample))
+  }
+  return {
+    voiced: peak >= 500 && sum / Math.max(1, Math.ceil(samples / 2)) >= 180 ** 2,
+    durationMs: samples * 1000 / sampleRate,
+  }
+}

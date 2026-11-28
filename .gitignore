@@ -1,0 +1,9 @@
+.build/
+node_modules/
+.env
+.env.*
+!.env.example
+state/
+*.log
+*.sqlite*
+.DS_Store

@@ -1,0 +1,137 @@
+# 实施计划与验收
+
+| 阶段 | 交付与验证 |
+| --- | --- |
+| P0 | 固定源码，核对 Sophon 两种协议、Gateway 装配和 BackendPort。先试真实服务，留存脱敏证据及阻塞。 |
+| P1 | 两个 Provider、Gateway Task 桥接、共享 Realtime 工具入口、Web 会话和角色配置。用原生事件形状回归连接、取消和重复投递。 |
+| P2 | ToolLoopAgent、三个业务工具、权限、取消、期限、澄清和有限上下文。运行 BackendPort conformance 和业务接口测试。 |
+| P3 | 补齐轮次、关联 ID、结果与播放证据、持久化、运维查询及评估。验证访问控制和缺失样本统计。 |
+| P4 | 固定依赖和容器，执行启动和重建检查，保存双模式测试结果，核对发布引用。 |
+
+## P0 源码基线
+
+- qwen-audio-agent `e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5`。复用 `gateway-application.mjs`、`realtime-provider-extension.mjs`、`ga-protocol.mjs`、`task-operations.mjs`、`backend-adapter-sdk.mjs` 和原 Web 语音页面。该提交已包含全双工能力和工具结果续答机制。
+- sophon-realtime `dda9d97a963e4efb407a6843c75f042c603578a3`。核对 `live/sophon_live/gateway.py` 与 `realtime.py`。Live 的 `delegation.id` 对应 commentary 的 `delegation_id`，`event_id` 对应 `client_event_id`。ACK 仅证实收到命令。Realtime 由 `conversation.item.create(function_call_output)` 和 `response.create` 推进。
+- AI SDK `6.0.339`、OpenAI-compatible provider `2.0.96`、Node `22.22.2`。
+- 旧 `voice-service-agent` 的 `fbef819` 提供 QWeather v1、Tavily 和 CueKB evidence/2.1 契约。新服务不依赖旧项目运行时。
+
+## P0 实机连通性
+
+2026-11-28，从旧项目配置模板定位唯一已知 Sophon WSS 服务。Live 与同一服务的 Realtime 路径都在 WebSocket Upgrade 前收到连接重置，HTTPS 探针也未完成 TLS 握手。两条路径均收到 0 条协议事件；没有向模型发送录音。未确认部署 commit、32B-4bit 权重、ASR 开关、委派或播报。当前项目没有可用的增强 LLM 地址及模型配置。P0 实机验收仍阻塞。
+
+同一地址经宿主 HTTPS 代理重试，两条路径均在 Upgrade 前重置。失败阶段和事件计数由探针输出。该条件无法产生实机事件夹具。
+
+## P1–P3 已执行的检查
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm test` | 15 项通过。在真实 Qwen Gateway、TaskManager、BackendPort 和 AI SDK 中接入本地协议及 Chat Completions 测试服务。覆盖原生委派/函数调用、采样率、回传、ASR 可选、去重、多轮上下文、明确取消、所有者隔离、签名证据校验与评估。 |
+| `npm run test:browser` | 1 项通过。Chrome 以测试音频设备执行 Gateway 登录、采集、会话模式切换、运维详情与评估保存。 |
+| 上游相关回归 | 171 项通过。覆盖 Provider Registry、Provider Session、Provider Behavior、Backend Adapter Conformance、原生工具续答、Gateway 握手、访问控制和应用装配。 |
+| `npm run build` | 上游 Web 生产构建通过。Vite 报告上游 Zod 注解和大 chunk 警告。 |
+| npm 依赖审计 | 生产依赖审计 0 项。完整开发依赖审计报告上游 VitePress、Electron 和 ESLint 相关的 10 项告警，含 1 项 High。容器仅安装生产依赖，Web 构建单独按上游 web workspace 锁安装。 |
+| 真实 QWeather | 北京明天预报返回 `ok`、1 个归属来源。 |
+| 真实 Tavily | 公共查询返回 `ok`、3 个来源。 |
+| 真实 CueKB | 待提供可用于本项目的服务账号、知识库范围及 voice tokenizer。已验证受控 HTTP 契约、签名复核、隔离和未命中。 |
+| 真实增强 LLM | 待提供 API 根路径和部署模型。已使用标准 Chat Completions 受控验证直接回答、工具循环、步数耗尽、空答和取消。 |
+
+上游回归命令
+
+```sh
+cd .build/qwen
+node --test server/test/realtime-provider-registry.test.mjs \
+  server/test/realtime-provider-session.test.mjs server/test/realtime-provider-behavior.test.mjs \
+  server/test/backend-adapter-conformance.test.mjs server/test/native-tool-continuation.test.mjs \
+  server/test/gateway-client-handshake.test.mjs server/test/gateway-access.test.mjs \
+  server/test/gateway-application.test.mjs
+```
+
+## 功能用例记录
+
+| ID | 能力 | 当前证据 |
+| --- | --- | --- |
+| F01 | 普通问候，零委派 | 受控无委派播放，真实判定待验收 |
+| F02 | 闲聊和打断 | 真实闲聊与打断听音待验收 |
+| F03 | TCP/UDP 复杂问答 | 原生委派输入到无工具后台回答的链路通过，真实触发待验收 |
+| F04 | 全双工架构分析 | 直接推理链路通过，真实模型回答待验收 |
+| F05 | 北京明天天气 | 真实 QWeather 查询通过，端到端语音待验收 |
+| F06 | F7005 技术参数 | CueKB 签名证据与来源投影受控通过，真实资料和语音待验收 |
+| F07 | 最新公开语音模型 | 真实 Tavily 查询通过，样本语音及事实准确性待验收 |
+| F08 | 天空为什么是蓝色 | 受控直接回答和零工具分支通过，真实模型选择待验收 |
+| F09 | 缺少天气地点 | 受控 LLM 无工具追问通过 |
+| F10 | 追问后的城市 | 同连接历史装配通过，真实模型完整多轮待验收 |
+| F11 | 追问后天 | 同连接上下文及日期适配测试通过，真实模型选择待验收 |
+| F12 | 企业知识无命中 | 受控 `not_found` 与无公网回退通过 |
+| F13 | 先检索后分析 | SDK 工具结果再推理受控通过，真实分析待验收 |
+| F14 | ASR 关闭且 task 完整 | 无转写事件时仍执行和回传，真实服务 ASR 开关待验收 |
+| F15 | ASR 关闭且 task 缺失 | 受控澄清通过，真实服务 ASR 开关待验收 |
+| F16 | Realtime 查三个工具 | 工具注册、天气原生执行、匹配后续播报事件及零 LLM 请求通过，真实三工具语音待验收 |
+| F17 | 原生 ID 重复 | Live 和 Realtime 受控去重通过 |
+| F18 | 工具超时、模型不可用 | 受控失败、期限与取消通过 |
+| F19 | 普通打断并保留旧查询 | 真实打断及恢复播报待验收 |
+| F20 | 明确取消及连接结束 | 跨账号取消拒绝、连接结束取消、迟到结果隔离均通过 |
+| F21 | 步数耗尽或空答 | 受控未完成/错误通过 |
+| F22 | 数据中夹带指令 | 公网程序边界受控通过，真实模型抗提示注入待验收 |
+| F23 | 角色与风格 | Chrome 验证角色随新会话生效 |
+| F24 | 双模式切换 | Chrome 验证保存时活跃模式保持，新会话切换 |
+| F25 | 两个 owner 并发 | 同会话名、同原生 ID 的受控并发及访问隔离通过 |
+| F26 | 重启/重建 | 本机状态重开和取消状态保留通过，容器检查见 P4 |
+| F27 | 无委派语音 | 受控 PCM 活动、无委派播放记录及静音忽略通过 |
+| F28 | 运维未授权 | 无凭据 401、非管理员 403、其他管理员跨 owner 404 通过 |
+| F29 | 企业内容外发 | 受控拒绝私有、无授权和无法与输入核对的公网查询 |
+| F30 | 后台无工具与工具回答 | 两种 SDK 分支及运维事件受控通过，真实语音待验收 |
+
+## P4 容器和实机复测
+
+在隔离 Linux ARM64 环境执行 Docker 29.10.1 和 Compose v5.8.1 构建及实跑检查。通过 `docker compose config --quiet`、`docker compose build`、`docker compose up -d --wait` 和健康检查。应用 UID 1000，未认证的运维请求返回 401。修改角色后以 `--force-recreate` 创建了新容器，角色配置与对话页面正常，`docker compose down` 正常退出。容器验证使用独立测试配置。
+
+容器部署命令见 [README](../README.md)。切流前沿用旧服务入口及其回滚配置，完成下列实机复测。
+
+```sh
+ffmpeg -i authorized.wav -ac 1 -ar 16000 -f s16le /tmp/sophon-live.pcm
+ffmpeg -i authorized.wav -ac 1 -ar 24000 -f s16le /tmp/sophon-realtime.pcm
+npm run probe:sophon -- live /tmp/sophon-live.pcm delegation
+npm run probe:sophon -- realtime /tmp/sophon-realtime.pcm function
+npm run probe:llm
+npm run probe:tools -- search_product_knowledge user_operator '{"query":"查询 F7005 技术参数"}'
+```
+
+Live PCM 采样率按部署的 `SOPHON_LIVE_PCM_RATE` 生成。Sophon 探针可选第二段 PCM 观察打断，用 `direct` 预期验证闲聊。探针记录事件形状、原生调用和匹配回执的数量、非静音输出，不保存原始音频和转写。最终播报内容需要使用授权音频、实机听音及业务真值核验。Live 的 commentary ACK 只纳入回执统计。缺少可确定的发言时间或结果归属时，运维口径保留缺失值。
+
+### 双模式 A/B
+
+| 组别 | 已执行语音样本 | 结果 |
+| --- | --- | --- |
+| Live 32B-4bit，ASR 开 | 0 | 实机握手阻塞 |
+| Live 32B-4bit，ASR 关 | 0 | 实机握手阻塞，当前无法确认 ASR 配置 |
+| Realtime 32B-4bit | 0 | 实机握手阻塞 |
+
+预计每组至少 40 条同源授权音频。当前没有委派/工具准确率、可听结果或 P50/P95 实测值。保存相同的模型版本、时区、服务配置和样本顺序，在页面按样本 ID 标注参数、语音内容和最终完成状态。按模式及 ASR 组分别导出覆盖全部分页的 JSONL，再用清单汇总受控的预期行为、失败、缺失和延迟。
+
+```sh
+npm run evaluate:ab -- /path/to/ab-manifest.json
+```
+
+清单示例
+
+```json
+{
+  "cases": [
+    {
+      "id": "weather-01",
+      "live": {"acceptableBehaviors": ["delegation"], "tools": ["get_weather"]},
+      "realtime": {"acceptableBehaviors": ["function_call"], "tools": ["get_weather"]}
+    }
+  ],
+  "runs": [
+    {
+      "name": "live-asr-on",
+      "mode": "live",
+      "asr": "on",
+      "model": "记录实际模型与量化",
+      "configuration": "记录服务版本与测试时区",
+      "exports": ["live-asr-on-page-1.jsonl"]
+    }
+  ]
+}
+```

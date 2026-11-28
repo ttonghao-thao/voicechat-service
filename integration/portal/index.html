@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sophon Voicechat</title>
+  <link rel="stylesheet" href="/voicechat/portal.css">
+  <script type="module" src="/voicechat/portal.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Sophon Voicechat</a>
+    <nav aria-label="主导航">
+      <button type="button" aria-current="page" data-page="chat">对话</button>
+      <button type="button" data-page="settings">角色与模式</button>
+      <button type="button" data-page="ops" id="ops-nav" hidden>运维</button>
+    </nav>
+    <span id="mode" class="muted"></span>
+  </header>
+  <main>
+    <section id="chat" aria-label="实时对话">
+      <iframe src="/conversation" allow="microphone; autoplay" title="Qwen 实时语音对话"></iframe>
+    </section>
+    <section id="settings" class="panel" hidden>
+      <h1>角色与模式</h1>
+      <p>保存后在对话页点击「新会话」，新设置即生效。</p>
+      <form id="profile">
+        <label>语音模式<select name="mode">
+          <option value="live">Live · 后台委派</option>
+          <option value="realtime">Realtime · 原生工具</option>
+        </select></label>
+        <label>角色名称<input name="name" required maxlength="50" autocomplete="off"></label>
+        <label>角色 instructions<textarea name="instructions" required maxlength="1600" rows="4"></textarea></label>
+        <label>语言风格<input name="style" maxlength="160"></label>
+        <label>查询时区<input name="timeZone" maxlength="80" placeholder="留空时使用浏览器时区"></label>
+        <label class="check"><input name="publicSearch" type="checkbox">允许向 Tavily 发送当前已核对的公开查询原文</label>
+        <div class="actions"><button class="primary">保存</button><button id="reset" type="button">恢复默认值</button></div>
+      </form>
+    </section>
+    <section id="ops" class="panel wide" hidden>
+      <h1>语音运行记录</h1>
+      <form id="filters">
+        <label>最近<select name="hours"><option value="24">24 小时</option><option value="168">7 天</option><option value="720">30 天</option></select></label>
+        <label>模式<select name="mode"><option value="">全部</option><option>live</option><option>realtime</option></select></label>
+        <label>工具<select name="tool"><option value="">全部</option><option>get_weather</option><option>search_product_knowledge</option><option>web_search</option></select></label>
+        <label>状态<select name="status"><option value="">全部</option><option value="observing">观测中</option><option value="observed">已观测</option><option value="success">执行成功</option><option value="error">失败</option><option value="cancelled">已取消</option><option value="disconnected">断开</option></select></label>
+        <button class="primary">查询</button>
+        <a id="export" href="/api/voicechat/turns.jsonl" download>导出本页 JSONL</a>
+      </form>
+      <dl id="summary"></dl>
+      <p id="monitor-health" role="status"></p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>时间</th><th>模式</th><th>转写</th><th>行为</th><th>工具</th><th>状态</th><th>首语音</th><th>总耗时</th><th>详情</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table></div>
+      <div class="actions"><button id="prev" type="button">上一页</button><span id="page-info"></span><button id="next" type="button">下一页</button></div>
+      <section id="detail" hidden>
+        <h2>轮次详情</h2>
+        <dl id="facts"></dl>
+        <h3>事件</h3><ol id="events"></ol>
+        <h3>评估</h3>
+        <form id="evaluation">
+          <label>样本 ID<input name="sampleId" maxlength="80"></label>
+          <label>预期行为<select name="expectedBehavior"><option value="">未标注</option><option>direct_response</option><option>delegation</option><option>function_call</option><option>no_response</option><option>interrupted</option><option>unknown</option></select></label>
+          <label>预期委派<select name="expectedDelegation"><option value="">未标注</option><option value="true">是</option><option value="false">否</option></select></label>
+          <label>预期工具<select name="expectedTools" multiple size="3"><option>get_weather</option><option>search_product_knowledge</option><option>web_search</option></select></label>
+          <label>参数准确<select name="parameterCorrect"><option value="">未标注</option><option value="true">是</option><option value="false">否</option></select></label>
+          <label>语音准确<select name="spokenCorrect"><option value="">未标注</option><option value="true">是</option><option value="false">否</option></select></label>
+          <label>端到端完成<select name="taskSuccess"><option value="">未标注</option><option value="true">是</option><option value="false">否</option></select></label>
+          <label>备注<textarea name="note" maxlength="800" rows="2"></textarea></label>
+          <button class="primary">保存评估</button>
+        </form>
+      </section>
+    </section>
+    <p id="notice" role="status" hidden></p>
+  </main>
+</body>
+</html>

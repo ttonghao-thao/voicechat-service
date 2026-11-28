@@ -1,0 +1,356 @@
+diff --git a/server/src/access/gateway-access.mjs b/server/src/access/gateway-access.mjs
+index 67f2afc..aa436c5 100644
+--- a/server/src/access/gateway-access.mjs
++++ b/server/src/access/gateway-access.mjs
+@@ -251,6 +251,7 @@ export class GatewayAccessManager {
+     personalOwnerId = 'user_personal',
+     sessionTtlMs = DEFAULT_SESSION_TTL_MS,
+     pairingTtlMs = DEFAULT_PAIRING_TTL_MS,
++    requireCredential = false,
+     now = () => Date.now(),
+   } = {}) {
+     if (!identityManager) throw new TypeError('identityManager is required')
+@@ -265,6 +266,7 @@ export class GatewayAccessManager {
+     this.sessionTtlMs = Math.max(60_000, Number(sessionTtlMs) || DEFAULT_SESSION_TTL_MS)
+     this.pairingTtlMs = Math.max(30_000, Number(pairingTtlMs) || DEFAULT_PAIRING_TTL_MS)
+     this.now = now
++    this.requireCredential = requireCredential
+     this.pairingTickets = new Map()
+   }
+
+@@ -273,7 +275,7 @@ export class GatewayAccessManager {
+   }
+
+   resolveHttp(req, res) {
+-    if (isLoopbackRequest(req)) {
++    if (!this.requireCredential && isLoopbackRequest(req)) {
+       return { ...this.identityManager.resolveHttp(req, res), access: 'local' }
+     }
+     const identity = this.resolveRemote(req)
+@@ -283,7 +285,7 @@ export class GatewayAccessManager {
+   }
+
+   resolveUpgrade(req) {
+-    if (isLoopbackRequest(req)) {
++    if (!this.requireCredential && isLoopbackRequest(req)) {
+       const identity = this.identityManager.resolveUpgrade(req)
+       return identity ? { ...identity, access: 'local' } : null
+     }
+diff --git a/server/src/app/frontend-runtime.mjs b/server/src/app/frontend-runtime.mjs
+index 3549f56..40f82c9 100644
+--- a/server/src/app/frontend-runtime.mjs
++++ b/server/src/app/frontend-runtime.mjs
+@@ -26,6 +26,7 @@ export function createFrontendRuntime({
+   realtimeFrontendFactory,
+   frontendRetrieval = null, frontendKnowledge = null,
+   spawnThinkingDescription = '',
++  createVoiceSessionExtension,
+ } = {}) {
+   const observers = new SessionObservers(sessionObservers)
+   const sessions = new Set()
+@@ -43,7 +44,7 @@ export function createFrontendRuntime({
+     frontendToolSourcesReady, observers, memoryService, sessionDigests, notesStore,
+     taskOperations, backendRuntime, backendAvailability,
+     respondAuthorization, respondInput, permissionPolicy, realtimeFrontendFactory,
+-    frontendRetrieval, frontendKnowledge, spawnThinkingDescription,
++    frontendRetrieval, frontendKnowledge, spawnThinkingDescription, createVoiceSessionExtension,
+   }
+
+   return {
+diff --git a/server/src/app/gateway-application.mjs b/server/src/app/gateway-application.mjs
+index 0f6477d..49a65c6 100644
+--- a/server/src/app/gateway-application.mjs
++++ b/server/src/app/gateway-application.mjs
+@@ -94,6 +94,8 @@ export function createGatewayApplication({
+   clientEventRouter = null,
+   clientEventDefinitions = [],
+   spawnThinkingDescription = '',
++  registerHostRoutes = null,
++  createVoiceSessionExtension = null,
+   gatewayAccess = null,
+   publicEndpoint = undefined,
+   webrtc = undefined,
+@@ -217,6 +219,7 @@ const gatewayAccessRuntime = gatewayAccess || new GatewayAccessManager({
+     onWarning: warning => logger.warn('gateway_access.persistence_warning', { warning }),
+   }),
+   personalOwnerId: config.personalOwnerId,
++  requireCredential: config.gatewayRequireCredential === true,
+ })
+ // 麦克风抢占控制面：外部宿主（输入法、平台应用）需要录音时通过
+ // /api/input/suspend 宣告，Gateway 责成所有客户端停采；持有过期自动恢复。
+@@ -376,6 +379,7 @@ const webRtcIngress = registerGatewayHttpRoutes(app, {
+   runtimeCommands,
+   sessionJournalRuntime,
+   optionalModules,
++  registerHostRoutes,
+   webrtc,
+   getGateway: () => realtimeGateway,
+ })
+@@ -433,6 +437,7 @@ const frontendRuntime = createFrontendRuntime({
+   frontendKnowledge: frontendKnowledgeRuntime,
+   frontendToolSources,
+   spawnThinkingDescription,
++  createVoiceSessionExtension,
+   taskAnnouncementFactory,
+   taskManager,
+   conversationSync,
+diff --git a/server/src/app/gateway-http-routes.mjs b/server/src/app/gateway-http-routes.mjs
+index 991b68b..5072098 100644
+--- a/server/src/app/gateway-http-routes.mjs
++++ b/server/src/app/gateway-http-routes.mjs
+@@ -47,6 +47,7 @@ export function registerGatewayHttpRoutes(app, {
+   runtimeCommands,
+   sessionJournalRuntime,
+   optionalModules,
++  registerHostRoutes,
+   webrtc,
+   getGateway,
+ }) {
+@@ -518,6 +519,8 @@ export function registerGatewayHttpRoutes(app, {
+     res.on('close', unsubscribe)
+   })
+
++  registerHostRoutes?.(app)
++
+   // Omitted feature routes stay absent; unknown API paths must not serve the SPA.
+   const webRtcIngress = registerWebRtcIngress(app, {
+     options: webrtc,
+diff --git a/server/src/frontend/tools/tool-call-handler.mjs b/server/src/frontend/tools/tool-call-handler.mjs
+index af22883..bfb8833 100644
+--- a/server/src/frontend/tools/tool-call-handler.mjs
++++ b/server/src/frontend/tools/tool-call-handler.mjs
+@@ -200,6 +200,8 @@ export class ToolCallHandler {
+     try {
+       output = await source.execute(tool.name, args, {
+         ...this.externalToolContext,
++        callId: context.callId,
++        responseId: context.callContext?.responseId,
+         turnId: context.turnId,
+         isCurrent: () => !this.isStale(context.turnId, context.turnGeneration),
+       })
+diff --git a/server/src/orchestration/task-operations.mjs b/server/src/orchestration/task-operations.mjs
+index 0c6f0fe..5a6ede7 100644
+--- a/server/src/orchestration/task-operations.mjs
++++ b/server/src/orchestration/task-operations.mjs
+@@ -57,15 +57,15 @@ export class TaskOperations {
+     return this.taskManager.list({ sessionId, active, ...filters, ownerId: owner(context) })
+   }
+
+-  submit({ objective, inputParts = [], submissionKey }, context) {
++  submit({ objective, inputParts = [], submissionKey, instruction, notificationPolicy }, context) {
+     const ownerId = owner(context)
+     const { sessionId = 'main', turnId } = context
+     const conversation = this.conversationSnapshot?.(context)
+     return this.taskManager.create({
+-      objective, ownerId, sessionId, turnId, submissionKey,
++      objective, ownerId, sessionId, turnId, submissionKey, notificationPolicy,
+       runner: (_objective, execution) => this.run(inputWithUpdates(
+         this.taskManager.tasks.get(execution.taskId), {
+-          objective, inputParts, ...(conversation ? { conversation } : {}),
++          objective, instruction, inputParts, ...(conversation ? { conversation } : {}),
+         },
+       ), {
+         ...execution, ownerId, sessionId, turnId,
+diff --git a/server/src/voice/realtime-provider-extension.mjs b/server/src/voice/realtime-provider-extension.mjs
+index 3d0e883..04e9be6 100644
+--- a/server/src/voice/realtime-provider-extension.mjs
++++ b/server/src/voice/realtime-provider-extension.mjs
+@@ -5,4 +5,5 @@ export {
+   validateRealtimeProtocol,
+   validateRealtimeProvider,
+ } from './providers/provider-registry.mjs'
++export { gaRealtimeProtocol } from './providers/ga-protocol.mjs'
+ export { openAiCompatibleProtocol } from './providers/openai-compatible-protocol.mjs'
+diff --git a/server/src/voice/realtime-provider.mjs b/server/src/voice/realtime-provider.mjs
+index 3bbc46b..58755fb 100644
+--- a/server/src/voice/realtime-provider.mjs
++++ b/server/src/voice/realtime-provider.mjs
+@@ -1419,7 +1419,7 @@ export class RealtimeFrontend {
+   }
+
+   sendWireMessage(body, options = {}) {
+-    return sendBoundedWebSocket(this.ws, JSON.stringify(body), {
++    const sent = sendBoundedWebSocket(this.ws, JSON.stringify(body), {
+       ...options,
+       onFailure: ({ code, bufferedBytes, messageBytes, limit }) => {
+         this.ready = false
+@@ -1430,6 +1430,8 @@ export class RealtimeFrontend {
+         })
+       },
+     })
++    if (sent && !options.audio) this.sessionOptions.onWireSent?.(body)
++    return sent
+   }
+
+   send(payload, options = {}) {
+diff --git a/server/src/voice/realtime-session-runtime.mjs b/server/src/voice/realtime-session-runtime.mjs
+index 5722d46..3fd6e78 100644
+--- a/server/src/voice/realtime-session-runtime.mjs
++++ b/server/src/voice/realtime-session-runtime.mjs
+@@ -79,11 +79,13 @@ export function createRealtimeSessionRuntime({
+   inputAssets, conversationSync, config, realtimeProviderRegistry,
+   defaultRealtimeProvider, realtimeFrontendFactory,
+   frontendRetrieval, frontendKnowledge, frontendToolSources,
+-  spawnThinkingDescription, taskAnnouncementFactory,
++  spawnThinkingDescription, taskAnnouncementFactory, createVoiceSessionExtension,
+ }) {
+   let closed = false
+   let started = false
+   let presentationRuntime
++  let voiceExtension
++  let hostedTimeZone
+   const emit = event => {
+     if (closed) return
+     if (event.type === GatewayServerEvent.PLAYBACK_CLEAR) {
+@@ -127,7 +129,7 @@ export function createRealtimeSessionRuntime({
+   })
+   // Never mutate the shared host sources: offered client tools belong only to
+   // this connection and disappear on disconnect/takeover.
+-  const sessionToolSources = [...frontendToolSources, clientTools]
++  const sessionToolSources = createVoiceSessionExtension ? frontendToolSources : [...frontendToolSources, clientTools]
+   const presenceController = new PresenceController({
+     clientActions,
+     beforeSleep: async () => {
+@@ -148,6 +150,11 @@ export function createRealtimeSessionRuntime({
+   const transcripts = new TurnTranscripts()
+   const turnCitations = new TurnCitations()
+   let realtimeSession
++  voiceExtension = createVoiceSessionExtension?.({
++    ownerId, sessionId, taskOperations, taskManager, emit,
++    isActive: () => voiceAccess.isActive(),
++    getFrontend: () => realtimeSession?.frontend,
++  })
+   let visualInput
+   const clearVisualInput = () => {
+     realtimeSession?.clearPendingImage?.()
+@@ -236,6 +243,7 @@ export function createRealtimeSessionRuntime({
+     defaultProvider: defaultRealtimeProvider,
+     getAgentContext,
+     getSessionOptions: () => ({
++      ...voiceExtension?.sessionOptions?.(),
+       ...(sessionOutputVoice ? { voice: sessionOutputVoice } : {}),
+     }),
+     shouldReconnect: () => inputEnabled || outputEnabled,
+@@ -261,6 +269,7 @@ export function createRealtimeSessionRuntime({
+       taskCoordinator.announcePendingInputs()
+     },
+     onReady: createdFrontend => {
++      voiceExtension?.onReady?.(createdFrontend)
+       const resumedFromSleep = waking
+       waking = false
+       if (outputEnabled) taskCoordinator.claimPendingNotifications()
+@@ -286,6 +295,7 @@ export function createRealtimeSessionRuntime({
+       }
+     },
+     onDisconnected: () => {
++      voiceExtension?.onDisconnected?.()
+       pendingProviderInputs.clear()
+       for (const listener of realtimeEventListeners) listener({ type: 'session.disconnected' })
+       taskCoordinator.resetPresentation()
+@@ -484,6 +494,7 @@ export function createRealtimeSessionRuntime({
+       ownerId,
+       sessionId,
+       signal: toolScope.signal,
++      voiceExtension,
+       supportsClientAction: name => clientActions.supports(name),
+       requestClientAction: (name, args, options) => clientActions.request(name, args, {
+         ...options,
+@@ -618,6 +629,7 @@ export function createRealtimeSessionRuntime({
+
+   const handleEvent = event => {
+     if (closed) return
++    if (voiceExtension?.onProviderEvent?.(event)) return
+     if (event.type === 'input_audio_buffer.speech_started') {
+       pendingProviderInputs.set(event.item_id, { events: [event], suppressed: externalInput, ended: false })
+     } else if (inputs.handles(event)) {
+@@ -977,6 +989,12 @@ export function createRealtimeSessionRuntime({
+     }
+   }
+
++  const configureHostedVoice = () => {
++    if (!voiceExtension || realtimeSession.ready || realtimeSession.connecting || realtimeSession.reconnectScheduled) return
++    const provider = voiceExtension.configure?.({ ...clientContext, timeZone: hostedTimeZone })
++    if (provider) realtimeSession.switchProvider(provider)
++  }
++
+   const handleClientEvent = (event, { descriptor: nextDescriptor = descriptor, capabilities: negotiatedCapabilities = [], capabilitiesNegotiated = false } = {}) => {
+     if (closed) return
+     if (event.type === GatewayClientEvent.CONNECT) {
+@@ -997,7 +1015,8 @@ export function createRealtimeSessionRuntime({
+       // The client may pick a realtime front end per session. An unknown
+       // name is reported instead of silently falling back, so a typo does
+       // not look like a working session on the wrong provider.
+-      if (event.provider && event.provider !== realtimeSession.providerKey) {
++      hostedTimeZone = event.timeZone
++      if (!voiceExtension && event.provider && event.provider !== realtimeSession.providerKey) {
+         try {
+           realtimeSession.switchProvider(event.provider)
+         } catch (error) {
+@@ -1077,6 +1096,7 @@ export function createRealtimeSessionRuntime({
+       )
+       frontendToolSourcesReady.then(() => {
+         if (closed) return
++        configureHostedVoice()
+         realtimeSession.updateAgentContext(getAgentContext())
+         if (sleeping) {
+           sleeping = false
+@@ -1092,6 +1112,7 @@ export function createRealtimeSessionRuntime({
+         }
+       }).catch(reportFrontendError)
+     } else if (event.type === GatewayClientEvent.UNMUTE) {
++      configureHostedVoice()
+       if (nonVoiceClient) {
+         inputEnabled = false
+         outputEnabled = true
+@@ -1110,6 +1131,7 @@ export function createRealtimeSessionRuntime({
+         .catch(reportFrontendError)
+     } else if (event.type === GatewayClientEvent.INPUT_UNMUTE) {
+       if (nonVoiceClient) return
++      configureHostedVoice()
+       if (voiceAccess.isActive()) {
+         inputEnabled = true
+         outputEnabled = true
+@@ -1141,6 +1163,7 @@ export function createRealtimeSessionRuntime({
+       ) {
+         return
+       }
++      voiceExtension?.onAudio?.(event.audio, realtimeSession.provider()?.inputSampleRate)
+       realtimeSession.appendAudio(event.audio)
+       observeSessionAudio({
+         type: 'chunk',
+@@ -1206,6 +1229,7 @@ export function createRealtimeSessionRuntime({
+           turnId: playbackContext?.turnId || '',
+           origin: playbackContext?.origin || 'model',
+         })
++        voiceExtension?.onPlayback?.(id, 'started')
+         presentationRuntime.startPlayback(id)
+       }
+     } else if (event.type === GatewayClientEvent.PLAYBACK_ENDED) {
+@@ -1216,7 +1240,10 @@ export function createRealtimeSessionRuntime({
+         responseKnown: presentationRuntime.has(id),
+       })
+       connectionLogger.info('realtime.playback.ended', { responseId: id, accepted })
+-      if (accepted) presentationRuntime.finishPlayback(id)
++      if (accepted) {
++        voiceExtension?.onPlayback?.(id, 'completed')
++        presentationRuntime.finishPlayback(id)
++      }
+     } else if (event.type === GatewayClientEvent.PLAYBACK_CANCELLED) {
+       const id = String(event.responseId || '')
+       const accepted = acceptsPlaybackReceipt({
+@@ -1228,6 +1255,7 @@ export function createRealtimeSessionRuntime({
+         responseId: id, accepted, reason: String(event.reason || ''),
+       })
+       if (accepted) {
++        voiceExtension?.onPlayback?.(id, 'interrupted')
+         presentationRuntime.cancelPlayback(id, {
+           reason: String(event.reason || ''),
+         })
+@@ -1345,6 +1373,7 @@ export function createRealtimeSessionRuntime({
+     close() {
+       if (closed) return
+       closed = true
++      voiceExtension?.close?.()
+       realtimeEventListeners.clear()
+       pendingProviderInputs.clear()
+       toolScope.abort(new Error('Client disconnected'))

@@ -1,0 +1,11 @@
+.git
+.build
+node_modules
+.env
+.env.*
+state
+*.log
+*.sqlite*
+*.wav
+*.pcm
+.DS_Store

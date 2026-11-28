@@ -1,0 +1,31 @@
+{
+  "name": "voicechat-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.22.2 <23"
+  },
+  "packageManager": "npm@10.9.4",
+  "scripts": {
+    "bootstrap": "node scripts/upstream.mjs && QWEN_AUDIO_AGENT_PREPARE=1 npm ci --ignore-scripts",
+    "build": "npm ci --prefix .build/qwen --workspace web --ignore-scripts && npm run --prefix .build/qwen build",
+    "start": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env integration/main.mjs",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs",
+    "probe:sophon": "node --env-file-if-exists=.env scripts/probe-sophon.mjs",
+    "probe:llm": "node --env-file-if-exists=.env scripts/probe-llm.mjs",
+    "probe:tools": "node --env-file-if-exists=.env scripts/probe-tools.mjs",
+    "test:browser": "node --disable-warning=ExperimentalWarning --test test/browser-smoke.mjs",
+    "evaluate:ab": "node scripts/evaluate-ab.mjs"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "2.0.96",
+    "ai": "6.0.339",
+    "qwen-audio-agent": "file:.build/qwen",
+    "ws": "8.21.3",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}
