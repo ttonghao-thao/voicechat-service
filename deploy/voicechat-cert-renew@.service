@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew Voicechat HTTPS certificate for %f
+Requires=docker.service
+Wants=network-online.target
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%f
+ExecStart=/bin/sh deploy/renew-https-certificate.sh

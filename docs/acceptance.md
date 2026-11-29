@@ -7,6 +7,7 @@
 | P2 | ToolLoopAgent、三个业务工具、权限、取消、期限、澄清和有限上下文。运行 BackendPort conformance 和业务接口测试。 |
 | P3 | 补齐轮次、关联 ID、结果与播放证据、持久化、运维查询及评估。验证访问控制和缺失样本统计。 |
 | P4 | 固定依赖和容器，执行启动和重建检查，保存双模式测试结果，核对发布引用。 |
+| 独立云主机部署 | 核对 Compose 的公私网绑定和 HTTP-01 引导顺序，验证 Certbot 续期任务、Nginx 证书重载及活动 WSS 连接，再发布部署配置和命令。 |
 
 ## P0 源码基线
 
@@ -85,7 +86,22 @@ node --test server/test/realtime-provider-registry.test.mjs \
 
 在隔离 Linux ARM64 环境执行 Docker 29.10.1 和 Compose v5.8.1 构建及实跑检查。通过 `docker compose config --quiet`、`docker compose build`、`docker compose up -d --wait` 和健康检查。应用 UID 1000，未认证的运维请求返回 401。修改角色后以 `--force-recreate` 创建了新容器，角色配置与对话页面正常，`docker compose down` 正常退出。容器验证使用独立测试配置。
 
-容器部署命令见 [README](../README.md)。切流前沿用旧服务入口及其回滚配置，完成下列实机复测。
+### 独立云主机部署验证
+
+2026-11-29，在隔离 Linux ARM64 环境使用系统级 Docker、Compose、systemd、Certbot 5.10.0 和本地 ACME 测试 CA Pebble 执行以下检查。
+
+| 检查 | 结果 |
+| --- | --- |
+| Compose 和 HTTP-01 | 默认只启用 Gateway。`https` profile 渲染私网 `80`、`8087` 和宿主 loopback `8080` 三个绑定。空证书目录即可启动 `acme`，私网 `80` 返回预检文件，验证路径之外返回 `404`。 |
+| 签发与 HTTPS | Certbot 使用 IP、webroot 和 `shortlived` 从 Pebble 签发证书。证书的 IP SAN、HTTPS 私网路由检查、`Secure` 会话 Cookie 和 Origin 校验通过。 |
+| 自动续签与 WSS | systemd timer 启用后列出下一次调度。证书未到续期窗口时保持原证书。通过测试专用短间隔和强制续期，timer 实际触发 Certbot 签出新证书并平滑重载 Nginx。新连接获得新证书，HTTPS 容器 ID 保持一致，既有 WSS 连接仍收到 Pong。 |
+| 重载失败后重试 | 续期成功后注入 Nginx 配置错误，`nginx -t` 失败并保留待办。恢复配置后再次执行，Nginx 加载待生效的证书，Certbot 继续使用同一证书文件版本。 |
+
+公网端口映射、Let’s Encrypt 生产签发和续期演练、实际设备的浏览器信任与麦克风验收待在目标云主机执行。 [部署与验收命令](deployment.md)
+
+### Sophon、模型和工具实机复测
+
+容器与证书验收后，使用授权音频和实际依赖配置执行以下探针。
 
 ```sh
 ffmpeg -i authorized.wav -ac 1 -ar 16000 -f s16le /tmp/sophon-live.pcm
