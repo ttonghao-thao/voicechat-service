@@ -5,7 +5,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY package.json package-lock.json ./
 COPY scripts/upstream.mjs scripts/upstream.mjs
 COPY patches/ patches/
-RUN node scripts/upstream.mjs && QWEN_AUDIO_AGENT_PREPARE=1 npm ci --omit=dev --ignore-scripts --no-fund && npm run build
+COPY vendor/qwen-audio-agent-source.tar.gz vendor/
+RUN --network=none node scripts/upstream.mjs --bundled
+RUN QWEN_AUDIO_AGENT_PREPARE=1 npm ci --omit=dev --ignore-scripts --no-fund && npm run build
 
 FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app

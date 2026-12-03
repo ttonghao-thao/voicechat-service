@@ -1,9 +1,28 @@
 # 固定上游与补丁
 
-- **qwen-audio-agent** 使用 Git 提交 `e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5`，对应源码版本 2.1.0。该提交包含 `concurrentVoicePlayback`、`pacedOutputAudio` 和 `toolOutputsBeforeResponse`。构建在 `.build/qwen` 取固定 Git 提交并使用上游 `package-lock.json` 构建原 Web。运行镜像包含上游许可证、NOTICE 和第三方许可信息。 [固定源码](https://github.com/QwenAudio/qwen-audio-agent/tree/e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5)
+- **qwen-audio-agent** 使用 Git 提交 `e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5`，对应源码版本 2.1.0。该提交包含 `concurrentVoicePlayback`、`pacedOutputAudio` 和 `toolOutputsBeforeResponse`。开发环境从 Git 取完整提交。Docker 从仓库内的源码归档装配 Gateway 和 Web，使用同一份上游 `package-lock.json` 构建。运行镜像包含上游许可证、NOTICE 和第三方许可信息。 [固定源码](https://github.com/QwenAudio/qwen-audio-agent/tree/e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5)
 - **Sophon-Realtime** 的协议参考提交为 `dda9d97a963e4efb407a6843c75f042c603578a3`。上游模型服务和其权重独立部署。服务侧版本需由真实验收环境提供。 [Live Gateway](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/gateway.py) · [Realtime Gateway](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/realtime.py)
 - **AI SDK** `ai@6.0.339`，`@ai-sdk/openai-compatible@2.0.96`，`zod@4.6.6`，依赖由 npm lock 固定。 [ToolLoopAgent](https://ai-sdk.dev/docs/reference/ai-sdk-core/tool-loop-agent) · [OpenAI-compatible provider](https://ai-sdk.dev/providers/openai-compatible-providers)
 - **业务接口** CueKB `30970e9` 的 `cuekb.evidence/2.1` 和旧语音项目 `fbef819` 的消费约束。QWeather 使用 v1 实况/预报和 GeoAPI，Tavily 使用 Search API。 [QWeather GeoAPI](https://dev.qweather.com/en/docs/api/geoapi/city-lookup/) · [QWeather 预报](https://dev.qweather.com/en/docs/api/weather/weather-daily-forecast/) · [Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search)
+
+## Docker 源码归档
+
+`vendor/qwen-audio-agent-source.tar.gz` 是从固定提交导出的原始构建输入。构建镜像时，`scripts/upstream.mjs --bundled` 校验 SHA-256，在禁用网络的步骤中解包并应用 `patches/qwen-host.patch`。归档包含工作区清单、锁文件和许可证。 [Git archive](https://git-scm.com/docs/git-archive)
+
+更新上游时，从项目根目录用已取得的官方提交重新生成归档。以下命令读取 `.build/qwen` 的 `HEAD`，应先确认它是选定的上游提交。
+
+```sh
+upstream_commit=$(git -C .build/qwen rev-parse HEAD)
+git -C .build/qwen -c tar.tar.gz.command='gzip -n -9' archive --format=tar.gz \
+  --output="$PWD/vendor/qwen-audio-agent-source.tar.gz" "$upstream_commit" \
+  .npmrc LICENSE NOTICE THIRD_PARTY_NOTICES.md package.json package-lock.json \
+  cli/package.json desktop/package.json mobile/package.json server/package.json tui/package.json \
+  scripts/prepare-build.mjs config server/src shared web/index.html web/package.json web/src web/vite.config.js
+gzip -dc vendor/qwen-audio-agent-source.tar.gz | git get-tar-commit-id
+openssl dgst -sha256 vendor/qwen-audio-agent-source.tar.gz
+```
+
+同步更新 `scripts/upstream.mjs` 的提交和归档摘要、Dockerfile 的上游版本标签及本文的版本记录。检查归档文件与提交一致，再验证原部署命令的构建和容器启动。
 
 ## 装配补丁
 

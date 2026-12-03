@@ -4,7 +4,7 @@
 
 ## 1. 获取代码并配置 `.env`
 
-以下命令以公网 IP `122.51.233.77`、宿主机私网 IP `10.0.0.5` 为例。先确认私网 IP 已配置在宿主机网卡上，云平台将公网 TCP `8087` 和 `80` 分别映射到宿主机的同端口，安全组和防火墙允许这些入站连接。Certbot 需要访问外网 TCP `443`。
+以下命令以公网 IP `122.51.233.77`、宿主机私网 IP `10.0.0.5` 为例。先确认私网 IP 已配置在宿主机网卡上，云平台将公网 TCP `8087` 和 `80` 分别映射到宿主机的同端口，安全组和防火墙允许这些入站连接。Certbot 需要访问外网 TCP `443`。如果 `ss` 显示 Nginx 已监听 TCP `80`，签发前先按第 2 步配置共享 webroot。
 
 ```sh
 ip -4 -br addr
@@ -76,6 +76,63 @@ sudo docker compose --env-file .env config --quiet
 
 ## 2. 生成或复用证书
 
+TCP `80` 空闲时，留空 `VOICECHAT_ACME_WEBROOT`，直接执行下方的签发命令。宿主机已有 Nginx 时先配置共享 webroot。如果已有平台负责签发和续期，使用该平台管理的证书。 [同机多个项目的证书](#同机多个项目的证书)
+
+### 宿主机 Nginx 已占用 TCP 80
+
+Nginx 监听 `0.0.0.0:80` 时占用所有本机 IPv4 地址的 TCP `80`。如果脚本报 `failed to bind host port ...:80/tcp: address already in use`，让现有 Nginx 提供 HTTP-01 文件，项目仍可通过 Certbot 签发并自动续期。 [HTTP-01 验证规则](https://letsencrypt.org/docs/challenge-types/#http-01-challenge)
+
+用运行中的 Nginx 二进制和对应的 `-c`、`-p` 参数执行 `-T`，找到处理公网 IP 请求的 TCP `80` `server` 块。已配置 IP 名称时使用该 `server_name`，否则查看此监听上的默认站点。若该站点已有 `location /.well-known/acme-challenge/`，使用 `root` 指向的目录。例如 `root /var/www/html;` 对应 `VOICECHAT_ACME_WEBROOT=/var/www/html`。 [Nginx 请求路由](https://nginx.org/en/docs/http/request_processing.html) · [root 指令](https://nginx.org/en/docs/http/ngx_http_core_module.html#root)
+
+如果该站点缺少挑战路径，在它的 `server` 块加入下方配置，webroot 使用 `/var/www/voicechat-acme`。
+
+```nginx
+location ^~ /.well-known/acme-challenge/ {
+    root /var/www/voicechat-acme;
+    default_type text/plain;
+    try_files $uri =404;
+}
+```
+
+首次添加或更新 `location` 后，运行配置检查并平滑重载。由 `nginx.service` 管理的系统 Nginx 可执行以下命令。面板管理的实例使用面板的检查和重载入口。 [Nginx 平滑重载](https://nginx.org/en/docs/control.html)
+
+```sh
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+在项目 `.env` 中设定选定的共享目录。`COMPOSE_PROFILES=https` 启用业务 HTTPS 入口。容器 HTTPS 的宿主机绑定使用网卡上的私网 IP。以下示例复用 `/var/www/html`。
+
+```dotenv
+COMPOSE_PROFILES=https
+VOICECHAT_ACME_WEBROOT=/var/www/html
+VOICECHAT_HTTPS_BIND_IP=10.0.0.5
+```
+
+从项目目录检查 Compose 实际读取的绑定和共享目录。
+
+```sh
+sudo docker compose --env-file .env config --environment | grep -E '^(COMPOSE_PROFILES|VOICECHAT_ACME_WEBROOT|VOICECHAT_HTTPS_BIND_IP)='
+```
+
+在所选 webroot 下创建预检文件。以下命令使用 `/var/www/html`，新建目录时须与 `.env` 的配置一致。`umask 022` 让新目录可遍历、新文件可读取。
+
+```sh
+sudo sh -c 'umask 022; mkdir -p "$1/.well-known/acme-challenge" && set -C && printf "voicechat-acme-ok\n" > "$1/.well-known/acme-challenge/voicechat-probe"' sh /var/www/html
+```
+
+先在云主机以公网 IP 作为 `Host` 测试，再从外网测试同一路径。两处均应返回 `200` 和 `voicechat-acme-ok`，再执行签发。
+
+```sh
+# 云主机
+curl --noproxy '*' --max-time 10 -i -H 'Host: 122.51.233.77' http://10.0.0.5/.well-known/acme-challenge/voicechat-probe
+# 外网设备
+curl --noproxy '*' --max-time 10 -i http://122.51.233.77/.well-known/acme-challenge/voicechat-probe
+```
+
+本机返回重定向或 `404` 时，检查所选站点、`server` 级重写规则、文件路径和 Nginx worker 读取权限。本机正常而外网超时时，检查公网 TCP `80` 映射、安全组和宿主防火墙。
+
+### 执行签发脚本
+
 在独立云主机执行下列命令。脚本读取 `.env`，初始化 HTTP-01 入口及目录，核对公信链、公网 IPv4 SAN、证书与私钥配对，以及剩余有效期是否超过 48 小时。可用时直接复用。需要替换时，Certbot 在指定 lineage 内签发并切换，验证通过后平滑重载正在运行的 Nginx。签发失败可以修复网络或证书配置后重试。建议在 `WEB_TLS_EMAIL` 填写运维邮箱，留空时使用无邮箱的 ACME 注册。 [Let’s Encrypt IPv4 签发说明](https://letsencrypt.org/2026/03/11/shorter-certs-certbot)
 
 ```sh
@@ -84,9 +141,9 @@ sudo ./deploy/ensure-https-certificate.sh
 
 证书目录和 lineage 必须归负责签发的项目或平台管理，避免覆盖其他服务在用的证书。Certbot 在同一 lineage 归档被替换的证书，运行容器继续读取 `live` 中的有效链接。若 lineage 目录损坏导致 Certbot 拒绝更新，先保留原目录以便恢复，改用空的项目专用证书目录或未占用的 `WEB_TLS_CERT_NAME` 重跑。变更 lineage 时保留实际的 `WEB_TLS_PUBLIC_IP`，完成第 4 步后再处理旧目录。
 
-云主机 TCP 80 已有 HTTP 入口时，可以让该入口提供同一个 `/.well-known/acme-challenge/` webroot。配置 `VOICECHAT_ACME_WEBROOT` 为该入口实际读取的宿主机绝对目录，再执行签发命令。如果已有平台负责证书签发和续期，按[同机多个项目的证书](#同机多个项目的证书)配置。
-
 ## 3. 构建镜像
+
+构建从仓库内的固定 Qwen 源码归档装配 Gateway 和 Web。若旧版本在 `git fetch` 阶段报 `GnuTLS recv error`，更新到包含 `vendor/qwen-audio-agent-source.tar.gz` 的版本后重新执行下方命令。基础镜像、系统包和 npm 依赖仍使用各自的仓库。 [上游源码归档](upstream.md#docker-源码归档)
 
 ```sh
 sudo env VOICECHAT_REVISION="$(git rev-parse HEAD)" docker compose --env-file .env build voice-agent
@@ -101,7 +158,7 @@ sudo docker compose --env-file .env up -d --no-build --wait
 sudo docker compose --env-file .env ps
 ```
 
-项目自管证书时，在同一个项目目录安装并启用 systemd timer。已经启动的 `acme` 容器会继续提供 HTTP-01 服务。
+项目自管证书时，在同一个项目目录安装并启用 systemd timer。续期沿用签发时的 HTTP-01 入口和 webroot。复用宿主 Nginx 时应保留挑战路径的映射。
 
 ```sh
 sudo install -m 0644 deploy/voicechat-cert-renew@.service deploy/voicechat-cert-renew@.timer /etc/systemd/system/
