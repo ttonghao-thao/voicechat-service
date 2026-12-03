@@ -354,3 +354,26 @@ index 5722d46..3fd6e78 100644
        realtimeEventListeners.clear()
        pendingProviderInputs.clear()
        toolScope.abort(new Error('Client disconnected'))
+diff --git a/web/src/App.jsx b/web/src/App.jsx
+index 2130121..c29d758 100644
+--- a/web/src/App.jsx
++++ b/web/src/App.jsx
+@@ -1407,3 +1407,3 @@ export default function App() {
+     <header>
+-      <div className="brand"><span>V</span><div>qwen-audio-agent<small>REALTIME VOICE · LIVE</small></div></div>
++      <div className="brand"><span>V</span><div>voicechat-service<small>REALTIME VOICE · LIVE</small></div></div>
+       <a
+@@ -1498,3 +1498,3 @@ export default function App() {
+         <p>VOICE FRONTEND</p>
+-        <h1>{t('你说，我来调度。')}</h1>
++        <h1>{t('你好，今天想聊点什么。')}</h1>
+         <small>{voice.error || activity}</small>
+diff --git a/web/src/i18n.js b/web/src/i18n.js
+index c673726..a4d6411 100644
+--- a/web/src/i18n.js
++++ b/web/src/i18n.js
+@@ -123,3 +123,3 @@ const translations = {
+   '语音交互': 'Voice interaction',
+-  '你说，我来调度。': 'You speak, I orchestrate.',
++  '你好，今天想聊点什么。': 'Hello, what would you like to talk about today?',
+   '试着说': 'Try saying',

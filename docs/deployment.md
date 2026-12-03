@@ -403,6 +403,6 @@ Live ASR 与 Realtime 内置 back office 的开关由 Sophon 服务端管理。R
 | `CUEKB_API_KEY` | 空 | CueKB 服务账号 API Key。空值关闭企业检索。 |
 | `CUEKB_OWNER_KB_IDS` | `{}` | JSON 对象。键为 Gateway owner ID，值为该账号授权的 `1`–`50` 个知识库 UUID。空对象表示无授权。 |
 | `CUEKB_VOICE_TOKEN_BUDGET` | `120` | 语音证据预算，单位 token，接受 `32`–`4096` 的整数。 |
-| `TAVILY_API_KEY` | 空 | Tavily API Key。填入后还须由账号在「角色与模式」开启公网检索。 |
+| `TAVILY_API_KEY` | 空 | Tavily API Key。填入后公网检索默认开启，已保存的账号偏好优先。可在「角色与模式」关闭，恢复默认值会重新开启。 |
 
 CueKB 未接入时可省略全部 `CUEKB_*` 字段。角色、语言风格和公网检索偏好在新语音会话生效。

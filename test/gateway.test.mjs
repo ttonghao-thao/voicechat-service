@@ -30,6 +30,7 @@ function liveOutput(native, voiced = true) {
 
 test('Live registers client delegation only and binds a complete ASR-off task to one upstream Task and correlated commentary', async t => {
   const { upstream, app, origin, request } = await create(t)
+  assert.equal((await request('/api/voicechat/profile').then(response => response.json())).publicSearch, false)
   const client = await connectVoice(t, origin, ownerA, 'voice-a')
   const native = upstream.connections[0]
   const start = native.wire.find(event => event.type === 'session.start')
@@ -165,7 +166,11 @@ test('Realtime advertises and enforces the tool set for each owner', async t => 
     SOPHON_MODE: 'realtime', CUEKB_API_BASE_URL: 'http://127.0.0.1', CUEKB_API_KEY: 'fixture',
     CUEKB_OWNER_KB_IDS: JSON.stringify({ [ownerA.owner_id]: [kbId] }), TAVILY_API_KEY: 'fixture',
   })
-  await request('/api/voicechat/profile', { method: 'PUT', body: { ...config.defaults, publicSearch: true } })
+  assert.equal((await request('/api/voicechat/profile').then(response => response.json())).publicSearch, true)
+  const betaProfile = await authRequest(origin, ownerB)('/api/voicechat/profile', {
+    method: 'PUT', body: { ...config.defaults, publicSearch: false },
+  })
+  assert.equal(betaProfile.status, 200)
   await connectVoice(t, origin, ownerA, 'permissions')
   await connectVoice(t, origin, ownerB, 'permissions')
   const [alpha, beta] = upstream.connections

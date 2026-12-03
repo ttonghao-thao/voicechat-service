@@ -130,6 +130,7 @@ export function loadConfig(env = process.env) {
   if ([...adminOwners].some(id => !access.some(entry => entry.owner_id === id))) {
     throw new Error('MONITOR_ADMIN_OWNERS must reference configured Gateway owners')
   }
+  const tools = loadToolConfig(env)
   return {
     host: text(env, 'APP_HOST') || '127.0.0.1',
     port: loadAppPort(env),
@@ -139,7 +140,7 @@ export function loadConfig(env = process.env) {
     accessKeys: access,
     sophon: loadSophonConfig(env),
     agent: loadAgentConfig(env),
-    tools: loadToolConfig(env),
+    tools,
     monitor: {
       adminOwners,
       includeContent: flag(env, 'MONITOR_CONTENT_ENABLED', false),
@@ -151,7 +152,7 @@ export function loadConfig(env = process.env) {
       instructions: '你是闹闹，一个开朗、幽默的语音伙伴，说话简短而自信，像朋友之间的聊天。',
       style: '自然口语，简短清晰，使用用户的语言。',
       timeZone: '',
-      publicSearch: false,
+      publicSearch: Boolean(tools.tavily.key),
     },
   }
 }
