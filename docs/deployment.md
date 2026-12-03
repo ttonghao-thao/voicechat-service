@@ -181,18 +181,32 @@ sudo journalctl -u "${renew_timer%.timer}.service" -n 50 --no-pager
 
 ## 5. 验证公网和私网访问
 
-在外网设备执行，预期返回 `200`。用浏览器打开 `https://122.51.233.77:8087/c#d.<账号 token>`，确认页面直接通过系统信任库加载，再授权麦克风并开启语音。角色或模式保存后，点击 **新会话** 生效。
+先在项目目录核对 HTTPS 容器的实际发布地址。以下示例应输出 `10.0.0.5:8087`。
 
 ```sh
-curl -fsS -o /dev/null -w '%{http_code}\n' https://122.51.233.77:8087/c
+sudo docker compose --env-file .env --profile https port https 1802
 ```
 
-在云主机或可达 `10.0.0.5` 的私网机器执行，预期同样返回 `200`。命令把 TCP 连接发往私网 IP，TLS 仍按 URL 中的公网 IP 校验证书。这可以单独检查私网监听与证书，即使所在私网无法经公网 IP 回到云主机。
+若输出 `127.0.0.1:8087`，端口只发布在回环地址上。用 `ip -4 -br addr` 确认宿主机私网 IP 后，将 `.env` 中的 `VOICECHAT_HTTPS_BIND_IP` 改为该地址。如果 Gateway 已经健康，可单独重建 HTTPS 容器。 [Docker 端口发布规则](https://docs.docker.com/engine/network/port-publishing/#publishing-ports)
 
 ```sh
-curl --noproxy '*' --connect-to 122.51.233.77:8087:10.0.0.5:8087 \
-  -fsS -o /dev/null -w '%{http_code}\n' https://122.51.233.77:8087/c
+sudo env -u VOICECHAT_HTTPS_BIND_IP docker compose --env-file .env --profile https up -d --no-build --no-deps --wait https
+sudo docker compose --env-file .env --profile https port https 1802
 ```
+
+然后在云主机或可达 `10.0.0.5` 的私网机器执行，预期返回 `200`。TCP 连接发往私网 IP，TLS 按 URL 中的公网 IP 校验证书。
+
+```sh
+curl --noproxy '*' --connect-timeout 5 --max-time 10 --connect-to 122.51.233.77:8087:10.0.0.5:8087 -fsS -o /dev/null -w '%{http_code}\n' https://122.51.233.77:8087/c
+```
+
+私网验证通过后，在外网设备执行以下命令，预期同样返回 `200`。外网超时时，检查云平台的 TCP `8087` 映射、安全组和宿主防火墙。
+
+```sh
+curl --noproxy '*' --connect-timeout 5 --max-time 10 -fsS -o /dev/null -w '%{http_code}\n' https://122.51.233.77:8087/c
+```
+
+用浏览器打开 `https://122.51.233.77:8087/c#d.<账号 token>`，确认页面直接通过系统信任库加载，再授权麦克风并开启语音。角色或模式保存后，点击 **新会话** 生效。
 
 ## 修改端口
 
