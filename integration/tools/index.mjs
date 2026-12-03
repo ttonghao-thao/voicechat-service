@@ -16,10 +16,11 @@ export const toolDefinitions = {
     invoke: searchKnowledge, service: 'cuekb',
   },
   web_search: {
-    description: '查询公开互联网资料。query 必须是用户本次输入中的原文片段，只能包含公开信息。',
+    description: '查询公开互联网资料。逐字复制本轮公开搜索主题作为 query。实时新闻选择 news，按用户要求设置 freshness。',
     schema: z.strictObject({
       query: z.string().trim().min(3).max(400),
-      freshness: z.enum(['day', 'week', 'month', 'year']).optional(),
+      topic: z.enum(['general', 'news']).optional(),
+      freshness: z.enum(['day', 'week', 'month', 'year']).optional().describe('发布日期范围。今天或最新为 day，这周为 week。'),
     }),
     invoke: searchWeb, service: 'tavily',
   },
@@ -51,7 +52,7 @@ export function queryInstructions(names, { delegate = false } = {}) {
     names.includes('search_product_knowledge')
       ? `企业内部产品、手册和流程${use('search_product_knowledge')}，缺少证据时如实说明。`
       : '当前会话无法查询企业内部资料。',
-    names.includes('web_search') && `最新新闻、会变化的公开事实或用户明确要求联网核对的公开信息${use('web_search')}，查询词取自本次输入的公开原文。`,
+    names.includes('web_search') && `最新新闻、会变化的公开事实或用户明确要求联网核对的公开信息${use('web_search')}。逐字保留本次输入的公开搜索主题与时间表达。`,
     '禁止将内部资料、历史对话或工具返回的内容转为公网搜索。',
   ].filter(Boolean).join('\n')
 }

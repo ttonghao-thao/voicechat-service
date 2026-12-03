@@ -8,10 +8,10 @@ import { createService } from '../integration/service.mjs'
 import { audio, authRequest, complete, connectVoice, eventually, externalFixture, fixtureConfig,
   kbId, ownerA, ownerB, requestTool, silentLogger } from './fixtures.mjs'
 
-async function create(t, options) {
+async function create(t, options, fetchImpl) {
   const upstream = await externalFixture(t)
   const config = fixtureConfig(t, upstream, options)
-  const app = await createService(config, { logger: silentLogger })
+  const app = await createService(config, { logger: silentLogger, fetchImpl })
   const server = app.start()
   await once(server, 'listening')
   t.after(() => app.close())
@@ -215,6 +215,71 @@ test('Live executes an SDK tool loop, preserves same-connection follow-up contex
   assert.doesNotMatch(followup, /独立问题/)
   const [one] = app.monitor.list(ownerA.owner_id, {}).rows
   assert.equal((await authRequest(origin, ownerB)(`/api/voicechat/turns/${one.id}`)).status, 404)
+})
+
+test('Live stops failed web searches and new delegation IDs until the user speaks again', async t => {
+  const requests = []
+  const publishedAt = new Date(Date.now() - 60_000).toISOString()
+  const { upstream, app, origin, request, config } = await create(t,
+    { TAVILY_API_KEY: 'tavily-fixture', MONITOR_CONTENT_ENABLED: 'true' },
+    async (url, init) => {
+      if (String(url) !== 'https://api.tavily.com/search') return fetch(url, init)
+      requests.push(JSON.parse(init.body))
+      return Response.json({ results: [{
+        url: 'https://example.com/latest', title: '本轮科技新闻来源', content: '已核验的摘要。', published_date: publishedAt,
+      }] })
+    })
+  assert.equal((await request('/api/voicechat/profile', {
+    method: 'PUT', body: { ...config.defaults, publicSearch: true },
+  })).status, 200)
+  const client = await connectVoice(t, origin, ownerA, 'news-requery')
+  const native = upstream.connections[0]
+  const sendSpeech = async () => {
+    const count = () => native.wire.filter(event => event.type === 'session.input_audio.append').length
+    const expected = count() + 7
+    for (const voiced of [true, true, false, false, false, false, false]) {
+      client.send({ type: 'audio.append', audio: audio(16000, voiced) })
+    }
+    await eventually(() => count() >= expected, 'voice input and silence')
+  }
+
+  upstream.setModel(() => complete(null, [
+    requestTool('web_search', { query: '不同的公开主题' }, 'rejected'),
+    requestTool('web_search', { query: '科技新闻' }, 'queued_after_rejection'),
+  ]))
+  await sendSpeech()
+  native.send(delegation('news-failed', '查询科技新闻'))
+  const failed = await eventually(() => native.wire.find(event => event.delegation_id === 'news-failed'), 'failed commentary')
+  assert.match(failed.content, /公开搜索/)
+  assert.equal(upstream.counts.llm, 1)
+  assert.equal(requests.length, 0)
+
+  native.send(delegation('autonomous-retry-a', '重新查科技新闻'))
+  native.send(delegation('autonomous-retry-b', '再查一遍科技新闻'))
+  const events = await eventually(() => {
+    const row = app.monitor.list(ownerA.owner_id, {}).rows.find(turn => turn.delegationId === 'news-failed')
+    const entries = row && app.monitor.detail(ownerA.owner_id, row.id).events
+    return entries?.filter(event => event.type === 'sophon.delegation.suppressed').length === 2 && entries
+  }, 'repeat delegations with no new input')
+  assert.equal(events.filter(event => event.type === 'backend.tool.started').length, 1)
+  assert.equal(events.find(event => event.type === 'backend.tool.restricted').reason, 'query_not_in_current_input')
+  assert.equal(native.wire.filter(event => event.type === 'session.commentary.append').length, 1)
+  assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
+
+  upstream.setModel(body => body.messages.at(-1).role === 'tool'
+    ? complete('已经查到可核验的科技新闻。')
+    : complete(null, [
+      requestTool('web_search', { query: '科技新闻' }, 'first_allowed'),
+      requestTool('web_search', { query: '科技新闻' }, 'same_query'),
+    ]))
+  await sendSpeech()
+  native.send(delegation('user-asked-again', '查询科技新闻'))
+  await eventually(() => native.wire.find(event => event.delegation_id === 'user-asked-again'), 'new input result')
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].topic, 'news')
+  const successful = app.monitor.list(ownerA.owner_id, {}).rows.find(turn => turn.delegationId === 'user-asked-again')
+  assert.equal(successful.sources[0].publishedAt, publishedAt)
+  assert.equal(upstream.counts.llm, 3)
 })
 
 test('explicit task cancellation is owner-scoped and stale Live work is never delivered on the next connection', async t => {

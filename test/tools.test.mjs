@@ -134,6 +134,59 @@ test('Tavily sends an independent public query and blocks private, ungrounded an
   assert.equal(sent[0].args.query, args.query)
 })
 
+test('today news uses a shared verbatim topic and excludes stale, undated and future sources in the session timezone', async () => {
+  const requests = []
+  let results = [
+    { title: '去年的新闻', published_date: '2025-12-03' },
+    { title: '前一日的新闻', published_date: '2026-12-03T15:59:00Z' },
+    { title: '日期不明' },
+    { title: '当天的新闻', published_date: '2026-12-03T16:05:00Z' },
+    { title: '只标注刊发日', published_date: '2026-12-04' },
+    { title: '未来的日期', published_date: '2026-12-04T16:03:00Z' },
+  ]
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: results.map((row, i) => ({
+      url: `https://example.com/item-${i}`, content: '受控来源摘要', ...row,
+    })) })
+  } })
+  const scoped = { ...context(), now: new Date('2026-12-03T16:20:00Z'), publicSearch: true,
+    originalTask: '今天发布的科技新闻', transcript: '请查询今天的科技新闻。' }
+  const args = { query: '请查询2026年12月4日刊发的科技新闻。', freshness: 'year' }
+  const result = await tools.execute('web_search', args, scoped)
+  assert.equal(result.status, 'ok')
+  assert.deepEqual(result.sources.map(source => source.title), ['当天的新闻', '只标注刊发日'])
+  assert.deepEqual(requests[0], {
+    query: '科技新闻', topic: 'news', search_depth: 'basic', max_results: 3,
+    start_date: '2026-12-03', end_date: '2026-12-05',
+    include_published_date: true, filter_by_published_date: true, include_answer: false, include_raw_content: false,
+  })
+  results = results.slice(0, 3)
+  const empty = await tools.execute('web_search', args, scoped)
+  assert.equal(empty.status, 'not_found')
+  assert.deepEqual(empty.sources, [])
+  assert.match(empty.data.message, /时间范围/)
+
+  const restricted = await tools.execute('web_search', args, { ...scoped, originalTask: '今日的国内互联网新闻' })
+  assert.equal(restricted.errorCode, 'PUBLIC_SEARCH_RESTRICTED')
+  assert.equal(requests.length, 2)
+})
+
+test('latest news defaults to dated recent results and archive searches retain broad retrieval', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: [] })
+  } })
+  for (const query of ['科技新闻', '最新科技资讯', '本周科技新闻', '2025年科技新闻']) {
+    const result = await tools.execute('web_search', { query }, { ...context(), publicSearch: true, originalTask: query })
+    assert.equal(result.status, 'not_found')
+  }
+  assert.deepEqual(requests.map(request => [request.topic, request.time_range, request.filter_by_published_date]), [
+    ['news', 'day', true], ['news', 'day', true], ['news', 'week', true], [undefined, undefined, undefined],
+  ])
+})
+
 test('tool timeout and upstream abort return bounded structured failures', async () => {
   const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, request) => {
     await delay(2000, null, { signal: request.signal })

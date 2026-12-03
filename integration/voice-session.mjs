@@ -36,6 +36,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function record(turn, type, data = {}, key) {
       monitor.record(turn, type, data, key)
+      if (type === 'sophon.delegation.suppressed' || (
+        data.tool === 'web_search' && ['backend.tool.restricted', 'backend.tool.completed'].includes(type)
+      )) {
+        logger.info(type, { ownerId, sessionId, turnId: turn.id, ...data })
+      }
     }
 
     function newTurn(g, observation, { at = Date.now(), mono = performance.now() } = {}) {
@@ -144,6 +149,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         logger.warn('sophon.delegation.capacity')
         return
       }
+      const closedSearch = g.closedSearch
+      if (closedSearch?.inputSequence === g.inputSequence) {
+        const { turn, taskId } = closedSearch
+        g.delegations.set(id, { id, turn, taskId })
+        record(turn, 'sophon.delegation.suppressed', { delegationId: id, taskId, reason: 'no_new_user_input' }, `suppressed:${id}`)
+        return
+      }
       const caption = g.caption
       // Live has no stable input ID. A recent caption within the service offset
       // window is supplemental evidence; another input may never supply its text.
@@ -152,7 +164,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const transcript = aligned ? clip(caption.text, 1600) : ''
       const task = clip(delegation.task, 1600)
       const turn = g.turn && !g.turn.delegationId && !g.turn.finishedAt ? g.turn : newTurn(g, 'unknown')
-      const entry = { id, turn, taskId: null, task }
+      const entry = { id, turn, taskId: null, task, inputSequence: g.inputSequence }
       g.delegations.set(id, entry)
       turn.behavior = 'delegation'
       turn.delegationId = id
@@ -210,6 +222,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             if (type === 'backend.tool.completed') {
               if (details.status === 'ok') turn.toolSucceeded = (turn.toolSucceeded || 0) + 1
               if (details.status === 'cancelled') turn.toolCancelled = (turn.toolCancelled || 0) + 1
+              if (details.tool === 'web_search' && ['error', 'not_found'].includes(details.status)) entry.searchStopped = true
             }
             if (type === 'backend.result.ready') {
               turn.branch = details.branch
@@ -244,6 +257,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       g.active = null
       turn.status = { completed: 'success', failed: 'error', cancelled: 'cancelled' }[task.status]
       turn.finishedAt = Date.now()
+      if (task.status === 'failed' || entry.searchStopped) g.closedSearch = entry
       record(turn, `backend.task.${task.status}`, { taskId: task.id, errorCode: turn.errorCode })
       if (task.status === 'cancelled') return
       if (task.status === 'completed') {
@@ -364,7 +378,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           id: frontend.connectionId, mode: frontend.provider.key === providerKey('realtime') ? 'realtime' : 'live',
           frontend, controller, signal: controller.signal, delegations: new Map(), calls: new Map(), receipts: new Map(),
           items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(),
-          timers: new Map(), history: [], voiceMs: 0, gapMs: 0, privateKnowledge: false,
+          timers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
         }
       },
       onDisconnected: disconnected,
@@ -376,6 +390,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (!durationMs) return
         if (voiced) {
           if (!g.voiceMs) g.voiceStart = { at: Date.now(), mono: performance.now() }
+          if (g.mode === 'live' && g.voiceMs < 120 && g.voiceMs + durationMs >= 120) g.inputSequence++
           g.voiceMs += durationMs
           g.gapMs = 0
           g.lastVoice = { at: Date.now(), mono: performance.now() }
@@ -481,6 +496,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const result = generation === g ? await business.execute(name, args, {
           ownerId, signal, timeZone: settings.timeZone, locale: settings.locale,
           transcript: turn.transcript, publicSearch: settings.publicSearch, privateKnowledge: g.privateKnowledge,
+          record: (type, details) => record(turn, type, { ...details, callId: entry.id }),
         }) : toolFailure('TOOL_CANCELLED', '语音连接已结束。')
         const status = signal.aborted ? 'cancelled' : result.ok ? result.status : 'error'
         if (status === 'ok') turn.toolSucceeded = (turn.toolSucceeded || 0) + 1
@@ -492,11 +508,16 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         turn.finishedAt = Date.now()
         if (result.sources?.length) turn.sources = result.sources.map(source => ({
           ...(source.title ? { title: source.title } : {}),
+          ...(source.publishedAt ? { publishedAt: source.publishedAt } : {}),
           ...(source.document_id ? { documentId: source.document_id, chunkId: source.chunk_id } : {}),
         }))
         record(turn, 'backend.tool.completed', {
           tool: name, callId: entry.id, status, errorCode: result.errorCode,
           durationMs: Math.round(performance.now() - start),
+          ...(name === 'web_search' ? {
+            sourceCount: result.sources.length,
+            publishedAt: result.sources.map(source => source.publishedAt).filter(Boolean),
+          } : {}),
         })
         return result
       },

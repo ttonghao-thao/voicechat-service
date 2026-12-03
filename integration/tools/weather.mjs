@@ -12,7 +12,7 @@ export function calendarDate(stamp, timeZone) {
   return `${fields.year}-${fields.month}-${fields.day}`
 }
 
-function addDays(iso, days) {
+export function addDays(iso, days) {
   const utc = new Date(`${iso}T00:00:00Z`)
   utc.setUTCDate(utc.getUTCDate() + days)
   return utc.toISOString().slice(0, 10)

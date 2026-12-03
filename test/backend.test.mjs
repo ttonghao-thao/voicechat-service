@@ -82,6 +82,28 @@ test('ToolLoopAgent fails closed on incomplete or empty model outputs and limits
   assert.equal(calls, 2)
 })
 
+test('ToolLoopAgent ends an empty public search with an explicit answer and skips queued searches', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(() => complete(null, [
+    requestTool('web_search', { query: '科技新闻' }, 'first'),
+    requestTool('web_search', { query: '科技新闻要闻' }, 'second'),
+  ]))
+  const message = '没有查到这个时间范围内可核验的公开来源。'
+  let searches = 0
+  const run = createSdkRunner(configFor(fixture), {
+    async execute() {
+      searches++
+      return { ok: true, status: 'not_found', data: { message }, sources: [] }
+    },
+  })
+  const result = await run({ instruction: '查科技新闻', context: { ...context, enabledTools: ['web_search'] },
+    signal: new AbortController().signal })
+  assert.equal(result.answer, message)
+  assert.equal(result.branch, 'tool_calls')
+  assert.equal(searches, 1)
+  assert.equal(fixture.counts.llm, 1)
+})
+
 test('BackendPort enforces task timeout and cancels the private Chat Completions request', async t => {
   const fixture = await externalFixture(t)
   fixture.setModel(() => null)
