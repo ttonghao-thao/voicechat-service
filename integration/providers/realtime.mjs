@@ -1,6 +1,6 @@
 import { toolNames } from '../tools/index.mjs'
 
-const conversationReceipts = new Set(['conversation.item.created', 'conversation.item.done'])
+const conversationReceipts = new Set(['conversation.item.created', 'conversation.item.added', 'conversation.item.done'])
 const relatedEvents = new Set([
   'session.created', 'session.updated', 'response.created', 'response.done',
   'response.output_audio.delta', 'response.audio.delta', 'response.output_audio.done',
@@ -31,7 +31,8 @@ export function createRealtimeProtocol(ga) {
       if (conversationReceipts.has(event.type)) {
         if (event.item?.type !== 'function_call_output') return null
         return [
-          ...(event.type === 'conversation.item.created' ? [event] : []),
+          // The upstream item waiter resolves on its canonical "created" event.
+          { ...event, type: 'conversation.item.created' },
           { type: 'sophon.function.ack', callId: event.item.call_id, eventId: event.event_id },
         ]
       }
@@ -40,7 +41,7 @@ export function createRealtimeProtocol(ga) {
         if (typeof id !== 'string' || !/^[\w.:-]{1,180}$/.test(id) || seenCalls.has(id) || seenCalls.size >= 4096) return null
         seenCalls.add(id)
         const name = event.name || event.item?.name
-        return { ...event, name: toolNames.includes(name) ? name : 'sophon_unsupported_tool' }
+        return { ...event, call_id: id, name: toolNames.includes(name) ? name : 'sophon_unsupported_tool' }
       }
       if (event.type === 'error') {
         return {

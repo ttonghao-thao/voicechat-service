@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createService } from '../integration/service.mjs'
 import { audio, authRequest, complete, connectVoice, eventually, externalFixture, fixtureConfig,
-  ownerA, ownerB, requestTool, silentLogger } from './fixtures.mjs'
+  kbId, ownerA, ownerB, requestTool, silentLogger } from './fixtures.mjs'
 
 async function create(t, options) {
   const upstream = await externalFixture(t)
@@ -46,6 +46,8 @@ test('Live registers client delegation only and binds a complete ASR-off task to
   assert.equal(commentary.delegation_id, 'original-id')
   assert.match(commentary.content, /TCP/)
   assert.equal(upstream.counts.llm, 1)
+  assert.deepEqual(upstream.all[0].tools.map(tool => tool.function.name), ['get_weather'])
+  assert.doesNotMatch(upstream.all[0].messages[0].content, /search_product_knowledge|web_search/)
   assert.match(upstream.all[0].messages.at(-1).content, /TCP 和 UDP/)
   assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
   assert.equal(app.services.taskManager.list({ ownerId: ownerB.owner_id }).length, 0)
@@ -95,10 +97,12 @@ test('Realtime uses native tool calls once, sends the matching result and contin
   const { upstream, app, origin } = await create(t, { SOPHON_MODE: 'realtime' })
   const client = await connectVoice(t, origin, ownerA, 'native-tool')
   const native = upstream.connections[0]
+  native.outputReceipts = ['conversation.item.done']
   const update = native.wire[0]
   assert.equal(update.type, 'session.update')
   assert.equal(native.authorization, 'Bearer fixture-realtime')
-  assert.deepEqual(update.session.tools.map(tool => tool.name), ['get_weather', 'search_product_knowledge', 'web_search'])
+  assert.deepEqual(update.session.tools.map(tool => tool.name), ['get_weather'])
+  assert.doesNotMatch(update.session.instructions, /search_product_knowledge|web_search/)
   assert.equal(update.session.audio.input.format.rate, 24000)
   native.send({ type: 'input_audio_buffer.speech_started', item_id: 'utterance_a' })
   native.send({ type: 'input_audio_buffer.speech_stopped', item_id: 'utterance_a' })
@@ -154,6 +158,29 @@ test('mode and persona change at the next connection, profiles persist, and ordi
   assert.match(update.session.instructions, /Listener/)
   assert.equal(app.monitor.profile(ownerA.owner_id, config.defaults).mode, 'realtime')
   assert.ok(readFileSync(join(config.stateDir, 'voicechat.sqlite')))
+})
+
+test('Realtime advertises and enforces the tool set for each owner', async t => {
+  const { upstream, config, origin, request } = await create(t, {
+    SOPHON_MODE: 'realtime', CUEKB_API_BASE_URL: 'http://127.0.0.1', CUEKB_API_KEY: 'fixture',
+    CUEKB_OWNER_KB_IDS: JSON.stringify({ [ownerA.owner_id]: [kbId] }), TAVILY_API_KEY: 'fixture',
+  })
+  await request('/api/voicechat/profile', { method: 'PUT', body: { ...config.defaults, publicSearch: true } })
+  await connectVoice(t, origin, ownerA, 'permissions')
+  await connectVoice(t, origin, ownerB, 'permissions')
+  const [alpha, beta] = upstream.connections
+  const registered = native => native.wire.find(event => event.type === 'session.update').session
+  assert.deepEqual(registered(alpha).tools.map(tool => tool.name), ['get_weather', 'search_product_knowledge', 'web_search'])
+  assert.match(registered(alpha).instructions, /search_product_knowledge/)
+  assert.match(registered(alpha).instructions, /web_search/)
+  assert.deepEqual(registered(beta).tools.map(tool => tool.name), ['get_weather'])
+  assert.doesNotMatch(registered(beta).instructions, /search_product_knowledge|web_search/)
+  beta.send({ type: 'response.created', response: { id: 'disabled-response' } })
+  beta.send({ type: 'response.function_call_arguments.done', response_id: 'disabled-response', call_id: 'disabled-call',
+    name: 'search_product_knowledge', arguments: '{"query":"产品手册"}' })
+  beta.send({ type: 'response.done', response: { id: 'disabled-response', status: 'completed' } })
+  const output = await eventually(() => beta.wire.find(event => event.item?.call_id === 'disabled-call'), 'disabled tool result')
+  assert.equal(JSON.parse(output.item.output).errorCode, 'TOOL_FORBIDDEN')
 })
 
 test('Live executes an SDK tool loop, preserves same-connection follow-up context and isolates concurrent owners', async t => {
@@ -214,6 +241,10 @@ test('explicit task cancellation is owner-scoped and stale Live work is never de
   await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows.some(row => row.status === 'cancelled'), 'cancelled row')
   const details = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === 'active-to-cancel')
   assert.doesNotMatch(details.task, /fixture-private-no-persist/)
+  upstream.setModel(() => complete('重新连接后的新答复。'))
+  replacement.send(delegation('active-to-cancel', '新的独立问题'))
+  const fresh = await eventually(() => replacement.wire.find(event => event.type === 'session.commentary.append'), 'new generation result')
+  assert.match(fresh.content, /新答复/)
   const profile = { ...config.defaults, name: '重建可保留的角色' }
   await request('/api/voicechat/profile', { method: 'PUT', body: profile })
   await app.close()

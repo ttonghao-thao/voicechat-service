@@ -1,6 +1,6 @@
 # Sophon Voicechat Service
 
-基于固定版本的 qwen-audio-agent。默认使用 Sophon Live 的 Client Delegation，委派任务由同进程的 Vercel AI SDK `ToolLoopAgent` 处理。Realtime 对照模式由 Sophon 原生选择工具，两个模式共用 QWeather、CueKB 和 Tavily 适配器。
+基于固定版本的 qwen-audio-agent。默认使用 Sophon Live 的 Client Delegation，委派任务由同进程的 Vercel AI SDK `ToolLoopAgent` 处理。Realtime 由 Sophon 原生选择工具。两种模式按部署配置与当前账号权限启用 QWeather、Tavily 和可选 CueKB。所有 `CUEKB_*` 配置均可省略。
 
 ## 云主机部署
 

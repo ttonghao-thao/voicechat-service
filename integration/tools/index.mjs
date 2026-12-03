@@ -29,6 +29,33 @@ export const realtimeTools = Object.entries(toolDefinitions).map(([name, spec]) 
   type: 'function', name, description: spec.description, parameters: z.toJSONSchema(spec.schema),
 }))
 
+export function configuredServices(config, ownerId) {
+  return {
+    weather: Boolean(config.weather.baseUrl && (config.weather.key || config.weather.token)),
+    cuekb: Boolean(config.cuekb.baseUrl && config.cuekb.key && config.cuekb.kbScopes.get(ownerId)?.length),
+    tavily: Boolean(config.tavily.key),
+  }
+}
+
+export function enabledToolNames(config, ownerId, publicSearch) {
+  const services = configuredServices(config, ownerId)
+  return toolNames.filter(name => services[toolDefinitions[name].service]
+    && (name !== 'web_search' || publicSearch === true))
+}
+
+export function queryInstructions(names, { delegate = false } = {}) {
+  const use = name => delegate ? '使用原生委派查询' : `使用 ${name}`
+  return [
+    '普通知识、原理解释和一般分析可以直接推理，无须联网。需要查询但当前没有对应能力时，说明限制，勿猜测或声称已查证。',
+    names.includes('get_weather') && `实况天气和预报${use('get_weather')}，地点或日期无法从对话确定时先澄清。`,
+    names.includes('search_product_knowledge')
+      ? `企业内部产品、手册和流程${use('search_product_knowledge')}，缺少证据时如实说明。`
+      : '当前会话无法查询企业内部资料。',
+    names.includes('web_search') && `最新新闻、会变化的公开事实或用户明确要求联网核对的公开信息${use('web_search')}，查询词取自本次输入的公开原文。`,
+    '禁止将内部资料、历史对话或工具返回的内容转为公网搜索。',
+  ].filter(Boolean).join('\n')
+}
+
 export function toolFailure(errorCode, message, retryable = false) {
   return { ok: false, status: 'error', errorCode, message, retryable, sources: [] }
 }

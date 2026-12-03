@@ -194,5 +194,9 @@ evaluation.addEventListener('submit', event => {
 guarded(async () => {
   const [profile, status] = await Promise.all([request('/profile'), request('/status')])
   updateProfile(profile)
+  if (!status.configured.tavily) {
+    profileForm.elements.publicSearch.disabled = true
+    get('public-search-label').textContent = '公网检索未配置，本次部署无法使用 Tavily。'
+  }
   get('ops-nav').hidden = !status.canMonitor
 })()

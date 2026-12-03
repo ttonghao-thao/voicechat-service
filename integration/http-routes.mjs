@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { ZodError } from 'zod'
 import { profileSchema } from './config.mjs'
+import { configuredServices } from './tools/index.mjs'
 
 const asset = name => fileURLToPath(new URL(`./portal/${name}`, import.meta.url))
 
@@ -37,9 +38,7 @@ export function voicechatRoutes(config, monitor) {
       canMonitor: config.monitor.adminOwners.has(owner(req)),
       configured: {
         live: true, realtime: true, llm: true,
-        weather: Boolean(config.tools.weather.baseUrl && (config.tools.weather.key || config.tools.weather.token)),
-        cuekb: Boolean(config.tools.cuekb.baseUrl && config.tools.cuekb.key && config.tools.cuekb.kbScopes.has(owner(req))),
-        tavily: Boolean(config.tools.tavily.key),
+        ...configuredServices(config.tools, owner(req)),
       },
     })))
     app.get('/api/voicechat/profile', wrap((req, res) => res.json(monitor.profile(owner(req), config.defaults))))

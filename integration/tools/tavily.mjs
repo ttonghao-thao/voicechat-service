@@ -5,10 +5,10 @@ const normalized = value => value.normalize('NFKC').toLowerCase().replace(/\s+/g
 
 export async function searchWeb(args, ctx, config, fetchImpl) {
   if (!config.key) throw unavailable('公开搜索尚未配置。')
-  const input = ctx.originalTask || ctx.transcript || ''
+  const inputs = [ctx.originalTask, ctx.transcript].filter(Boolean).map(normalized)
   const query = normalized(args.query)
-  if (ctx.privateKnowledge || !ctx.publicSearch || !input || !normalized(input).includes(query)
-    || privateText.test(input.normalize('NFKC')) || privateText.test(args.query.normalize('NFKC'))) {
+  if (ctx.privateKnowledge || !ctx.publicSearch || !inputs.length
+    || inputs.some(input => !input.includes(query) || privateText.test(input)) || privateText.test(query)) {
     throw new ToolError('PUBLIC_SEARCH_RESTRICTED', '公开搜索需要已授权、可与当前输入核对的公开查询。')
   }
   const payload = await fetchJson(fetchImpl, config.url, {

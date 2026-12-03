@@ -121,6 +121,7 @@ test('Tavily sends an independent public query and blocks private, ungrounded an
   for (const overrides of [
     { privateKnowledge: true }, { publicSearch: false }, { originalTask: 'F7005 全双工语音模型' },
     { originalTask: '内部资料：全双工语音模型' }, { originalTask: '查一下天气' },
+    { transcript: '解释一下原理' }, { transcript: '请核对内部资料里的全双工语音模型' },
   ]) {
     const result = await tools.execute('web_search', args, { ...scoped, ...overrides })
     assert.equal(result.errorCode, 'PUBLIC_SEARCH_RESTRICTED')

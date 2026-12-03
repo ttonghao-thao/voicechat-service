@@ -87,6 +87,7 @@ export async function externalFixture(t) {
     const live = path === '/v1/live/sessions'
     const info = {
       live, wire: [], socket, authorization: req.headers.authorization,
+      outputReceipts: ['conversation.item.done', 'conversation.item.created'],
       send: event => socket.send(JSON.stringify(event)),
     }
     connections.push(info)
@@ -99,8 +100,7 @@ export async function externalFixture(t) {
       } else if (event.type === 'session.update') {
         info.send({ type: 'session.updated', session: { id: 'native-realtime' } })
       } else if (event.type === 'conversation.item.create') {
-        info.send({ type: 'conversation.item.done', item: event.item })
-        info.send({ type: 'conversation.item.created', item: event.item })
+        for (const type of info.outputReceipts) info.send({ type, item: event.item })
       } else if (event.type === 'session.close') {
         info.send({ type: 'session.closed' })
         socket.close()

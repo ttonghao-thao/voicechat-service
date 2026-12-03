@@ -17,7 +17,7 @@
 | 对照模式 | Realtime 注册工具，`/v1/realtime`；同一门户可在新会话建立前选择模式 |
 | 增强 LLM | 可配置的 OpenAI-compatible 文本模型，支持原生 Function Calling |
 | 后台 Agent | Vercel AI SDK `ToolLoopAgent`，经 qwen-audio-agent BackendPort 扩展接入 |
-| 工具 | QWeather、CueKB（`search_product_knowledge`）、Tavily（公共 Web Search） |
+| 工具 | QWeather、Tavily（公共 Web Search）、可选 CueKB（`search_product_knowledge`），按配置及账号授权启用 |
 | 通用问答 | 增强 LLM 可直接回答，不注册 GENERAL_QA 工具；不另建 Router/分类服务 |
 | 部署 | qwen-audio-agent 与 Vercel AI SDK 共同构建为容器；Sophon 与增强 LLM 独立服务；Docker Compose 管理新增应用 |
 | 监控 | 复用上游日志与任务事件，补齐语音轮次、委派、工具、结果和延迟，提供轻量 Web 查询与评估 |
@@ -28,7 +28,7 @@ Tavily 为首版默认搜索 API，Brave 可作为后续替换项，不同时实
 
 - 自然闲聊、多轮语音、全双工及打断；复杂知识由增强 LLM 直接推理或调用工具。
 - Live 模式不注册具体业务工具给 Sophon；Sophon 判断是否委派并表达任务；后台 LLM 自主决定直接回答、调用工具或询问缺失信息。
-- Realtime 模式将同一套三种业务工具注册给 Sophon，由 Sophon 自己选择工具与参数，后台执行器只负责校验与执行；不绕经增强 LLM，确保 A/B 有意义。
+- Realtime 模式将当前账号可用的业务工具注册给 Sophon，由 Sophon 自己选择工具与参数，后台执行器只负责校验与执行；不绕经增强 LLM，确保 A/B 有意义。
 - ASR 开关不作为 Live 委派执行的依赖；记录能力与执行能力分离。
 - Web 门户可选择模式、配置角色和语言风格，查看会话及工具链路；保留上游现有交互。
 - 端到端监控覆盖未产生委派/工具调用的语音轮次，支持回归对比。
@@ -48,7 +48,7 @@ flowchart TD
     P -->|Live 委派 task| R[上游 Orchestration Runtime / Task Manager]
     R <--> B[自定义 BackendPort Adapter]
     B <--> A[AI SDK ToolLoopAgent]
-    A -->|工具选择与执行| T[共用三个业务工具]
+    A -->|工具选择与执行| T[按账号启用的业务工具]
     P -->|Realtime function call| T
     T -->|Realtime 工具结果| P
     R -->|Live 最终结果投递| P
@@ -59,7 +59,7 @@ flowchart TD
   P <-->|Live / Realtime WebSocket| S[Sophon 独立模型服务]
   A <-->|Chat Completions / tool_calls| L[增强文本 LLM 独立服务]
   T --> W[QWeather]
-  T --> K[CueKB]
+  T -.-> K[可选 CueKB]
   T --> E[Tavily]
   M --> V[(持久化数据卷)]
 ```
@@ -77,7 +77,7 @@ flowchart TD
 | 业务工具 | 调用真实 API、校验、权限、结果标准化 | 三个实现，两种模式共用 |
 | 监控 | 捕获可观察事件、查询、人工/测试集标注 | 复用上游日志，补齐缺失字段和 UI |
 
-Vercel AI SDK 是 npm 库，不是独立服务器。首版打包在 Gateway 容器内，不额外增加 HTTP 服务、RPC、双任务调度。若上游宿主版本无法同进程装配，先记录证据，再评估独立容器适配；不得直接扩大部署架构。增强模型不通过 Vercel AI Gateway，不要求 Vercel 云账号。
+Vercel AI SDK 是 npm 库，不是独立服务器。首版打包在 Gateway 容器内，不额外增加 HTTP 服务、RPC、双任务调度。若上游宿主版本无法同进程装配，先记录证据，再评估独立容器适配；不得直接扩大部署架构。GTCRN 和 DPDFNet 留待端到端功能验收后评估。增强模型不通过 Vercel AI Gateway，不要求 Vercel 云账号。
 
 ## 3. 工程组织与版本策略
 
@@ -160,7 +160,7 @@ sequenceDiagram
 必须保留原始委派 ID、task、可用转写、关联会话和轮次。优先使用公开事件扩展；若 Provider 接口只能归一化 function calls，则检查是否能映射成上游合法的后台任务创建路径（例如框架现有 `spawn_thinking` 语义），而不把具体工具注册给 Sophon。只有实测不能完成时，才在共享代码中增加最小事件桥接。禁止伪造不存在的上游方法，禁止改成 Responses Delegation 来绕过要求。
 
 - `client_event_id` 与服务器委派 ID 含义分开，按协议关联，不靠随机值猜测任务。
-- 每个委派只创建一个上游 Task；映射 `(ownerId, sessionId, delegationId) -> taskId`，处理重复事件。
+- 每个委派只创建一个上游 Task；映射 `(ownerId, sessionId, connectionGeneration, delegationId) -> taskId`，处理重复事件。
 - 返回结果时使用原始 delegation ID 和正确的 session；禁止跨会话投递。
 - 区分结果已发出、协议已确认、播放已开始、播放已完成；ACK 不代表用户已经听到。
 - ASR 关闭时，若 task 完整，直接执行。若 task 缺失且无可用文本，返回简短澄清或明确错误，不凭空构造意图，不把 ASR 设成强制路由前置条件。
@@ -169,7 +169,7 @@ sequenceDiagram
 
 优先复用 qwen 已有 OpenAI GA Realtime 兼容 Provider，测试自定义 URL、model、PCM 格式、工具注册与事件顺序。必要时只增加 `sophon-realtime` 配置/适配，不复制完整 Provider。
 
-流程：会话注册三个工具 Schema → Sophon 输出实际 function call → qwen 原有工具执行路径 → 共用工具实现 → 协议规定的 function output / continuation → Sophon 语音回答。对具体事件（如 `session.update`、`response.function_call_arguments.done`、`conversation.item.create`、`response.create`）必须根据真实服务版本确认；不要假设所有事件都需要发送或顺序完全一致。
+流程：会话注册当前账号可用的工具 Schema → Sophon 输出实际 function call → qwen 原有工具执行路径 → 共用工具实现 → 协议规定的 function output / continuation → Sophon 语音回答。对具体事件（如 `session.update`、`response.function_call_arguments.done`、`conversation.item.create`、`response.create`）必须根据真实服务版本确认；不要假设所有事件都需要发送或顺序完全一致。
 
 该模式默认禁用后台 `spawn_thinking`、自动搜索、通用编码工具等额外能力，避免混入第二条工具决策链。工具选择/参数由 Sophon 完成，不经增强 LLM。记录原始 call ID 与 tool call ID，统一使用同一工具实现，不重复写 API 调用逻辑。
 
@@ -199,7 +199,7 @@ GENERAL_QA 和 CLARIFY 是业务/评估标签，不是必须注册的工具，�
 
 ### 5.2 SDK 选型与核心示例
 
-依赖：`ai`（支持 ToolLoopAgent 的固定版本）、`@ai-sdk/openai-compatible`、上游现有 schema 库或 `zod`。以下采用 AI SDK 6 API 意图示例；以实际安装版本类型检查为准。
+依赖：`ai`（支持 ToolLoopAgent 的固定版本）、`@ai-sdk/openai-compatible`、上游现有 schema 库或 `zod`。以下是全部工具均已授权时的 AI SDK 6 API 意图示例；以实际安装版本类型检查为准。
 
 ```ts
 import { ToolLoopAgent, stepCountIs, tool } from 'ai';
@@ -252,6 +252,8 @@ async function runTask(task: NormalizedTask, ctx: TaskContext) {
 `TaskContext`、`NormalizedTask`、`normalizeFinalResult` 等为本项目拟议内部代码，不是 SDK 已有方法。SDK 自带工具循环，不再编写 `while(tool_calls)`；不得把 `toolChoice` 设置成 `required`。当 SDK 步数用尽、模型输出为空或只有未处理的 tool call 时，不能标记成功。达到上限时返回可核验的部分结果或明确未完成，不再无限调用。通过工具 wrapper 和 SDK 步骤回调记录工具、结果摘要和耗时（按版本确定回调签名）。不保存隐藏推理文本。
 
 ### 5.3 后台模型提示词
+
+下列示例对应全部工具都已启用的账号。实际代码在每个模型步骤根据可用工具生成查询指令，同时传入该会话的称呼与语言风格。CueKB 需要服务端配置和账号授权范围，公开搜索需要 Tavily 配置及账号同意。进入企业知识查询后，当前连接后续的后台模型步骤移除公开搜索。Realtime 的工具清单在建连时确定，执行时继续检查当前连接的公开搜索限制。
 
 ```text
 你是实时语音助手的后台任务执行智能体。你收到的是用户委派任务及必要会话上下文。
@@ -425,7 +427,7 @@ session.disconnected / error
 | qwen-audio-agent + Vercel AI SDK | 一个自构建应用容器，内含 Gateway、Web 静态资源、SDK 和工具适配 | CPU；仅暴露 Gateway 入口 |
 | Sophon Live Gateway + 推理引擎 | 使用现有独立模型服务/容器，按官方部署；如已有远端服务直接配置 | GPU；通过私有网络或 WSS 接入 |
 | 增强文本 LLM | 使用现有容器化模型 API/独立私有服务；若本地新部署，沿用已有推理镜像 | 视模型需求；只暴露可信 API |
-| CueKB | 使用现有服务，无需重部署知识库 | 私有 HTTP(S) |
+| CueKB | 可选。无配置即可省略服务，有配置时按账号授权接入 | 私有 HTTP(S) |
 | QWeather、Tavily | 外部 API | 受控 HTTPS 出站 |
 | 运维持久化 | 应用数据卷，优先复用上游状态目录 | 无独立数据库服务 |
 

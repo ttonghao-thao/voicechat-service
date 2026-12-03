@@ -13,7 +13,7 @@ try {
     ['direct', 'Briefly explain TCP vs UDP without tools.', 'direct_text'],
     ['tools', 'Use get_weather for Beijing today and state exactly what the tool returned.', 'tool_calls'],
   ]) {
-    const result = await run({ instruction, context: { ownerId: 'user_probe', originalTask: instruction }, signal })
+    const result = await run({ instruction, context: { ownerId: 'user_probe', originalTask: instruction, enabledTools: ['get_weather'] }, signal })
     console.log(JSON.stringify({ sample, branch: result.branch, llmCalls: result.llmCalls, calls: [...calls] }))
     if (result.branch !== branch || (sample === 'tools' && !calls.some(call => call.name === 'get_weather'))) process.exitCode = 1
   }

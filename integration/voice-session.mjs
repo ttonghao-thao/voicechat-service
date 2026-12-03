@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { providerKey, validTimeZone } from './config.mjs'
 import { pcmActivity } from './providers/audio.mjs'
 import { calendarDate } from './tools/weather.mjs'
-import { toolFailure, toolNames } from './tools/index.mjs'
+import { enabledToolNames, toolFailure, toolNames } from './tools/index.mjs'
 
 const turnIdleMs = 12_000
 const maxNativeIds = 4096
@@ -31,6 +31,7 @@ function semanticInstruction(task, transcript, history, settings) {
 export function voiceSessionFactory({ config, monitor, executionContexts, logger }) {
   return function createSession({ ownerId, sessionId, taskOperations, taskManager, isActive, getFrontend, emit }) {
     let settings = { ...config.defaults, locale: 'zh-CN' }
+    let enabledTools = []
     let generation = null
 
     function record(turn, type, data = {}, key) {
@@ -184,7 +185,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           objective: 'Sophon 语音查询',
           instruction,
           notificationPolicy: 'silent',
-          submissionKey: `sophon-live:${JSON.stringify([sessionId, id])}`,
+          submissionKey: `sophon-live:${JSON.stringify([sessionId, g.id, id])}`,
         }, { ownerId, sessionId, turnId: turn.id })
         entry.taskId = snapshot.id
         turn.taskId = snapshot.id
@@ -196,7 +197,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         g.active = entry
         executionContexts.set(entry.taskId, {
           ownerId, signal: g.signal, timeZone: settings.timeZone, locale: settings.locale, deadline, instruction,
-          originalTask: objective, publicSearch: settings.publicSearch,
+          originalTask: objective, transcript, publicSearch: settings.publicSearch, enabledTools,
+          role: { name: settings.name, instructions: settings.instructions, style: settings.style },
           markPrivate: () => { g.privateKnowledge = true },
           isPrivate: () => g.privateKnowledge,
           record(type, details) {
@@ -348,11 +350,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       configure(client) {
         const profile = monitor.profile(ownerId, config.defaults)
         settings = { ...profile, timeZone: validTimeZone(profile.timeZone || client.timeZone), locale: client.locale }
+        enabledTools = enabledToolNames(config.tools, ownerId, settings.publicSearch)
         return providerKey(settings.mode)
       },
       sessionOptions() {
         const { name, instructions, style } = settings
-        return { role: { name, instructions, style }, onWireSent }
+        return { role: { name, instructions, style }, enabledTools, onWireSent }
       },
       onReady(frontend) {
         disconnected()
@@ -418,7 +421,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           g.calls.set(id, entry)
           turn.behavior = 'function_call'
           if (toolNames.includes(event.name)) turn.tools.add(event.name)
-          if (event.name === 'search_product_knowledge') g.privateKnowledge = true
+          if (event.name === 'search_product_knowledge' && enabledTools.includes(event.name)) g.privateKnowledge = true
           record(turn, 'sophon.function.received', { callId: id, responseId: entry.responseId, tool: event.name })
         } else if (event.type.startsWith('response.')) observeResponse(g, event)
         else if (g.mode === 'realtime') observeRealtimeInput(g, event)
@@ -458,6 +461,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         }
         entry.entered = true
         const { turn } = entry
+        if (!enabledTools.includes(name)) {
+          turn.status = 'error'
+          turn.errorCode = 'TOOL_FORBIDDEN'
+          turn.finishedAt = Date.now()
+          record(turn, 'backend.tool.rejected', { tool: name, callId: entry.id, errorCode: turn.errorCode })
+          return toolFailure(turn.errorCode, '当前连接未启用此查询。')
+        }
         const signal = AbortSignal.any([g.signal, context.signal])
         if ((turn.toolStarted || 0) >= config.agent.maxToolCalls) {
           return toolFailure('AGENT_TOOL_LIMIT', '本轮已达到工具调用上限。')

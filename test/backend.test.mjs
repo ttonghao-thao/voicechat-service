@@ -9,7 +9,7 @@ const configFor = (service, overrides = {}) => ({
   baseUrl: `http://${service.origin}/v1`, model: 'private-test-model', key: 'fixture-private',
   maxSteps: 5, maxToolCalls: 6, timeoutMs: 1000, ...overrides,
 })
-const context = { ownerId: 'user_alpha', originalTask: '北京明天天气', timeZone: 'Asia/Shanghai' }
+const context = { ownerId: 'user_alpha', originalTask: '北京明天天气', timeZone: 'Asia/Shanghai', enabledTools: ['get_weather'] }
 
 test('BackendPort conforms to upstream lifecycle, subscription and owner-scoped cancellation', async () => {
   await verifyBackendAdapterConformance({
