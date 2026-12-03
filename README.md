@@ -7,6 +7,7 @@
 独立云主机通过 Docker Compose 运行 Gateway、ACME 验证入口和 HTTPS/WSS 入口。公网访问地址为 `https://122.51.233.77:8087/c`，云主机在私网 `10.0.0.5` 绑定端口。部署使用 Let’s Encrypt 公信 IP 证书，由宿主 systemd 定时调用 Certbot 容器续签，再平滑重载 Nginx。浏览器使用系统信任库。
 
 - [从空主机部署、配置 `.env`、签发及自动续签](docs/deployment.md)
+- [已有部署升级与回滚](docs/deployment.md#后续版本升级)
 
 ## 本机 HTTP 调试
 

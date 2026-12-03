@@ -4,7 +4,7 @@ services:
       context: .
       args:
         VOICECHAT_REVISION: ${VOICECHAT_REVISION:-unknown}
-    image: voicechat-service:local
+    image: voicechat-service:${VOICECHAT_IMAGE_TAG:-local}
     init: true
     restart: unless-stopped
     read_only: true
@@ -23,7 +23,7 @@ services:
     stop_grace_period: 30s
 
   acme:
-    profiles: [https]
+    profiles: [acme]
     image: &nginx-image nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
     restart: unless-stopped
     read_only: true
@@ -37,7 +37,7 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ./state/acme-webroot
+        source: '${VOICECHAT_ACME_WEBROOT:-./state/acme-webroot}'
         target: /var/www/letsencrypt
         read_only: true
         bind:
@@ -52,8 +52,6 @@ services:
     restart: unless-stopped
     read_only: true
     depends_on:
-      acme:
-        condition: service_started
       voice-agent:
         condition: service_healthy
     ports:
@@ -94,8 +92,13 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ./state/acme-webroot
+        source: '${VOICECHAT_ACME_WEBROOT:-./state/acme-webroot}'
         target: /var/www/letsencrypt
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./state/acme-webroot
+        target: /voicechat-state
         bind:
           create_host_path: false
       - certbot-logs:/var/log/letsencrypt
