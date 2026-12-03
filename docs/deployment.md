@@ -2,13 +2,13 @@
 
 应用需要 Linux 容器环境、Docker Engine 及支持 `up --wait` 的 Compose v2 插件。按宿主发行版安装即可。获取代码和执行命令需要 Git 与常用 Shell 工具。Node、Nginx、Certbot 5.10 已放入镜像。项目签发脚本需支持 `config --environment` 的 Compose（已检查 v2.39.4），并在宿主调用 OpenSSL 进行 IP、证书链及私钥校验，自动续签由 systemd 调度。采用外部证书平台时由该平台调度续签。已在隔离 Ubuntu 26.04 ARM64 上验证此前的容器构建、签发及自动续签链路。 [Docker Engine 安装](https://docs.docker.com/engine/install/) · [验收记录](acceptance.md)
 
-## 1. 获取代码并配置 .env
+## 1. 获取代码并配置 `.env`
 
-在云平台确认公网 `122.51.233.77` 的 TCP `80` 和 `8087` 映射到私网 `10.0.0.5` 的同端口。确认 `10.0.0.5` 已配置在宿主机网卡上，云安全组与主机防火墙允许对应入站连接，Certbot 可以访问外网 TCP `443`。使用 HTTP-01 签发与续签时，公网 `80/TCP` 需要持续到达挑战入口。 [HTTP-01 验证规则](https://letsencrypt.org/docs/challenge-types/#http-01-challenge)
+以下命令以公网 IP `122.51.233.77`、宿主机私网 IP `10.0.0.5` 为例。先确认私网 IP 已配置在宿主机网卡上，云平台将公网 TCP `8087` 和 `80` 分别映射到宿主机的同端口，安全组和防火墙允许这些入站连接。Certbot 需要访问外网 TCP `443`。
 
 ```sh
 ip -4 -br addr
-sudo ss -ltn '( sport = :80 or sport = :8087 )'
+sudo ss -ltn '( sport = :80 or sport = :8080 or sport = :8087 )'
 sudo docker version
 sudo docker compose version
 
@@ -23,15 +23,19 @@ openssl rand -hex 32
 vi .env
 ```
 
-### 配置 `.env`
+### 云主机端口与证书
 
-仓库内的 `compose.yaml` 已包含云主机使用的端口、服务和证书挂载。把以下值写入 `.env` 原有的同名字段。`/etc/letsencrypt` 保存 Certbot 账号、证书和续期配置。改变 `WEB_TLS_CERTBOT_DIR` 时，后面的目录初始化和证书检查命令也使用该绝对路径。
+在 `.env` 里更新同名字段，按实际云主机替换公私网 IP。所有监听和映射端口从 `.env` 读取。
 
 ```dotenv
 COMPOSE_PROFILES=https
 VOICECHAT_HTTPS_BIND_IP=10.0.0.5
-VOICECHAT_HTTPS_PORT=8087
+APP_PORT=1801
+VOICECHAT_HTTPS_CONTAINER_PORT=1802
+VOICECHAT_ACME_CONTAINER_PORT=1803
 VOICECHAT_HOST_PORT=8080
+VOICECHAT_HTTPS_PORT=8087
+VOICECHAT_ACME_HOST_PORT=80
 APP_ALLOWED_ORIGINS=https://122.51.233.77:8087
 WEB_TLS_CERTBOT_DIR=/etc/letsencrypt
 WEB_TLS_CERT_NAME=122.51.233.77
@@ -40,14 +44,17 @@ WEB_TLS_EMAIL=
 VOICECHAT_ACME_WEBROOT=
 ```
 
-| 服务 | 端口或运行方式 |
-| --- | --- |
-| `voice-agent` | 容器内 `0.0.0.0:8080`，宿主 HTTP 调试为 `127.0.0.1:8080`，状态保存到 `voice-state` 卷。Compose 固定容器内的 `APP_HOST`、`APP_PORT` 和 `APP_STATE_DIR`。 |
-| `acme` | 项目管理证书且使用独立 HTTP 入口时，签发脚本启动该服务。它在 `10.0.0.5:80` 提供 `state/acme-webroot` 的验证文件。 |
-| `https` | `10.0.0.5:8087`，处理浏览器 HTTPS 和 WSS，再转发给 Gateway。Nginx 只读挂载指定的证书 lineage。 |
-| `certbot` | 按需运行的 Certbot 5.10 容器。它写入验证目录和证书目录，续期时沿用签发保存的 webroot 配置。 |
+| 请求 | 云主机监听 | 容器监听 | 对应 `.env` 字段 |
+| --- | --- | --- | --- |
+| 公网 HTTPS/WSS | `10.0.0.5:8087` | `https:1802` | `VOICECHAT_HTTPS_PORT` → `VOICECHAT_HTTPS_CONTAINER_PORT` |
+| 公网 HTTP-01 验证 | `10.0.0.5:80` | `acme:1803` | `VOICECHAT_ACME_HOST_PORT` → `VOICECHAT_ACME_CONTAINER_PORT` |
+| 本机 HTTP 调试 | `127.0.0.1:8080` | `voice-agent:1801` | `VOICECHAT_HOST_PORT` → `APP_PORT` |
 
-`10.0.0.5` 用于宿主机端口绑定和云平台映射。公网证书的 IP SAN 是 `122.51.233.77`，浏览器直接打开 `https://10.0.0.5:8087` 会遇到名称校验错误。私网用户也从 `https://122.51.233.77:8087` 登录，前提是其网络可以访问该公网 IP。私网链路的独立检查见第 5 步。 [RFC 1918 私网范围](https://www.rfc-editor.org/rfc/rfc1918#section-3) · [CA/Browser Forum 公信证书规则](https://cabforum.org/working-groups/server/baseline-requirements/requirements/)
+容器监听使用 `1800`–`1899`，公网业务入口使用 `8000`–`8099`。HTTPS 容器使用 `APP_PORT` 转发给 Gateway，Gateway 健康检查也使用同一字段。Certbot 按需运行，通过挂载目录写入挑战文件和证书。
+
+Let’s Encrypt 在签发和续期时始终从公网 TCP `80` 发起 HTTP-01 验证。若将 `VOICECHAT_ACME_HOST_PORT` 改为 `8088` 等宿主端口，云平台或现有网关须把公网 `80` 转发到该端口。 [HTTP-01 验证规则](https://letsencrypt.org/docs/challenge-types/#http-01-challenge)
+
+公网证书的 IP SAN 是 `122.51.233.77`，浏览器应使用 `https://122.51.233.77:8087` 验证 TLS 身份。私网访问方式见第 5 步。 [TLS 身份匹配规则](https://datatracker.ietf.org/doc/html/rfc9525#section-6)
 
 ### 启动必填项
 
@@ -55,26 +62,17 @@ VOICECHAT_ACME_WEBROOT=
 | --- | --- |
 | `GATEWAY_AUTH_SECRET` | 填第一段随机值，至少 32 个字符。 |
 | `GATEWAY_ACCESS_KEYS` | 填 JSON 账号数组，例如 `GATEWAY_ACCESS_KEYS='[{"owner_id":"user_operator","token":"替换为第二段随机值"}]'`。每个账号使用各自的 `user_*` ID 和至少 24 个字符的随机 token。 |
-| `SOPHON_LIVE_URL`、`SOPHON_REALTIME_URL` | 填容器可访问的完整 WebSocket 地址，路径分别是 `/v1/live/sessions` 和 `/v1/realtime`。公网链路使用 `wss://`。 |
+| `SOPHON_LIVE_URL`、`SOPHON_REALTIME_URL` | 两项均须填写，使用容器可访问的完整 WebSocket 地址，通常路径分别为 `/v1/live/sessions` 和 `/v1/realtime`。公网链路使用 `wss://`。 |
 | `SOPHON_MODEL` | 填 Sophon 实际部署的模型 ID。项目实机验收以目标 32B-4bit 为准。 |
 | `LLM_BASE_URL`、`LLM_MODEL` | 填增强模型的 OpenAI-compatible API 根路径及实际模型 ID，例如 `https://llm.example.internal/v1`。 |
 
-### 按部署填写的字段
+按服务的鉴权要求填入 Sophon 和增强 LLM 的 API Key。QWeather、CueKB、Tavily 和运维管理员按需配置。模型和工具服务地址须从容器网络可达。每项默认值、格式和范围见 [`.env` 字段说明](#env-字段说明)。
 
-| 字段 | 配置方式 |
-| --- | --- |
-| `SOPHON_API_KEY`、`SOPHON_LIVE_API_KEY`、`SOPHON_REALTIME_API_KEY` | 按 Sophon 的鉴权要求填写。协议专用 Key 优先于共用 Key。 |
-| `SOPHON_MODE`、`SOPHON_LIVE_PCM_RATE`、`SOPHON_VOICE` | 默认 `live`。Live 采样率按服务端设为 `16000` 或 `24000`，音色可留空。Live ASR 与 Realtime 自带的 back office 开关在 Sophon 服务端管理，Realtime 对照部署关闭自带 back office。 |
-| `LLM_API_KEY` | 按增强 LLM API 的鉴权要求填写。 |
-| `MONITOR_ADMIN_OWNERS`、`MONITOR_CONTENT_ENABLED`、`MONITOR_RETENTION_DAYS` | 可将助理运维账号按逗号加入列表，ID 必须出现在 `GATEWAY_ACCESS_KEYS`。默认关闭正文持久化，记录保留 30 天。 |
-| `QWEATHER_API_BASE_URL`、`QWEATHER_API_KEY`、`QWEATHER_BEARER_TOKEN` | 启用天气时填账号专属 API 地址和 API Key 或 Bearer Token，Bearer Token 优先。 |
-| `CUEKB_API_BASE_URL`、`CUEKB_API_KEY`、`CUEKB_OWNER_KB_IDS`、`CUEKB_VOICE_TOKEN_BUDGET` | 启用企业知识检索时填服务地址、服务账号 Key 和按 owner 授权的知识库 UUID 列表，例如 `CUEKB_OWNER_KB_IDS='{"user_operator":["<KB UUID>"]}'`。语音证据默认预算 120 token。 |
-| `TAVILY_API_KEY` | 启用公开搜索时填 API Key，然后在角色与模式页面打开公开搜索。 |
-| `AGENT_MAX_STEPS`、`AGENT_MAX_TOOL_CALLS`、`AGENT_TIMEOUT_MS`、`TOOL_TIMEOUT_MS` | 可保留模板默认值 `5`、`6`、`30000`、`8000`。 |
+保存 `.env` 后检查 Compose 配置。
 
-内网模型及工具地址也以容器网络可达为准。宿主机上额外运行的服务需要提供容器可访问的地址。
-
-第一阶段部署可省略全部 `CUEKB_*` 字段，Compose 无需启动 CueKB。启用 CueKB 时，只有配置了服务地址、服务凭据且拥有非空知识库授权的账号才会获得企业知识工具。Tavily 需要服务 Key 和该账号在「角色与模式」中启用公网检索。角色、语言风格和公网检索偏好在新语音会话生效。基础知识问答可直接回答，最新公开信息才需要联网核对。
+```sh
+sudo docker compose --env-file .env config --quiet
+```
 
 ## 2. 生成或复用证书
 
@@ -87,30 +85,6 @@ sudo ./deploy/ensure-https-certificate.sh
 证书目录和 lineage 必须归负责签发的项目或平台管理，避免覆盖其他服务在用的证书。Certbot 在同一 lineage 归档被替换的证书，运行容器继续读取 `live` 中的有效链接。若 lineage 目录损坏导致 Certbot 拒绝更新，先保留原目录以便恢复，改用空的项目专用证书目录或未占用的 `WEB_TLS_CERT_NAME` 重跑。变更 lineage 时保留实际的 `WEB_TLS_PUBLIC_IP`，完成第 4 步后再处理旧目录。
 
 云主机 TCP 80 已有 HTTP 入口时，可以让该入口提供同一个 `/.well-known/acme-challenge/` webroot。配置 `VOICECHAT_ACME_WEBROOT` 为该入口实际读取的宿主机绝对目录，再执行签发命令。如果已有平台负责证书签发和续期，按[同机多个项目的证书](#同机多个项目的证书)配置。
-
-### 同机多个项目的证书
-
-共用与否取决于访问身份和私钥权限。同一公网 IP 的不同端口可以共用覆盖该 IP 的证书。多域名共用时，SAN 需要覆盖各域名。项目间需要隔离私钥时分别签发。多个独立证书也可复用同一个 TCP 80 的挑战入口。HTTPS 端口须各自空闲，或由统一反向代理分流。 [TLS 身份匹配规则](https://datatracker.ietf.org/doc/html/rfc9525#section-6)
-
-如果由已有平台统一管理证书，将 `.env` 中 `WEB_TLS_CERTBOT_DIR` 及 `WEB_TLS_CERT_NAME` 指向 Certbot 布局下的同一 lineage。容器只读挂载对应的 `live/<name>` 和 `archive/<name>`。该模式直接执行第 3 步和第 4 步，统一平台负责签发和续期。从旧部署切换时，先停用项目自己的续期 timer。若项目原来占用宿主 TCP 80，停止旧 `acme` 容器并由新入口接管。以下命令针对已安装项目 timer 的既有部署。
-
-```sh
-renew_timer=$(systemd-escape --path --template='voicechat-cert-renew@.timer' "$(pwd -P)")
-sudo systemctl disable --now "$renew_timer"
-while renew_state=$(systemctl show -p ActiveState --value "${renew_timer%.timer}.service"); do
-  case "$renew_state" in inactive|failed) break ;; esac
-  sleep 1
-done
-sudo docker compose --env-file .env --profile acme stop acme
-```
-
-在平台的续期成功钩子中调用以下命令，并让其他使用方各自重载服务。
-
-```sh
-cd /opt/voicechat-service
-sudo docker compose --env-file .env --profile https exec -T https nginx -t &&
-sudo docker compose --env-file .env --profile https exec -T https nginx -s reload
-```
 
 ## 3. 构建镜像
 
@@ -140,11 +114,11 @@ systemctl list-timers "$renew_timer"
 
 Let’s Encrypt 短期 IP 证书有效期为 160 小时。timer 每天检查两次，允许最多一小时随机延迟，开机后补跑停机期间错过的检查。Certbot 成功续期后记录待重载状态，脚本执行 `nginx -t` 和平滑重载。重载失败会保留待办状态，并在下一次检查重试。 [证书有效期](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [Certbot 续期钩子](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates) · [Nginx 平滑重载](https://nginx.org/en/docs/control.html)
 
-执行一次续期演练并检查 timer 的日志。
+项目自管证书时，执行一次续期演练并检查 timer 的日志。演练使用 `.env` 指定的 lineage。
 
 ```sh
-sudo docker compose --env-file .env run --rm --no-deps certbot renew \
-  --cert-name 122.51.233.77 --dry-run --no-random-sleep-on-renew
+sudo docker compose --env-file .env run --rm --no-deps --entrypoint /bin/sh certbot -ec \
+  'exec certbot renew --cert-name "$WEB_TLS_CERT_NAME" --dry-run --no-random-sleep-on-renew'
 sudo journalctl -u "${renew_timer%.timer}.service" -n 50 --no-pager
 ```
 
@@ -163,9 +137,50 @@ curl --noproxy '*' --connect-to 122.51.233.77:8087:10.0.0.5:8087 \
   -fsS -o /dev/null -w '%{http_code}\n' https://122.51.233.77:8087/c
 ```
 
+## 修改端口
+
+在 `.env` 中修改对应字段。更换公网 HTTPS 端口时，同时更新云平台映射、安全组和防火墙，并把 `APP_ALLOWED_ORIGINS` 改为实际公网 URL 的 Origin。重建容器后新端口生效。 [端口映射与对应字段](#云主机端口与证书)
+
+```sh
+vi .env
+sudo docker compose --env-file .env config --quiet
+sudo docker compose --env-file .env up -d --no-build --wait
+sudo docker compose --env-file .env ps
+```
+
+如果部署使用项目独立 ACME 入口，运行以下命令重建该服务，再从公网确认 TCP `80` 可到达新的监听端口。
+
+```sh
+sudo docker compose --env-file .env up -d --no-build --wait acme
+```
+
+## 同机多个项目的证书
+
+同一公网 IP 的不同端口可以共用覆盖该 IP 的证书。多域名共用时，SAN 需要覆盖各域名。项目间需要隔离私钥时分别签发。多个独立证书也可复用同一个 TCP `80` 的挑战入口。HTTPS 端口须各自空闲，或由统一反向代理分流。 [TLS 身份匹配规则](https://datatracker.ietf.org/doc/html/rfc9525#section-6)
+
+如果由已有平台统一管理证书，将 `.env` 中 `WEB_TLS_CERTBOT_DIR` 及 `WEB_TLS_CERT_NAME` 指向 Certbot 布局下的同一 lineage。容器只读挂载对应的 `live/<name>` 和 `archive/<name>`。该模式直接执行第 3 步和第 4 步中的容器启动命令，由统一平台负责签发和续期。从旧部署切换时，先停用项目自己的续期 timer。若项目原来占用宿主 TCP `80`，停止旧 `acme` 容器并由新入口接管。以下命令针对已安装项目 timer 的既有部署。
+
+```sh
+renew_timer=$(systemd-escape --path --template='voicechat-cert-renew@.timer' "$(pwd -P)")
+sudo systemctl disable --now "$renew_timer"
+while renew_state=$(systemctl show -p ActiveState --value "${renew_timer%.timer}.service"); do
+  case "$renew_state" in inactive|failed) break ;; esac
+  sleep 1
+done
+sudo docker compose --env-file .env --profile acme stop acme
+```
+
+在平台的续期成功钩子中调用以下命令，并让其他使用方各自重载服务。
+
+```sh
+cd /opt/voicechat-service
+sudo docker compose --env-file .env --profile https exec -T https nginx -t &&
+sudo docker compose --env-file .env --profile https exec -T https nginx -s reload
+```
+
 ## 后续版本升级
 
-沿用同一个项目目录、Compose 项目名、`voice-state` 数据卷、`.env` 和证书管理方式。以下命令在原部署目录执行。先备份配置、记下当前 Git 版本和运行中的旧镜像，再快进到 GitHub `main`，比较模板后手动补齐现有 `.env`。
+沿用同一个项目目录、Compose 项目名、`voice-state` 数据卷、`.env` 和证书管理方式。将命令里的 `/opt/voicechat-service` 替换为原部署目录。先备份配置、记下当前 Git 版本和运行中的旧镜像，再快进到 GitHub `main`，比较模板后补齐现有 `.env`。
 
 ```sh
 cd /opt/voicechat-service
@@ -184,7 +199,9 @@ git pull --ff-only origin main &&
 git diff "$(cat "$backup_dir/revision")" HEAD -- .env.example
 ```
 
-创建新镜像标签。镜像构建完成后，进入维护窗口，暂停 Gateway 并备份状态卷。备份校验成功后才更新 `.env` 的 `VOICECHAT_IMAGE_TAG` 并启动。公网入口、证书目录和 lineage 沿用现有配置。项目自管且仍使用独立挑战入口时，确认 `acme` 正在运行，必要时执行第 2 步命令。
+从旧版端口配置升级时，在现有 `.env` 中将 `APP_PORT=8080` 改为 `APP_PORT=1801`。补齐 `VOICECHAT_HTTPS_CONTAINER_PORT=1802`、`VOICECHAT_ACME_CONTAINER_PORT=1803` 和 `VOICECHAT_ACME_HOST_PORT=80`。使用原部署的公网端口、证书路径和凭据。运行 `sudo docker compose --env-file .env config --quiet` 检查后再继续。
+
+创建新镜像标签。镜像构建完成后，进入维护窗口，暂停 Gateway 并备份状态卷。备份校验成功后更新 `.env` 的 `VOICECHAT_IMAGE_TAG` 并启动。
 
 ```sh
 (
@@ -203,6 +220,8 @@ git diff "$(cat "$backup_dir/revision")" HEAD -- .env.example
   sudo docker compose --env-file .env up -d --no-build --wait
 )
 ```
+
+项目使用独立 ACME 入口时，接着执行 `sudo docker compose --env-file .env up -d --no-build --wait acme`，应用新的 ACME 监听配置。
 
 按第 5 步验证客户端 HTTPS 和通话。若启动失败，保留日志、旧镜像和升级前的卷备份。状态格式兼容时，可以恢复备份的 `.env` 并切回旧镜像。
 
@@ -234,5 +253,85 @@ sudo journalctl -u "${renew_timer%.timer}.service" -n 50 --no-pager
 
 ```sh
 sudo systemctl disable --now "$renew_timer"
-sudo docker compose --env-file .env --profile acme down
+sudo docker compose --env-file .env --profile https --profile acme down
 ```
+
+## `.env` 字段说明
+
+「空」表示保留 `KEY=`，必填项须在启动前按实际部署填写。模型和工具 URL 可包含协议、主机、端口和路径，账号和密钥写在独立字段中。JSON 值用单引号包住。 [`.env.example`](../.env.example)
+
+### Compose 与端口
+
+| 字段 | 默认值 | 用途与可配置值 |
+| --- | --- | --- |
+| `COMPOSE_PROFILES` | 空 | 空值只启动 Gateway。填 `https` 启动 HTTPS/WSS。需要随应用启动独立 HTTP-01 入口时填 `https,acme`。证书脚本按需运行 `certbot`。 |
+| `APP_PORT` | `1801` | Gateway 监听端口，也是 Compose 映射目标、HTTPS 上游和健康检查端口。Compose 部署使用 `1800`–`1899`。直接运行 `npm start` 时可用 `1`–`65535`，`0` 由系统分配临时端口。 |
+| `VOICECHAT_HTTPS_CONTAINER_PORT` | `1802` | HTTPS/WSS 容器监听端口，使用 `1800`–`1899`。 |
+| `VOICECHAT_ACME_CONTAINER_PORT` | `1803` | ACME 容器监听端口，使用 `1800`–`1899`。 |
+| `VOICECHAT_HOST_PORT` | `8080` | Gateway 在宿主机 `127.0.0.1` 上的 HTTP 调试端口，使用空闲的 `8000`–`8099`。 |
+| `VOICECHAT_HTTPS_BIND_IP` | `127.0.0.1` | HTTPS 和 ACME 在宿主机上的绑定地址。云部署填网卡绑定的私网 IPv4，`0.0.0.0` 绑定全部 IPv4 接口。 |
+| `VOICECHAT_HTTPS_PORT` | `8087` | HTTPS/WSS 在宿主机发布的端口，使用空闲的 `8000`–`8099`。变更时同步更新云平台映射和浏览器 Origin。 |
+| `VOICECHAT_ACME_HOST_PORT` | `80` | ACME 在宿主机发布的端口。直连使用 `80`。已有转发时可选空闲端口（如 `8088`），并将公网 `80` 转发到该端口。 |
+| `VOICECHAT_IMAGE_TAG` | `local` | 应用镜像标签，可填 Git 短 SHA、发布版本或其他合法 Docker 标签。 |
+| `VOICECHAT_REVISION` | `unknown` | 构建时写入镜像标签 `org.opencontainers.image.revision` 的源码版本，发布构建传入 Git commit SHA。 |
+
+### HTTPS 与证书
+
+| 字段 | 默认值 | 用途与可配置值 |
+| --- | --- | --- |
+| `WEB_TLS_CERTBOT_DIR` | `/etc/letsencrypt` | 存放 Certbot 账号、`live`、`archive` 和 `renewal` 的宿主机绝对路径。使用已有证书时填对应 Certbot 目录。 |
+| `WEB_TLS_CERT_NAME` | `voicechat` | Certbot lineage 名，例如 `voicechat` 或 `122.51.233.77`。允许字母、数字、点、下划线和连字符。单独的 `.` 和 `..` 无效。 |
+| `WEB_TLS_PUBLIC_IP` | 空 | 项目自管证书的公网 IPv4。空值时从 `WEB_TLS_CERT_NAME` 取 IPv4，非 IPv4 格式的 lineage 须填写此项。平台代管证书可留空。 |
+| `WEB_TLS_EMAIL` | 空 | 注册和接收 ACME 通知的运维邮箱，例如 `ops@example.com`。空值使用无邮箱注册。 |
+| `VOICECHAT_ACME_WEBROOT` | 空 | 空值使用 `./state/acme-webroot` 和项目独立 ACME 入口。共用现有 HTTP 入口时填写该入口提供挑战文件的已存在宿主机绝对目录。 |
+
+### Gateway 与运维
+
+| 字段 | 默认值 | 用途与可配置值 |
+| --- | --- | --- |
+| `APP_HOST` | `127.0.0.1` | `npm start` 的监听地址，可填本机 IP 或 `0.0.0.0`。Compose 容器使用 `0.0.0.0`，发布范围由端口绑定控制。 |
+| `APP_STATE_DIR` | `./state` | `npm start` 的可写状态目录，支持绝对路径或相对当前目录。Compose 使用 `voice-state` 卷挂载到 `/data`。 |
+| `APP_ALLOWED_ORIGINS` | 空 | 额外允许的浏览器 Origin，逗号分隔。支持 HTTPS 和本机 loopback HTTP。填写 scheme、主机和非默认端口，例如 `https://122.51.233.77:8087`。空值使用 Gateway 自身规则。 |
+| `GATEWAY_AUTH_SECRET` | 空，必填 | Gateway 签名密钥，至少 32 字符。用 `openssl rand -hex 32` 生成并保存在 `.env`。 |
+| `GATEWAY_ACCESS_KEYS` | 空，必填 | 1–100 条账号记录组成的 JSON 数组。`owner_id` 为唯一 `user_` 加 1–123 个字母、数字、点、下划线或连字符。`token` 为 24–256 字符的独立随机值。可选 `label` 最多 80 字符。 |
+| `MONITOR_ADMIN_OWNERS` | 空 | 可查询运维信息的 owner ID，逗号分隔，须出现在 `GATEWAY_ACCESS_KEYS` 中。空值表示无运维管理员。 |
+| `MONITOR_CONTENT_ENABLED` | `false` | 是否持久化运维记录正文，接受 `true` 或 `false`。 |
+| `MONITOR_RETENTION_DAYS` | `30` | 运维记录保留天数，接受 `1`–`365` 的整数。 |
+
+### Sophon
+
+| 字段 | 默认值 | 用途与可配置值 |
+| --- | --- | --- |
+| `SOPHON_MODE` | `live` | 新账号默认语音模式，接受 `live` 或 `realtime`。已有账号在「角色与模式」设置。 |
+| `SOPHON_LIVE_URL` | 空，必填 | Sophon Live 的 `wss://` 或 `ws://` URL，通常路径为 `/v1/live/sessions`。 |
+| `SOPHON_REALTIME_URL` | 空，必填 | Sophon Realtime 的 `wss://` 或 `ws://` URL，通常路径为 `/v1/realtime`。 |
+| `SOPHON_MODEL` | 空，必填 | Sophon 部署实际接受的模型 ID。 |
+| `SOPHON_VOICE` | 空 | 服务端支持的音色 ID，空值使用服务端默认。 |
+| `SOPHON_API_KEY` | 空 | Sophon 共用 Key。专用 Key 为空时使用，共用与专用 Key 均为空时发送无鉴权请求。 |
+| `SOPHON_LIVE_API_KEY` | 空 | Live 专用 Key，空值使用 `SOPHON_API_KEY`。 |
+| `SOPHON_REALTIME_API_KEY` | 空 | Realtime 专用 Key，空值使用 `SOPHON_API_KEY`。 |
+| `SOPHON_LIVE_PCM_RATE` | `16000` | Live PCM 采样率，单位 Hz，按服务端配置选 `16000` 或 `24000`。 |
+
+Live ASR 与 Realtime 内置 back office 的开关由 Sophon 服务端管理。Realtime 对照部署使用关闭内置 back office 的配置。
+
+### 增强模型与工具
+
+| 字段 | 默认值 | 用途与可配置值 |
+| --- | --- | --- |
+| `LLM_BASE_URL` | 空，必填 | OpenAI-compatible API 根 URL，支持 `https://` 或 `http://`，例如 `https://llm.example.internal/v1`。 |
+| `LLM_API_KEY` | 空 | 增强模型服务的 API Key，空值发送无鉴权请求。 |
+| `LLM_MODEL` | 空，必填 | 增强模型服务实际接受的模型 ID。 |
+| `AGENT_MAX_STEPS` | `5` | 单次 Agent 任务的步骤上限，接受 `1`–`12` 的整数。 |
+| `AGENT_MAX_TOOL_CALLS` | `6` | 单次 Agent 任务的工具调用上限，接受 `1`–`24` 的整数。 |
+| `AGENT_TIMEOUT_MS` | `30000` | 单次 Agent 任务超时，单位毫秒，接受 `1000`–`120000` 的整数。 |
+| `TOOL_TIMEOUT_MS` | `8000` | 单次工具请求超时，单位毫秒，接受 `100`–`60000` 的整数。 |
+| `QWEATHER_API_BASE_URL` | 空 | 账号专属的 HTTP(S) API 根 URL。启用天气须同时配置 Key 或 Bearer Token。 |
+| `QWEATHER_API_KEY` | 空 | QWeather API Key，在 `QWEATHER_BEARER_TOKEN` 为空时使用。 |
+| `QWEATHER_BEARER_TOKEN` | 空 | QWeather Bearer 的原始 token，优先于 `QWEATHER_API_KEY`。 |
+| `CUEKB_API_BASE_URL` | 空 | CueKB HTTP(S) API 根 URL。启用企业检索须同时配置服务账号 Key 和该 Gateway 账号的知识库授权。 |
+| `CUEKB_API_KEY` | 空 | CueKB 服务账号 API Key。空值关闭企业检索。 |
+| `CUEKB_OWNER_KB_IDS` | `{}` | JSON 对象。键为 Gateway owner ID，值为该账号授权的 `1`–`50` 个知识库 UUID。空对象表示无授权。 |
+| `CUEKB_VOICE_TOKEN_BUDGET` | `120` | 语音证据预算，单位 token，接受 `32`–`4096` 的整数。 |
+| `TAVILY_API_KEY` | 空 | Tavily API Key。填入后还须由账号在「角色与模式」开启公网检索。 |
+
+CueKB 未接入时可省略全部 `CUEKB_*` 字段。角色、语言风格和公网检索偏好在新语音会话生效。

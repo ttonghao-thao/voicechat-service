@@ -111,6 +111,10 @@ export function loadToolConfig(env = process.env) {
   }
 }
 
+export function loadAppPort(env = process.env) {
+  return integer(env, 'APP_PORT', 1801, 0, 65535)
+}
+
 export function loadConfig(env = process.env) {
   const mode = text(env, 'SOPHON_MODE') || 'live'
   if (!modes.includes(mode)) throw new Error('SOPHON_MODE must be live or realtime')
@@ -128,7 +132,7 @@ export function loadConfig(env = process.env) {
   }
   return {
     host: text(env, 'APP_HOST') || '127.0.0.1',
-    port: integer(env, 'APP_PORT', 8080, 0, 65535),
+    port: loadAppPort(env),
     stateDir: resolve(text(env, 'APP_STATE_DIR') || 'state'),
     origins: text(env, 'APP_ALLOWED_ORIGINS').split(',').map(value => value.trim()).filter(Boolean),
     gatewaySecret: secret,

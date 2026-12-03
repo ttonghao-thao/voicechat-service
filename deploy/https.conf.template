@@ -6,11 +6,11 @@ map $http_upgrade $connection_upgrade {
 upstream voice_gateway {
     zone voice_gateway 64k;
     resolver 127.0.0.11 valid=10s ipv6=off;
-    server voice-agent:8080 resolve;
+    server voice-agent:${APP_PORT} resolve;
 }
 
 server {
-    listen 8443 ssl;
+    listen ${VOICECHAT_HTTPS_CONTAINER_PORT} ssl;
     server_name _;
 
     ssl_certificate /etc/nginx/tls/live/current/fullchain.pem;

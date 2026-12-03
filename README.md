@@ -6,14 +6,15 @@
 
 独立云主机通过 Docker Compose 运行 Gateway、ACME 验证入口和 HTTPS/WSS 入口。公网访问地址为 `https://122.51.233.77:8087/c`，云主机在私网 `10.0.0.5` 绑定端口。部署使用 Let’s Encrypt 公信 IP 证书，由宿主 systemd 定时调用 Certbot 容器续签，再平滑重载 Nginx。浏览器使用系统信任库。
 
-- [从空主机部署、配置 `.env`、签发及自动续签](docs/deployment.md)
+- [从空主机部署、签发及自动续签](docs/deployment.md)
+- [端口调整](docs/deployment.md#修改端口)与 [`.env` 字段说明](docs/deployment.md#env-字段说明)
 - [已有部署升级与回滚](docs/deployment.md#后续版本升级)
 
 ## 本机 HTTP 调试
 
-从 `.env.example` 复制 `.env` 并填写启动必填项。将 `COMPOSE_PROFILES` 留空，确认 `VOICECHAT_HOST_PORT=8080`，运行 `docker compose up -d --build`，打开 `http://127.0.0.1:8080/c#d.<账号 token>`。 [启动必填项](docs/deployment.md#启动必填项)
+从 `.env.example` 复制 `.env` 并填写启动必填项。将 `COMPOSE_PROFILES` 留空，运行 `docker compose --env-file .env up -d --build --wait`，打开 `http://127.0.0.1:8080/c#d.<账号 token>`。宿主调试端口由 `VOICECHAT_HOST_PORT` 配置，容器监听由 `APP_PORT` 配置，默认 `1801`。 [启动必填项](docs/deployment.md#启动必填项)
 
-## 运维
+## 本机运维
 
 ```sh
 docker compose logs --tail=100 voice-agent

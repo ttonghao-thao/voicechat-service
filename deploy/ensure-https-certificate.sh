@@ -18,6 +18,7 @@ value() {
 certbot_dir=$(value WEB_TLS_CERTBOT_DIR)
 certbot_dir=${certbot_dir:-/etc/letsencrypt}
 cert_name=$(value WEB_TLS_CERT_NAME)
+cert_name=${cert_name:-voicechat}
 public_ip=$(value WEB_TLS_PUBLIC_IP)
 public_ip=${public_ip:-$cert_name}
 email=$(value WEB_TLS_EMAIL)

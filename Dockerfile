@@ -13,7 +13,7 @@ ARG VOICECHAT_REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/ttonghao-thao/voicechat-service" \
       org.opencontainers.image.revision="${VOICECHAT_REVISION}" \
       io.voicechat.qwen-audio-agent.revision="e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5"
-ENV NODE_ENV=production APP_HOST=0.0.0.0 APP_PORT=8080 APP_STATE_DIR=/data
+ENV NODE_ENV=production APP_HOST=0.0.0.0 APP_STATE_DIR=/data
 RUN install -d -o node -g node -m 0700 /data
 COPY --from=build /app/node_modules/ node_modules/
 COPY --from=build /app/.build/qwen/package.json /app/.build/qwen/LICENSE /app/.build/qwen/NOTICE /app/.build/qwen/THIRD_PARTY_NOTICES.md .build/qwen/
@@ -24,6 +24,5 @@ COPY --from=build /app/.build/qwen/web/dist/ .build/qwen/web/dist/
 COPY integration/ integration/
 COPY scripts/health.mjs scripts/health.mjs
 USER node
-EXPOSE 8080
 HEALTHCHECK --interval=20s --timeout=5s --start-period=10s --retries=3 CMD ["node", "scripts/health.mjs"]
 CMD ["node", "--disable-warning=ExperimentalWarning", "integration/main.mjs"]

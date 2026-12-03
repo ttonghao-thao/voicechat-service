@@ -12,10 +12,10 @@ services:
     env_file: .env
     environment:
       APP_HOST: 0.0.0.0
-      APP_PORT: '8080'
+      APP_PORT: ${APP_PORT:-1801}
       APP_STATE_DIR: /data
     ports:
-      - '127.0.0.1:${VOICECHAT_HOST_PORT:-8080}:8080'
+      - '127.0.0.1:${VOICECHAT_HOST_PORT:-8080}:${APP_PORT:-1801}'
     volumes:
       - voice-state:/data
     tmpfs:
@@ -27,12 +27,15 @@ services:
     image: &nginx-image nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
     restart: unless-stopped
     read_only: true
+    environment:
+      VOICECHAT_ACME_CONTAINER_PORT: ${VOICECHAT_ACME_CONTAINER_PORT:-1803}
+      NGINX_ENVSUBST_FILTER: '^VOICECHAT_ACME_CONTAINER_PORT$'
     ports:
-      - '${VOICECHAT_HTTPS_BIND_IP:-127.0.0.1}:80:8080'
+      - '${VOICECHAT_HTTPS_BIND_IP:-127.0.0.1}:${VOICECHAT_ACME_HOST_PORT:-80}:${VOICECHAT_ACME_CONTAINER_PORT:-1803}'
     volumes:
       - type: bind
-        source: ./deploy/acme.conf
-        target: /etc/nginx/conf.d/default.conf
+        source: ./deploy/acme.conf.template
+        target: /etc/nginx/templates/default.conf.template
         read_only: true
         bind:
           create_host_path: false
@@ -43,6 +46,7 @@ services:
         bind:
           create_host_path: false
     tmpfs:
+      - /etc/nginx/conf.d
       - /var/cache/nginx
       - /var/run
 
@@ -54,12 +58,16 @@ services:
     depends_on:
       voice-agent:
         condition: service_healthy
+    environment:
+      APP_PORT: ${APP_PORT:-1801}
+      VOICECHAT_HTTPS_CONTAINER_PORT: ${VOICECHAT_HTTPS_CONTAINER_PORT:-1802}
+      NGINX_ENVSUBST_FILTER: '^(APP_PORT|VOICECHAT_HTTPS_CONTAINER_PORT)$'
     ports:
-      - '${VOICECHAT_HTTPS_BIND_IP:-127.0.0.1}:${VOICECHAT_HTTPS_PORT:-8087}:8443'
+      - '${VOICECHAT_HTTPS_BIND_IP:-127.0.0.1}:${VOICECHAT_HTTPS_PORT:-8087}:${VOICECHAT_HTTPS_CONTAINER_PORT:-1802}'
     volumes:
       - type: bind
-        source: ./deploy/https.conf
-        target: /etc/nginx/conf.d/default.conf
+        source: ./deploy/https.conf.template
+        target: /etc/nginx/templates/default.conf.template
         read_only: true
         bind:
           create_host_path: false
@@ -77,6 +85,7 @@ services:
         bind:
           create_host_path: false
     tmpfs:
+      - /etc/nginx/conf.d
       - /var/cache/nginx
       - /var/run
 
