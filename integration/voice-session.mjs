@@ -36,8 +36,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function record(turn, type, data = {}, key) {
       monitor.record(turn, type, data, key)
-      if (type === 'sophon.delegation.suppressed' || (
-        data.tool === 'web_search' && ['backend.tool.restricted', 'backend.tool.completed'].includes(type)
+      if (['sophon.delegation.suppressed', 'voice.output.wait_elapsed',
+        'sophon.result.no_followup_audio'].includes(type) || (
+        ['web_search', 'get_weather'].includes(data.tool)
+        && ['backend.tool.restricted', 'backend.tool.completed'].includes(type)
       )) {
         logger.info(type, { ownerId, sessionId, turnId: turn.id, ...data })
       }
@@ -71,8 +73,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const timer = setTimeout(() => {
         g.timers.delete(turn)
         if (generation !== g || g.active?.turn === turn || turn.status !== 'observing') return
-        if (turn.behavior === 'unknown' && turn.observation === 'complete' && !turn.audioObserved) {
-          turn.behavior = 'no_response'
+        if (turn.behavior === 'unknown' && (turn.observation === 'complete' || g.liveTurn === turn) && !turn.audioObserved) {
+          if (turn.observation === 'complete') turn.behavior = 'no_response'
+          record(turn, 'voice.output.wait_elapsed', {
+            waitingMs: turnIdleMs, observation: turn.observation,
+            inputPcmObserved: g.mode === 'live' ? g.liveTurn === turn : undefined,
+          })
         }
         turn.status = 'observed'
         turn.finishedAt = Date.now()
@@ -133,6 +139,17 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       entry.turn.sentMono = performance.now()
       smallSet(g.receipts, eventId, entry, 512)
       record(entry.turn, 'sophon.result.sent', { delegationId: entry.id, taskId: entry.taskId, clientEventId: eventId })
+      const timer = setTimeout(() => {
+        g.resultTimers.delete(entry)
+        if (generation === g && g.inputSequence === entry.inputSequence && !entry.followupAudioObserved) {
+          record(entry.turn, 'sophon.result.no_followup_audio', {
+            delegationId: entry.id, taskId: entry.taskId,
+            acknowledged: Boolean(entry.turn.resultAcknowledgedAt), waitingMs: turnIdleMs,
+          })
+        }
+      }, turnIdleMs)
+      g.resultTimers.set(entry, timer)
+      timer.unref()
       return true
     }
 
@@ -173,7 +190,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       if (turn.endedMono !== undefined && turn.observation === 'complete') {
         turn.delegationMs = Math.round(turn.delegatedMono - turn.endedMono)
       }
-      record(turn, 'sophon.delegation.received', { delegationId: id, offsetMs: event.offsetMs, hasTask: Boolean(task) }, `delegation:${id}`)
+      record(turn, 'sophon.delegation.received', {
+        delegationId: id, offsetMs: event.offsetMs, hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript),
+      }, `delegation:${id}`)
       if (aligned) finishCaption(g)
       if (!task && !transcript) {
         turn.status = 'error'
@@ -274,8 +293,17 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const requestId = event.response?.metadata?.qwen_audio_request_id
         const continued = g.continuations.get(requestId)
         if (continued) g.continuations.delete(requestId)
-        const turn = continued || (g.turn && Date.now() - (g.turn.endedAt || g.turn.startedAt) < turnIdleMs ? g.turn : null)
-        if (turn) smallSet(g.responses, responseId, { turn, resultSpeech: Boolean(continued), voiced: false })
+        const recentSpeech = g.mode === 'live'
+          && performance.now() - (g.lastLiveOutputMono ?? g.lastVoice?.mono ?? -Infinity) < turnIdleMs
+        const liveResult = g.liveResult && (recentSpeech
+          || Date.now() - g.liveResult.turn.resultAcknowledgedAt < turnIdleMs) ? g.liveResult : null
+        const liveTurn = liveResult?.turn || (recentSpeech ? g.liveTurn : null)
+        const turn = continued || liveTurn
+          || (g.turn && Date.now() - (g.turn.endedAt || g.turn.startedAt) < turnIdleMs ? g.turn : null)
+        if (turn) {
+          smallSet(g.responses, responseId, { turn, liveResult, resultSpeech: Boolean(continued), voiced: false })
+          if (liveTurn) event.__voiceLivePresentation = { turnId: turn.id, taskId: liveResult?.taskId || null }
+        }
       }
       return g.responses.get(responseId) || null
     }
@@ -286,10 +314,25 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const { turn } = response
       const id = event.response?.id || event.response_id
       if (event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta') {
-        if (!response.voiced && (event.__sophonVoiced ?? pcmActivity(event.delta, g.frontend.provider.outputSampleRate).voiced)) {
+        const voiced = event.__sophonVoiced ?? (!response.voiced && pcmActivity(event.delta, g.frontend.provider.outputSampleRate).voiced)
+        if (voiced && g.mode === 'live') g.lastLiveOutputMono = performance.now()
+        if (!response.voiced && voiced) {
           response.voiced = true
           turn.audioObserved = true
-          record(turn, 'voice.output.non_silent', { responseId: id })
+          record(turn, 'voice.output.non_silent', {
+            responseId: id, ...(g.mode === 'live' && g.lastVoice ? {
+              sinceInputVoiceMs: Math.round(performance.now() - g.lastVoice.mono),
+              inputEndedObserved: Boolean(turn.endedAt),
+            } : {}),
+          })
+          if (response.liveResult && !response.liveResult.followupAudioObserved) {
+            response.liveResult.followupAudioObserved = true
+            clearTimeout(g.resultTimers.get(response.liveResult))
+            g.resultTimers.delete(response.liveResult)
+            record(turn, 'sophon.result.followup_audio_candidate', {
+              delegationId: response.liveResult.id, taskId: response.liveResult.taskId, responseId: id,
+            })
+          }
         }
       } else if (['response.output_audio_transcript.done', 'response.audio_transcript.done'].includes(event.type)) {
         if (!turn.answer) turn.answer = clip(event.transcript, 1600)
@@ -343,6 +386,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       generation = null
       if (!g) return
       clearTimeout(g.captionTimer)
+      for (const timer of g.resultTimers.values()) clearTimeout(timer)
       for (const timer of g.timers.values()) clearTimeout(timer)
       g.controller.abort()
       if (g.active) {
@@ -378,7 +422,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           id: frontend.connectionId, mode: frontend.provider.key === providerKey('realtime') ? 'realtime' : 'live',
           frontend, controller, signal: controller.signal, delegations: new Map(), calls: new Map(), receipts: new Map(),
           items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(),
-          timers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
+          timers: new Map(), resultTimers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
         }
       },
       onDisconnected: disconnected,
@@ -390,13 +434,19 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (!durationMs) return
         if (voiced) {
           if (!g.voiceMs) g.voiceStart = { at: Date.now(), mono: performance.now() }
-          if (g.mode === 'live' && g.voiceMs < 120 && g.voiceMs + durationMs >= 120) g.inputSequence++
+          const inputStarted = g.mode === 'live' && g.voiceMs < 120 && g.voiceMs + durationMs >= 120
+          if (inputStarted) {
+            g.inputSequence++
+            g.liveResult = null
+            g.lastLiveOutputMono = null
+          }
           g.voiceMs += durationMs
           g.gapMs = 0
           g.lastVoice = { at: Date.now(), mono: performance.now() }
           if (g.voiceMs >= 120 && (!g.turn || g.turn.endedAt || g.turn.finishedAt)) {
             newTurn(g, 'partial', g.voiceStart)
           }
+          if (inputStarted) g.liveTurn = g.turn
         } else if (g.voiceMs) {
           g.gapMs += durationMs
           if (g.gapMs >= 450) {
@@ -419,6 +469,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           if (entry) {
             g.receipts.delete(event.clientEventId)
             entry.turn.resultAcknowledgedAt = Date.now()
+            if (entry.inputSequence === g.inputSequence) g.liveResult = entry
             record(entry.turn, 'sophon.result.acknowledged', { delegationId: entry.id, taskId: entry.taskId, clientEventId: event.clientEventId })
           }
         } else if (g.mode === 'realtime' && event.type === 'sophon.function.ack') {
@@ -459,7 +510,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           if (response.resultSpeech && turn.sentMono !== undefined) {
             turn.resultVoiceMs ??= Math.round(performance.now() - turn.sentMono)
           }
-          if (turn.behavior === 'unknown') turn.behavior = 'direct_response'
+          if (['unknown', 'no_response'].includes(turn.behavior)) turn.behavior = 'direct_response'
         } else if (phase === 'completed') {
           turn.playbackCompletedAt = Date.now()
         } else {

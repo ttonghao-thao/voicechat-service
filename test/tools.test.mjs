@@ -161,6 +161,15 @@ test('today news uses a shared verbatim topic and excludes stale, undated and fu
     start_date: '2026-12-03', end_date: '2026-12-05',
     include_published_date: true, filter_by_published_date: true, include_answer: false, include_raw_content: false,
   })
+  const longer = await tools.execute('web_search', {
+    query: '今日发布的科技新闻，告诉我一条新闻的内容和来源。',
+  }, { ...scoped, transcript: '请查询今天的科技新闻，告诉我一条新闻的内容和来源。' })
+  assert.equal(longer.status, 'ok')
+  assert.deepEqual(requests[1], requests[0])
+  const unmatched = await tools.execute('web_search', {
+    query: '今日发布的其他科技新闻，告诉我一条新闻的内容和来源。',
+  }, scoped)
+  assert.equal(unmatched.errorCode, 'PUBLIC_SEARCH_RESTRICTED')
   results = results.slice(0, 3)
   const empty = await tools.execute('web_search', args, scoped)
   assert.equal(empty.status, 'not_found')
@@ -169,7 +178,7 @@ test('today news uses a shared verbatim topic and excludes stale, undated and fu
 
   const restricted = await tools.execute('web_search', args, { ...scoped, originalTask: '今日的国内互联网新闻' })
   assert.equal(restricted.errorCode, 'PUBLIC_SEARCH_RESTRICTED')
-  assert.equal(requests.length, 2)
+  assert.equal(requests.length, 3)
 })
 
 test('latest news defaults to dated recent results and archive searches retain broad retrieval', async () => {

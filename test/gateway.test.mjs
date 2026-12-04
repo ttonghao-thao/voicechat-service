@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createService } from '../integration/service.mjs'
+import { voiceSessionFactory } from '../integration/voice-session.mjs'
+import { buildConversationTurns, mergeConversationHistory, upsertAssistantTranscript } from '../.build/qwen/web/src/message-order.js'
 import { audio, authRequest, complete, connectVoice, eventually, externalFixture, fixtureConfig,
   kbId, ownerA, ownerB, requestTool, silentLogger } from './fixtures.mjs'
 
@@ -27,6 +29,84 @@ function delegation(id, task) {
 function liveOutput(native, voiced = true) {
   native.send({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
 }
+
+test('Live preserves separate playback IDs while grouping caption chunks within each observed utterance', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'voice-segments')
+  const native = upstream.connections[0]
+  const sendInput = voiced => client.send({ type: 'audio.append', audio: audio(16000, voiced) })
+  const voicedInputs = () => native.wire.filter(event => event.type === 'session.input_audio.append').length
+  let segments = 0
+  async function emitSegment(content) {
+    const eventId = 'live-audio-' + ++segments
+    const frame = { type: 'session.output_audio.delta', event_id: eventId, delta: audio(16000) }
+    native.send(frame)
+    native.send(frame)
+    const start = await eventually(() => client.events.filter(event => event.type === 'response.started')[segments - 1],
+      'Live playback segment')
+    const caption = { type: 'session.output_transcript.delta', event_id: 'live-text-' + segments, delta: content }
+    native.send(caption)
+    native.send(caption)
+    client.send({ type: 'playback.started', responseId: start.responseId })
+    for (let i = 0; i < 3; i++) liveOutput(native, false)
+    const final = await client.wait('transcript.final', event => event.responseId === start.responseId)
+    assert.equal(final.content, content)
+    client.send({ type: 'playback.ended', responseId: start.responseId })
+    assert.equal(client.events.filter(event => event.type === 'audio.delta' && event.responseId === start.responseId
+      && event.audio === frame.delta).length, 1)
+    return final
+  }
+  sendInput(true)
+  sendInput(true)
+  await eventually(() => voicedInputs() >= 2, 'first utterance reaching provider')
+  const first = await emitSegment('嗨，有')
+  const next = await emitSegment('什么事吗？')
+  assert.ok(first.turnId)
+  assert.equal(next.turnId, first.turnId)
+  assert.notEqual(next.responseId, first.responseId)
+  const punctuation = await emitSegment('。我在听。')
+  assert.equal(punctuation.turnId, first.turnId)
+  native.send(delegation('same-turn-query', '解释 TCP 和 UDP 的差异'))
+  await eventually(() => app.monitor.detail(ownerA.owner_id, first.turnId)?.resultAcknowledgedAt,
+    'Live commentary receipt')
+  const result = await emitSegment('以下是查询结果。')
+  assert.equal(result.turnId, first.turnId)
+  assert.ok(result.taskId)
+  for (let i = 0; i < 5; i++) sendInput(false)
+  sendInput(true)
+  sendInput(true)
+  await eventually(() => voicedInputs() >= 9, 'new utterance reaching provider')
+  const later = await emitSegment('新问题的答复。')
+  assert.ok(later.turnId)
+  assert.notEqual(later.turnId, first.turnId)
+  const messages = [first, next, punctuation, result, later].reduce((items, event) =>
+    upsertAssistantTranscript(items, { ...event, id: `voice:${event.responseId}`, final: true }), [])
+  assert.deepEqual(buildConversationTurns(messages, []).map(turn => turn.beforeActivities.map(item => item.content)),
+    [['嗨，有什么事吗？我在听。', '以下是查询结果。'], ['新问题的答复。']])
+  const history = [first, next].map(event => ({ ...event, id: `voice:assistant:${event.responseId}` }))
+  assert.equal(mergeConversationHistory(messages, history).length, messages.length)
+})
+
+test('Live records no downstream audio after observed PCM without claiming a provider VAD turn', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const events = []
+  const createSession = voiceSessionFactory({
+    config: { defaults: {}, sophon: { model: 'fixture-live' } },
+    monitor: { record: (turn, type, details) => events.push({ type, behavior: turn.behavior, ...details }) },
+    logger: silentLogger,
+  })
+  const session = createSession({ taskManager: { subscribe: () => () => {} } })
+  t.after(() => session.close())
+  session.onReady({ connectionId: 'live-test', provider: { key: 'sophon-live' } })
+  for (const voiced of [true, true, false, false, false, false, false]) {
+    session.onAudio(audio(16000, voiced), 16000)
+  }
+  t.mock.timers.tick(12000)
+  assert.deepEqual(events.find(event => event.type === 'voice.output.wait_elapsed'), {
+    type: 'voice.output.wait_elapsed', behavior: 'unknown', waitingMs: 12000,
+    observation: 'partial', inputPcmObserved: true,
+  })
+})
 
 test('Live registers client delegation only and binds a complete ASR-off task to one upstream Task and correlated commentary', async t => {
   const { upstream, app, origin, request } = await create(t)

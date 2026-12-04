@@ -7,7 +7,9 @@ import { audio, eventually, externalFixture, fixtureConfig, ownerA, silentLogger
 
 test('actual Chrome authenticates, starts browser voice, saves settings and displays owner operations', async t => {
   const upstream = await externalFixture(t)
-  const config = fixtureConfig(t, upstream, { TAVILY_API_KEY: 'tavily-fixture' })
+  const config = fixtureConfig(t, upstream, {
+    TAVILY_API_KEY: 'tavily-fixture', SOPHON_MODEL: 'Sophon-Realtime-32B-Flash-4bit',
+  })
   const app = await createService(config, { logger: silentLogger })
   const server = app.start()
   await once(server, 'listening')
@@ -30,6 +32,23 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   assert.match(await voice.locator('header .brand > div').innerText(), /^voicechat-service\b/)
   const turnOn = voice.getByRole('button', { name: /开启麦克风|Enable microphone/i }).first()
   const turnOff = voice.getByRole('button', { name: /麦克风静音|Mute microphone/i }).first()
+  for (const [width, height] of [[320, 740], [390, 844], [844, 390]]) {
+    await page.setViewportSize({ width, height })
+    const layout = await voice.locator('main.app').evaluate(app => {
+      const model = app.querySelector('.model-status b')
+      const head = app.querySelector('header').getBoundingClientRect()
+      const mic = app.querySelector('header button.voice').getBoundingClientRect()
+      const composer = app.querySelector('.multimodal-composer').getBoundingClientRect()
+      return {
+        modelFits: model.scrollWidth <= model.clientWidth,
+        micFits: mic.top >= head.top && mic.bottom <= head.bottom,
+        inputFits: composer.top >= head.bottom && composer.bottom <= innerHeight,
+      }
+    })
+    assert.deepEqual(layout, { modelFits: true, micFits: true, inputFits: true }, `${width}x${height}`)
+    assert.ok(await voice.getByRole('textbox', { name: '输入文字或图片' }).isVisible())
+  }
+  await page.setViewportSize({ width: 1280, height: 720 })
   await turnOn.click()
   const native = await eventually(() => upstream.connections[0], 'browser Live connection')
   await eventually(() => native.wire.find(event => event.type === 'session.input_audio.append'), 'browser microphone frames', 4500)

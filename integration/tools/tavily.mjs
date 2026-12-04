@@ -11,6 +11,9 @@ const yesterday = /昨天|昨日|\byesterday\b/iu
 const latest = /最新|实时|刚刚|\b(?:latest|real-time|breaking)\b/iu
 const requestPrefix = /^(?:(?:请|麻烦你?|帮我|为我|联网|查询|查找|查一下|查一查|搜索|搜一下|检索)\s*)+/u
 const timePrefix = /^(?:(?:(?:今天|今日|昨天|昨日|最新|实时|近期|刚刚|\d{4}(?:年\d{1,2}月\d{1,2}日|-\d{2}-\d{2}))\s*)+(?:的?\s*(?:发布|刊发|报道|公布))?的?\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent)\s+)/iu
+// The model may copy both the subject and the request about how to report it.
+// Keep the topic before the output instruction and verify it against each input.
+const newsOutputInstruction = /[，,。；;]\s*(?:请)?(?:告诉我|给我|列出|简述|总结|说明)(?:[一二两三四五\d]+条)?(?:新闻|报道|(?:其|这些|它的)?(?:内容|来源|标题|要点|摘要))/u
 const periods = {
   week: /本周|这周|(?:最近|过去|近)(?:一周|七天|7天)|\b(?:this week|past week|last seven days)\b/iu,
   month: /本月|这个月|(?:最近|过去|近)(?:一[个]?月|三十天|30天)|\b(?:this month|past month)\b/iu,
@@ -70,10 +73,11 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
   const news = !archive && (args.topic === 'news' || newsTerms.test(text))
   const matches = value => inputs.every(input => input.includes(normalized(value)))
   let query = args.query
-  if (!matches(query)) {
+  if (!matches(query) || (news && newsOutputInstruction.test(query))) {
     // A temporal prefix can differ between Live's paraphrase and the ASR
     // text. Search only an exact shared topic and carry time as parameters.
-    const topic = news ? query.replace(requestPrefix, '').replace(timePrefix, '').replace(/[。！？!?]+$/u, '').trim() : ''
+    const topic = news ? query.split(newsOutputInstruction, 1)[0]
+      .replace(requestPrefix, '').replace(timePrefix, '').replace(/[。！？!?]+$/u, '').trim() : ''
     if (topic.length < 3 || !matches(topic)) {
       refuse(ctx, 'query_not_in_current_input', {
         taskMatches: ctx.originalTask ? normalized(ctx.originalTask).includes(normalized(query)) : null,

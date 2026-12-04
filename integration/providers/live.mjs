@@ -12,6 +12,16 @@ export function createLiveProtocol(rate, { emit } = {}) {
   let transcript = ''
   let discardUntilQuiet = false
   let earlyText = ''
+  const outputIds = new Set()
+
+  function repeated(event) {
+    const id = event.event_id
+    if (typeof id !== 'string' || !id || id.length > 180) return false
+    if (outputIds.has(id)) return true
+    outputIds.add(id)
+    if (outputIds.size > 1024) outputIds.delete(outputIds.values().next().value)
+    return false
+  }
 
   function finish(status = 'completed') {
     if (!responseId) return []
@@ -62,6 +72,7 @@ export function createLiveProtocol(rate, { emit } = {}) {
     interruptPlayback({ stop } = {}) {
       if (!stop) return null
       discardUntilQuiet = quietMs < 250
+      earlyText = ''
       for (const event of finish('cancelled')) emit?.(event)
       return null
     },
@@ -80,9 +91,9 @@ export function createLiveProtocol(rate, { emit } = {}) {
         case 'session.input_transcript.delta':
           return { type: 'sophon.input_transcript', delta: event.delta, startMs: event.start_ms, endMs: event.end_ms, eventId: event.event_id }
         case 'session.output_audio.delta':
-          return output(event.delta)
+          return repeated(event) ? null : output(event.delta)
         case 'session.output_transcript.delta': {
-          if (typeof event.delta !== 'string' || discardUntilQuiet) return null
+          if (typeof event.delta !== 'string' || repeated(event) || discardUntilQuiet) return null
           if (!responseId) {
             earlyText = (earlyText + event.delta).slice(-256)
             return null

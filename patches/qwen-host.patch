@@ -355,19 +355,44 @@ index 5722d46..3fd6e78 100644
        pendingProviderInputs.clear()
        toolScope.abort(new Error('Client disconnected'))
 diff --git a/web/src/App.jsx b/web/src/App.jsx
-index 2130121..c29d758 100644
 --- a/web/src/App.jsx
 +++ b/web/src/App.jsx
-@@ -1407,3 +1407,3 @@ export default function App() {
+@@ -8,6 +8,7 @@
+ } from 'react'
+ import {
+   buildConversationTurns,
++  isLiveSegment,
+   discardUserTranscript,
+   mergeConversationHistory,
+   upsertAssistantTranscript,
+@@ -818,6 +819,9 @@
+     }
+     if (event.type === 'transcript.final' && event.role === 'assistant') {
+       if (event.turnId === currentTurnId.current) setActivity(t('待命'))
++      // Live commentary can be followed by a progress segment. Retain the
++      // authoritative task card when the segment's content has no delivery receipt.
++      if (event.origin === 'model' && isLiveSegment(`voice:${event.responseId}`)) return
+       const presentedTaskIds = new Set(
+         event.taskIds?.length ? event.taskIds : [event.taskId].filter(Boolean),
+       )
+@@ -1405,7 +1409,7 @@
+     desktopOrbMode ? ' desktop-conversation-panel' : ''
+   }`}>
      <header>
 -      <div className="brand"><span>V</span><div>qwen-audio-agent<small>REALTIME VOICE · LIVE</small></div></div>
 +      <div className="brand"><span>V</span><div>voicechat-service<small>REALTIME VOICE · LIVE</small></div></div>
        <a
-@@ -1498,3 +1498,3 @@ export default function App() {
+         className="backend"
+         href={backend.url || undefined}
+@@ -1496,7 +1500,7 @@
+           <span />
+         </button>
          <p>VOICE FRONTEND</p>
 -        <h1>{t('你说，我来调度。')}</h1>
 +        <h1>{t('你好，今天想聊点什么。')}</h1>
          <small>{voice.error || activity}</small>
+       </div>
+
 diff --git a/web/src/i18n.js b/web/src/i18n.js
 index c673726..a4d6411 100644
 --- a/web/src/i18n.js
@@ -377,3 +402,218 @@ index c673726..a4d6411 100644
 -  '你说，我来调度。': 'You speak, I orchestrate.',
 +  '你好，今天想聊点什么。': 'Hello, what would you like to talk about today?',
    '试着说': 'Try saying',
+diff --git a/server/src/conversation/conversation-sync.mjs b/server/src/conversation/conversation-sync.mjs
+--- a/server/src/conversation/conversation-sync.mjs
++++ b/server/src/conversation/conversation-sync.mjs
+@@ -135,10 +135,12 @@
+     historyPosition = null,
+     final = true,
+   }, { notify = true } = {}) {
+-    const normalized = clean(content)
++    const text = clean(content)
+     // Runtime sources record final text only. Do not let an accidental partial
+     // create (or overwrite) a durable message or consume its history position.
+-    if (final === false || !id || !normalized) return null
++    if (final === false || !id || !text) return null
++    const normalized = /^voice:assistant:sophon_[\da-f-]+$/i.test(id)
++      ? String(content).replace(/\s+/g, ' ') : text
+     const state = this.state(ownerId, sessionId)
+     const existing = state.byId.get(id)
+     if (existing) {
+diff --git a/server/src/voice/realtime-presentation-runtime.mjs b/server/src/voice/realtime-presentation-runtime.mjs
+--- a/server/src/voice/realtime-presentation-runtime.mjs
++++ b/server/src/voice/realtime-presentation-runtime.mjs
+@@ -173,10 +173,11 @@
+       : null
+     const fallback = {
+       turnId: event.__voiceContext?.turnId
++        || event.__voiceLivePresentation?.turnId
+         || automaticTurn?.turnId
+         || this.turns.committedTurnId
+         || this.turns.turnId,
+-      taskId: event.__voiceContext?.taskId || null,
++      taskId: event.__voiceContext?.taskId || event.__voiceLivePresentation?.taskId || null,
+       origin: event.__voiceOrigin || 'model',
+       authorizationId: event.__voiceContext?.authorizationId || null,
+       turnGeneration: Number.isInteger(event.__voiceContext?.turnGeneration)
+diff --git a/web/src/composer/MultimodalComposer.jsx b/web/src/composer/MultimodalComposer.jsx
+--- a/web/src/composer/MultimodalComposer.jsx
++++ b/web/src/composer/MultimodalComposer.jsx
+@@ -34,7 +34,6 @@
+
+ export default function MultimodalComposer({
+   onSend,
+-  compact = false,
+ }) {
+   const [text, setText] = useState('')
+   const [attachments, setAttachments] = useState([])
+@@ -142,9 +141,8 @@
+       <textarea
+         value={text}
+         rows="1"
+-        placeholder={compact
+-          ? t('输入文字或图片')
+-          : t('输入文字，或粘贴、拖入图片和文件')}
++        placeholder={t('输入文字或图片')}
++        aria-label={t('输入文字或图片')}
+         onChange={event => setText(event.target.value)}
+         onPaste={event => {
+           const files = event.clipboardData?.files
+diff --git a/web/src/message-order.js b/web/src/message-order.js
+--- a/web/src/message-order.js
++++ b/web/src/message-order.js
+@@ -10,6 +10,15 @@
+ export function finalAssistantContent(content, streamedContent = '') {
+   const final = String(content || '').replace(/\r\n?/g, '\n').trim()
+   return final || String(streamedContent || '')
++}
++
++export function isLiveSegment(id) {
++  return /^(?:voice:(?:assistant:)?)sophon_[\da-f-]+$/i.test(id)
++}
++
++function assistantContent(id, content, streamed = '') {
++  if (isLiveSegment(id) && String(content || '').trim()) return content
++  return finalAssistantContent(content, streamed)
+ }
+
+ function turnTimestamp(turnId) {
+@@ -48,9 +57,12 @@
+ export function mergeConversationHistory(items, history = []) {
+   const currentIds = new Set(items.map(message => message.id))
+   const restored = history.flatMap(message => {
+-    const id = String(message.id || message.messageId || '')
+-    const content = String(message.content || '').trim()
+-    if (!id || !content || currentIds.has(id)) return []
++    const restoredId = String(message.id || message.messageId || '')
++    const id = isLiveSegment(restoredId) ? restoredId.replace(/^voice:assistant:/, 'voice:') : restoredId
++    const text = String(message.content || '')
++    if (!id || !text.trim() || currentIds.has(id)) return []
++    const liveSegment = isLiveSegment(id)
++    const content = liveSegment ? text : text.trim()
+     return [{
+       id,
+       role: message.role === 'user' ? 'user' : 'assistant',
+@@ -61,7 +73,7 @@
+       inputs: message.inputs || [],
+       citations: message.citations || [],
+       source: message.source || 'conversation-history',
+-      ...(message.source === 'agent-presentation'
++      ...(liveSegment ? { origin: 'model' } : message.source === 'agent-presentation'
+         ? { origin: 'announcement' }
+         : {}),
+       createdAt: Number(message.createdAt) || 0,
+@@ -119,7 +131,7 @@
+     return insertByTurn(items, {
+       id,
+       role: 'assistant',
+-      content: final ? finalAssistantContent(content) : content || '',
++      content: final ? assistantContent(id, content) : content || '',
+       turnId,
+       taskId,
+       taskIds,
+@@ -133,7 +145,7 @@
+   next[index] = {
+     ...existing,
+     content: final
+-      ? finalAssistantContent(content, existing.content)
++      ? assistantContent(id, content, existing.content)
+       : existing.content + (content || ''),
+     turnId: turnId || existing.turnId,
+     taskId: taskId || existing.taskId,
+@@ -157,6 +169,35 @@
+     ...turn.tasks.map(value => ({ type: 'task', value })),
+     ...turn.afterActivities.map(value => ({ type: 'message', value })),
+   ])
++}
++
++function coalesceLiveMessages(messages) {
++  const grouped = []
++  for (const message of messages) {
++    const previous = grouped.at(-1)
++    if (message.role !== 'assistant' || !message.turnId || !isLiveSegment(message.id)) {
++      grouped.push(message)
++      continue
++    }
++    if (
++      previous?.role === 'assistant' && isLiveSegment(previous.id)
++      && previous.turnId === message.turnId && previous.origin === message.origin
++      && (previous.taskId || null) === (message.taskId || null)
++      && !previous.interrupted && !message.interrupted
++    ) {
++      grouped[grouped.length - 1] = {
++        ...previous,
++        content: previous.content + (/[。！？!?]\s*$/u.test(previous.content)
++          ? message.content.replace(/^\s*。+/u, '') : message.content),
++        live: message.live,
++        citations: [...(previous.citations || []), ...(message.citations || [])],
++      }
++    } else {
++      const content = message.content.replace(/^\s*[。！？、，；]+/u, '')
++      if (content || message.live) grouped.push({ ...message, content })
++    }
++  }
++  return grouped
+ }
+
+ export function buildConversationTurns(messages, tasks) {
+@@ -215,8 +256,8 @@
+     )
+     return {
+       ...turn,
+-      beforeActivities: turn.messages.filter(message => !afterTaskCard(message)),
+-      afterActivities: turn.messages.filter(afterTaskCard),
++      beforeActivities: coalesceLiveMessages(turn.messages.filter(message => !afterTaskCard(message))),
++      afterActivities: coalesceLiveMessages(turn.messages.filter(afterTaskCard)),
+     }
+   })
+ }
+diff --git a/web/src/styles.css b/web/src/styles.css
+--- a/web/src/styles.css
++++ b/web/src/styles.css
+@@ -1588,15 +1588,42 @@
+ }
+
+ @media (max-width: 600px) {
+-  header { padding: 0 14px; }
+-  .brand small, header .ghost, .backend, .model-status small { display: none; }
+-  .model-status { max-width: min(42vw, 220px); }
++  .app:not(.desktop-conversation-panel) { display: flex; flex-direction: column; }
++  .app:not(.desktop-conversation-panel) > header {
++    height: auto;
++    flex: 0 0 auto;
++    display: grid;
++    grid-template-columns: repeat(3, minmax(0, 1fr));
++    gap: 6px 8px;
++    padding: 8px 12px;
++  }
++  .app:not(.desktop-conversation-panel) > header .brand { grid-column: span 2; }
++  .app:not(.desktop-conversation-panel) > header .status { grid-column: 3; grid-row: 1; justify-self: end; }
++  .brand small, .backend, .model-status small { display: none; }
++  .app:not(.desktop-conversation-panel) > header .model-status { grid-column: 1 / -1; max-width: none; }
++  .model-status b { white-space: normal; overflow-wrap: anywhere; }
++  .app:not(.desktop-conversation-panel) > header button { min-height: 36px; padding: 7px 4px; }
++  .app:not(.desktop-conversation-panel) .workspace { flex: 1; height: auto; }
+   .workspace { padding: 24px 0 14px; }
++  .multimodal-composer { width: 100%; margin-bottom: 0; }
++  .composer-row { display: grid; grid-template-columns: max-content max-content 1fr max-content; }
++  .composer-row textarea { grid-column: 1 / -1; grid-row: 1; width: 100%; }
++  .composer-row .composer-send { grid-column: 4; }
+   .orb:not(.desktop-orb) { width: 92px; height: 92px; }
+   .hero p { margin-top: 14px; }
+   .hero small { margin-top: 8px; }
+   .messages { margin-top: 16px; }
+   article { max-width: 90%; }
++}
++
++@media (max-height: 460px) {
++  .app:not(.desktop-conversation-panel) > header .backend { display: none; }
++  .app:not(.desktop-conversation-panel) .workspace { padding-block: 8px; }
++  .app:not(.desktop-conversation-panel) .hero .orb { width: 56px; height: 56px; }
++  .app:not(.desktop-conversation-panel) .hero p { display: none; }
++  .app:not(.desktop-conversation-panel) .hero h1 { font-size: clamp(20px, 4vw, 30px); }
++  .app:not(.desktop-conversation-panel) .hero small { margin-top: 3px; }
++  .app:not(.desktop-conversation-panel) .multimodal-composer { margin-bottom: 0; }
+ }
+
+ @media (prefers-reduced-motion: reduce) {
