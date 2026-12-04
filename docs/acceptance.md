@@ -1,5 +1,21 @@
 # 实施计划与验收
 
+## 角色署名与麦克风首帧（2026-12-04）
+
+1. 核对已保存角色、Sophon 会话配置与消息气泡，验证新会话按实际生效的角色署名。
+2. 按浏览器连接、Gateway 发起 Sophon 会话、采集就绪、首帧与首段有声输出核对时序。延迟上游就绪，复现刚开启麦克风时的音频丢失。
+3. 保留对话页预连接。补足采集状态与首帧诊断，验证短暂等待中的语音、静音和重开会话。
+
+Chrome 在麦克风关闭时即观察到 Gateway 向 Sophon Live 发送 `session.start`。用户开启麦克风后，浏览器在采集可用时发送 `input.unmute`。旧 Web 客户端可能在 `voice.ready` 前发送 PCM，Gateway 的 30 块队列在 48 kHz、128 个采样点的 AudioWorklet 回调下只能保留约 80 ms，协商 24 kHz 的会话还可能先按默认 16 kHz 转采样。浏览器现为正在建立的语音连接暂存最近最多 750 ms 的采集数据，并在 `voice.ready` 后按实际采样率转发。切换连接和关闭采集会丢弃该缓冲。
+
+对话气泡使用 `voice.ready` 携带的实际角色名称。Chrome 验证 Live 默认署名「闹闹」、保存设置后活动会话的署名，以及新 Live 和 Realtime 会话的署名「小兴」。将 Sophon Live 的 `session.started` 延迟到合成语音结束约 180 ms 后，旧版本未达到收到 150 ms 有声 PCM 的门槛，修复后受控 Sophon 在协商的 24 kHz 下收到早期语音。测试同时验证等候时的连接提示、静音清理及重新开启。
+
+`voice.input.unmuted` 记录采集启用事件到达 Gateway 时的上游状态。结合已有的 `realtime.connected` 与播放回执，可以按会话关联 `voice.input.first_pcm`、`voice.input.first_voice` 和 `voice.output.first_non_silent`，定位就绪后首帧与有声输出之间的间隔。新事件仅记录关联标识、观测时刻、采样率与活动状态。
+
+本地 Node 22.22.2 测试通过 24/24，Chrome 通过 3/3，Web 生产构建和源码归档补丁检查通过。
+
+已有线上用例 `CONTENT-001-02` 在输入开始前 495 ms 已收到 `voice.ready`，有用户转写，测试截止时未收到助手音频。此次本地修复覆盖冷启动期间的采集数据流失，具体线上长静音仍待目标环境与 iPhone 真机复测。 [线上 Live 基线](../voice-evaluation/baselines/2026-12-04-live.md)
+
 ## Live 播报截断排查与修复（2026-12-04）
 
 南京介绍和股市查询均报告字幕多于实际播报。南京日志中同一个响应 ID 的客户端播放回执相隔约 2.31 秒。`response.done` 属于 Gateway 创建的播放段，随后 `voice.output.wait_elapsed` 对应另一个输入轮次。Sophon Live 使用原生委派事件，`hasFunctionCall=false` 只表示该播放段没有 Realtime 函数事件。[Sophon Live 协议](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/README.md#protocol-coverage)

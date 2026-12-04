@@ -617,3 +617,317 @@ diff --git a/web/src/styles.css b/web/src/styles.css
  }
 
  @media (prefers-reduced-motion: reduce) {
+diff --git a/server/src/voice/realtime-session-runtime.mjs b/server/src/voice/realtime-session-runtime.mjs
+index 3fd6e78..d75ff94 100644
+--- a/server/src/voice/realtime-session-runtime.mjs
++++ b/server/src/voice/realtime-session-runtime.mjs
+@@ -278,6 +278,7 @@ export function createRealtimeSessionRuntime({
+         inputSampleRate: createdFrontend.provider.inputSampleRate,
+         provider: createdFrontend.provider.key,
+         providerLabel: createdFrontend.provider.label,
++        assistantName: voiceExtension?.assistantName?.(),
+         ...(createdFrontend.capabilities?.interruptionPlaysOut ? { interruptionPlaysOut: true } : {}),
+         ...(createdFrontend.capabilities?.pacedOutputAudio ? { pacedOutputAudio: true } : {}),
+       })
+@@ -1132,6 +1133,7 @@ export function createRealtimeSessionRuntime({
+     } else if (event.type === GatewayClientEvent.INPUT_UNMUTE) {
+       if (nonVoiceClient) return
+       configureHostedVoice()
++      const wasInputEnabled = inputEnabled
+       if (voiceAccess.isActive()) {
+         inputEnabled = true
+         outputEnabled = true
+@@ -1143,6 +1145,12 @@ export function createRealtimeSessionRuntime({
+       if (sleeping) {
+         return
+       }
++      if (voiceExtension && inputEnabled && !wasInputEnabled) {
++        connectionLogger.info('voice.input.unmuted', {
++          provider: realtimeSession.providerKey,
++          providerReady: realtimeSession.ready,
++        })
++      }
+       realtimeSession.ensure()
+         .then(() => {
+           taskCoordinator.announcePendingPermissions()
+diff --git a/web/src/App.jsx b/web/src/App.jsx
+index 189bd48..8053608 100644
+--- a/web/src/App.jsx
++++ b/web/src/App.jsx
+@@ -223,6 +223,7 @@ export default function App() {
+   const [waitingForVoice, setWaitingForVoice] = useState(false)
+   const [videoCallOpen, setVideoCallOpen] = useState(false)
+   const [messages, setMessages] = useState([])
++  const [assistantName, setAssistantName] = useState('')
+   const [activity, setActivity] = useState(t('正在检查后台 Agent'))
+   const [frontend, setFrontend] = useState({ label: 'Realtime Agent' })
+   const [modelStatus, setModelStatus] = useState(() => realtimeModelStatus())
+@@ -513,6 +514,9 @@ export default function App() {
+   }, [])
+
+   const onRealtimeEvent = useCallback(event => {
++    if (event.type === 'voice.ready' && typeof event.assistantName === 'string') {
++      setAssistantName(event.assistantName)
++    }
+     const animationEvent = spriteAnimationEventForGatewayEvent(event)
+     if (animationEvent) {
+       triggerSpriteAnimation(animationEvent)
+@@ -916,11 +920,17 @@ export default function App() {
+     connectionError: !desktopOrbMode && voiceConnectionError,
+     connecting: !desktopOrbMode
+       && voiceEnabled
+-      && voice.connectionState === 'connecting',
++      && (!voice.inputReady || !voice.voiceReady),
+     ownershipBusy: voice.ownership.state === 'busy',
+     voiceState: voice.visualState || voice.state,
+     tasksWorking: desktopHasWorkingTasks,
+   })
++  let microphoneStatus = ''
++  if (!desktopOrbMode && voiceEnabled) {
++    if (!voice.inputReady) microphoneStatus = t('正在启动麦克风')
++    else if (!voice.voiceReady) microphoneStatus = labelFor('connecting')
++    else if (orbVisualState === 'idle') microphoneStatus = t('麦克风已就绪，可以说话')
++  }
+   const authorizationTask = agentTasks.find(
+     task => task.authorization?.status === 'pending',
+   )
+@@ -1116,6 +1126,7 @@ export default function App() {
+     localStorage.setItem('qwen-audio-agent.session', next)
+     setSessionId(next)
+     setMessages([])
++    setAssistantName('')
+     setAgentTasks([])
+     currentTurnId.current = ''
+     activeVoiceResponse.current = ''
+@@ -1395,7 +1406,7 @@ export default function App() {
+   >
+     <label>{message.role === 'user'
+       ? t('你')
+-      : message.companion ? resultLabel(message) : 'qwen-audio'}</label>
++      : message.companion ? resultLabel(message) : assistantName || t('助手')}</label>
+     <MessageContent
+       role={message.role}
+       content={message.content}
+@@ -1501,7 +1512,7 @@ export default function App() {
+         </button>
+         <p>VOICE FRONTEND</p>
+         <h1>{t('你好，今天想聊点什么。')}</h1>
+-        <small>{voice.error || activity}</small>
++        <small>{voice.error || microphoneStatus || activity}</small>
+       </div>
+
+       <div
+diff --git a/web/src/i18n.js b/web/src/i18n.js
+index a4d6411..4b8102b 100644
+--- a/web/src/i18n.js
++++ b/web/src/i18n.js
+@@ -11,6 +11,9 @@ const translations = {
+   '等待你的确认': 'Waiting for your confirmation',
+   '正在启动': 'Starting',
+   '正在连接语音前台': 'Connecting voice frontend',
++  '正在启动麦克风': 'Starting microphone',
++  '麦克风已就绪，可以说话': 'Microphone ready. You can speak.',
++  '助手': 'Assistant',
+   '其他入口正在使用': 'In use by another client',
+   '已隐藏': 'Hidden',
+   '正在显示': 'Showing',
+diff --git a/web/src/realtime/useRealtimeVoice.js b/web/src/realtime/useRealtimeVoice.js
+index 2d91379..3e4b0b4 100644
+--- a/web/src/realtime/useRealtimeVoice.js
++++ b/web/src/realtime/useRealtimeVoice.js
+@@ -43,6 +43,9 @@ import {
+
+ const DEFAULT_INPUT_RATE = 16000
+ const OUTPUT_RATE = 24000
++// Keep the startup burst within the WebSocket send budget at 24 kHz PCM16.
++const STARTUP_MICROPHONE_BUFFER_SECONDS = 0.75
++const STARTUP_MICROPHONE_FRAME_SECONDS = 0.02
+ // Desktop CSP permits same-origin scripts, not inlined data: worklet URLs.
+ const microphoneAudioWorkletProcessorUrl = new URL(
+   './microphone-audio-worklet-processor.js?no-inline',
+@@ -262,6 +265,7 @@ export default function useRealtimeVoice({
+   const {
+     connectionState,
+     ownership,
++    voiceReady,
+     voiceState: state,
+     wakeWordActive,
+   } = clientState
+@@ -280,6 +284,7 @@ export default function useRealtimeVoice({
+     String(configuredClientInstanceId || '').trim() || crypto.randomUUID(),
+   )
+   const inputSampleRate = useRef(DEFAULT_INPUT_RATE)
++  const inputConnectionRef = useRef(null)
+   // From voice.ready: the frontend's model finishes the speech it already generated when interrupted.
+   const interruptionPlaysOutRef = useRef(false)
+   // From voice.ready: the frontend's speech arrives at playback speed.
+@@ -682,6 +687,7 @@ export default function useRealtimeVoice({
+       if (event.type === GatewayServerEvent.VOICE_READY) environmentState.setReady(true)
+       if (event.type === GatewayServerEvent.VOICE_CONNECTION && event.state !== 'connected') {
+         environmentState.setReady(false)
++        inputConnectionRef.current = event.state === 'connecting' ? { sampleRate: 0 } : null
+       }
+       if (event.type === GatewayServerEvent.VOICE_READY) interruptionPlaysOutRef.current = event.interruptionPlaysOut === true
+       if (event.type === GatewayServerEvent.VOICE_READY && pacedOutputAudioRef.current !== (event.pacedOutputAudio === true)) {
+@@ -692,6 +698,8 @@ export default function useRealtimeVoice({
+       }
+       if (event.type === GatewayServerEvent.VOICE_READY && event.inputSampleRate) {
+         inputSampleRate.current = event.inputSampleRate
++        const connection = inputConnectionRef.current ??= { sampleRate: 0 }
++        connection.sampleRate = event.inputSampleRate
+         hasConnectedRef.current = true
+         setError('')
+         setVisualError(false)
+@@ -789,6 +797,9 @@ export default function useRealtimeVoice({
+       }),
+       onStatus: status => {
+         if (!['ready', 'connected'].includes(status.state)) environmentState.setReady(false)
++        if (['connected', 'unavailable', 'disconnected', 'occupied', 'replaced', 'revoked'].includes(status.state)) {
++          inputConnectionRef.current = null
++        }
+         if (status.state === 'connected') {
+           setError('')
+           setVisualError(false)
+@@ -859,6 +870,7 @@ export default function useRealtimeVoice({
+
+     return () => {
+       environmentState.setReady(false)
++      inputConnectionRef.current = null
+       stopPlayback('connection_closed')
+       client.stop()
+       socketRef.current = null
+@@ -965,12 +977,44 @@ export default function useRealtimeVoice({
+         })
+         const wakeWordResampler = createStreamingResampler()
+         const inputResampler = createStreamingResampler()
++        const pendingSamples = []
++        const startupLimit = Math.floor(context.sampleRate * STARTUP_MICROPHONE_BUFFER_SECONDS)
++        const startupFrameSize = Math.round(context.sampleRate * STARTUP_MICROPHONE_FRAME_SECONDS)
++        let pendingSampleCount = 0
+         let inputResamplerSocket = null
++        let inputResamplerConnection = null
+         let inputAudioSender = null
+         let source
+         let processor
+         let closeProcessor = () => {}
+         let captureClosed = false
++        const resetInputSender = () => {
++          inputResampler.reset()
++          inputResamplerSocket = null
++          inputResamplerConnection = null
++          inputAudioSender?.reset()
++          inputAudioSender = null
++          pendingSamples.length = 0
++          pendingSampleCount = 0
++        }
++        const sendSamples = (samples, rate) => {
++          const audio = inputResampler.process(samples, context.sampleRate, rate)
++          if (!audio.length) return true
++          return inputAudioSender.send({ type: GatewayClientEvent.AUDIO_APPEND, audio: pcmBase64(audio) })
++        }
++        const sendPendingSamples = rate => {
++          const buffered = new Float32Array(pendingSampleCount)
++          let offset = 0
++          for (const chunk of pendingSamples) {
++            buffered.set(chunk, offset)
++            offset += chunk.length
++          }
++          pendingSamples.length = 0
++          pendingSampleCount = 0
++          for (let start = 0; start < buffered.length; start += startupFrameSize) {
++            if (!sendSamples(buffered.subarray(start, start + startupFrameSize), rate)) break
++          }
++        }
+         try {
+           source = context.createMediaStreamSource(media)
+           const worklet = await createMicrophoneAudioWorkletNode({
+@@ -983,42 +1027,40 @@ export default function useRealtimeVoice({
+                 manualInputPendingRef.current,
+               )
+               if (wakeWordOnlyRef.current) {
+-                inputResampler.reset()
+-                inputResamplerSocket = null
+-                inputAudioSender?.reset()
+-                inputAudioSender = null
++                resetInputSender()
+                 const wakeAudio = wakeWordResampler.process(samples, context.sampleRate, 16_000)
+                 if (wakeAudio.length) wakeWordAudioRef.current?.(pcmBase64(wakeAudio), 16_000)
+                 return
+               }
+               wakeWordResampler.reset()
+               const socket = socketRef.current
+-              if (socket?.readyState !== WebSocket.OPEN) {
+-                inputResampler.reset()
+-                inputResamplerSocket = null
+-                inputAudioSender?.reset()
+-                inputAudioSender = null
++              const inputConnection = clientType === 'web' ? inputConnectionRef.current : null
++              if (socket?.readyState !== WebSocket.OPEN
++                || (clientType === 'web' && (!socket.ready || !inputConnection || !inputReadyRef.current))) {
++                resetInputSender()
+                 return
+               }
+-              if (socket !== inputResamplerSocket) {
+-                inputResampler.reset()
++              if (socket !== inputResamplerSocket || inputConnection !== inputResamplerConnection) {
++                resetInputSender()
+                 inputResamplerSocket = socket
++                inputResamplerConnection = inputConnection
+                 inputAudioSender = createRealtimeAudioSendController({
+                   send: event => socket.send(event),
+                   getBufferedAmount: () => socket.bufferedAmount,
+                 })
+               }
+-              const audio = inputResampler.process(
+-                samples,
+-                context.sampleRate,
+-                inputSampleRate.current,
+-              )
+-              if (audio.length) {
+-                inputAudioSender.send({
+-                  type: GatewayClientEvent.AUDIO_APPEND,
+-                  audio: pcmBase64(audio),
+-                })
++              if (inputConnection?.sampleRate === 0) {
++                // Buffer raw samples so the first input uses the rate from voice.ready.
++                pendingSamples.push(samples)
++                pendingSampleCount += samples.length
++                while (pendingSampleCount > startupLimit) {
++                  pendingSampleCount -= pendingSamples.shift().length
++                }
++                return
+               }
++              const rate = inputConnection?.sampleRate ?? inputSampleRate.current
++              if (pendingSampleCount) sendPendingSamples(rate)
++              sendSamples(samples, rate)
+             },
+           })
+           processor = worklet.node
+@@ -1032,10 +1074,7 @@ export default function useRealtimeVoice({
+               captureClosed = true
+               media.getTracks().forEach(track => track.stop())
+               wakeWordResampler.reset()
+-              inputResampler.reset()
+-              inputResamplerSocket = null
+-              inputAudioSender?.reset()
+-              inputAudioSender = null
++              resetInputSender()
+               closeProcessor()
+               source?.disconnect()
+             },
+@@ -1082,6 +1121,7 @@ export default function useRealtimeVoice({
+     }
+   }, [
+     activateAudio,
++    clientType,
+     enabled,
+     inputOnlyMute,
+     sendSocketEvent,
+@@ -1199,6 +1239,7 @@ export default function useRealtimeVoice({
+     state,
+     visualState: visualVoiceState(state),
+     inputReady,
++    voiceReady,
+     imageBufferAvailable,
+     error,
+     visualError,

@@ -55,7 +55,7 @@ export async function eventually(get, label, timeout = 2800) {
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-export async function externalFixture(t) {
+export async function externalFixture(t, { autoReady = true } = {}) {
   const counts = { llm: 0, geo: 0, weather: 0 }
   let model = body => complete(body.messages.at(-1)?.role === 'tool' ? '根据工具，测试天气为晴。' : 'TCP 是可靠传输协议。')
   const all = []
@@ -105,9 +105,9 @@ export async function externalFixture(t) {
       const event = JSON.parse(raw.toString('utf8'))
       info.wire.push(event)
       if (event.type === 'session.start') {
-        info.send({ type: 'session.started', session: { id: 'native-live', audio: event.session.audio, delegation: event.session.delegation } })
+        if (autoReady) info.send({ type: 'session.started', session: { id: 'native-live', audio: event.session.audio, delegation: event.session.delegation } })
       } else if (event.type === 'session.update') {
-        info.send({ type: 'session.updated', session: { id: 'native-realtime' } })
+        if (autoReady) info.send({ type: 'session.updated', session: { id: 'native-realtime' } })
       } else if (event.type === 'conversation.item.create') {
         for (const type of info.outputReceipts) info.send({ type, item: event.item })
       } else if (event.type === 'session.close') {

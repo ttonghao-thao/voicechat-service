@@ -318,10 +318,23 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           ownerId, sessionId, turnId: response?.turn.id, responseId: id, status: event.response?.status, ...liveMedia,
         })
       }
+      const isAudio = event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta'
+      const voiced = isAudio && (event.__sophonVoiced ?? (
+        (!g.firstOutputObserved || response?.voiced === false)
+        && pcmActivity(event.delta, g.frontend.provider.outputSampleRate).voiced
+      ))
+      if (voiced && !g.firstOutputObserved) {
+        g.firstOutputObserved = true
+        const now = performance.now()
+        logger.info('voice.output.first_non_silent', {
+          ownerId, sessionId, connectionGeneration: g.id, responseId: id,
+          sinceReadyMs: Math.round(now - g.readyMono),
+          sinceFirstInputVoiceMs: g.firstInputVoiceMono === undefined ? undefined : Math.round(now - g.firstInputVoiceMono),
+        })
+      }
       if (!response) return
       const { turn } = response
-      if (event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta') {
-        const voiced = event.__sophonVoiced ?? (!response.voiced && pcmActivity(event.delta, g.frontend.provider.outputSampleRate).voiced)
+      if (isAudio) {
         if (voiced && g.mode === 'live') g.lastLiveOutputMono = performance.now()
         if (!response.voiced && voiced) {
           response.voiced = true
@@ -421,6 +434,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         enabledTools = enabledToolNames(config.tools, ownerId, settings.publicSearch)
         return providerKey(settings.mode)
       },
+      assistantName: () => settings.name,
       sessionOptions() {
         const { name, instructions, style } = settings
         return { role: { name, instructions, style }, enabledTools, onWireSent }
@@ -430,6 +444,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const controller = new AbortController()
         generation = {
           id: frontend.connectionId, mode: frontend.provider.key === providerKey('realtime') ? 'realtime' : 'live',
+          readyMono: performance.now(),
           frontend, controller, signal: controller.signal, delegations: new Map(), calls: new Map(), receipts: new Map(),
           items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(),
           timers: new Map(), resultTimers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
@@ -442,6 +457,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (!g) return
         const { voiced, durationMs } = pcmActivity(audio, rate)
         if (!durationMs) return
+        if (!g.firstPcmObserved) {
+          g.firstPcmObserved = true
+          logger.info('voice.input.first_pcm', {
+            ownerId, sessionId, connectionGeneration: g.id, sampleRate: rate,
+            sinceReadyMs: Math.round(performance.now() - g.readyMono),
+          })
+        }
         if (voiced) {
           if (!g.voiceMs) g.voiceStart = { at: Date.now(), mono: performance.now() }
           const inputStarted = g.mode === 'live' && g.voiceMs < 120 && g.voiceMs + durationMs >= 120
@@ -453,6 +475,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           g.voiceMs += durationMs
           g.gapMs = 0
           g.lastVoice = { at: Date.now(), mono: performance.now() }
+          if (g.firstInputVoiceMono === undefined && g.voiceMs >= 120) {
+            g.firstInputVoiceMono = g.voiceStart.mono
+            logger.info('voice.input.first_voice', {
+              ownerId, sessionId, connectionGeneration: g.id,
+              sinceReadyMs: Math.round(g.firstInputVoiceMono - g.readyMono),
+            })
+          }
           if (g.voiceMs >= 120 && (!g.turn || g.turn.endedAt || g.turn.finishedAt)) {
             newTurn(g, 'partial', g.voiceStart)
           }
