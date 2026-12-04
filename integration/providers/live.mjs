@@ -2,15 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { openAiCompatibleProtocol } from 'qwen-audio-agent/realtime-provider'
 import { pcmActivity } from './audio.mjs'
 
-function finishEvent(id, status) {
-  return { type: 'response.done', response: { id, status }, __voicePlayback: true }
-}
+const playbackIdleMs = 300
+const stopIdleMs = 250
+export const sophonLiveMedia = Symbol('Sophon Live media')
 
 export function createLiveProtocol(rate, { emit } = {}) {
-  let responseId = null
-  let quietMs = 0
-  let transcript = ''
-  let discardUntilQuiet = false
+  let segment = null
+  let silenceMs = 0
+  let discardUntilSilence = false
   let earlyText = ''
   const outputIds = new Set()
 
@@ -23,39 +22,51 @@ export function createLiveProtocol(rate, { emit } = {}) {
     return false
   }
 
-  function finish(status = 'completed') {
-    if (!responseId) return []
-    const id = responseId
-    responseId = null
+  function finish(reason, status = 'completed') {
+    if (!segment) return []
+    const { id, transcript, frames, pcmMs, lowLevelMs } = segment
+    segment = null
     earlyText = ''
-    const text = transcript
-    transcript = ''
     return [
-      ...(text && status === 'completed'
-        ? [{ type: 'response.output_audio_transcript.done', response_id: id, transcript: text }] : []),
-      finishEvent(id, status),
+      ...(transcript && status === 'completed'
+        ? [{ type: 'response.output_audio_transcript.done', response_id: id, transcript }] : []),
+      {
+        type: 'response.done', response: { id, status }, __voicePlayback: true,
+        [sophonLiveMedia]: {
+          reason, frames, pcmMs: Math.round(pcmMs), lowLevelMs: Math.round(lowLevelMs),
+          silenceMs: Math.round(silenceMs), transcriptChars: transcript.length,
+        },
+      },
     ]
   }
 
   function output(delta) {
-    const { voiced, durationMs } = pcmActivity(delta, rate)
+    const { voiced, nonZero, durationMs } = pcmActivity(delta, rate)
     if (!durationMs) return []
-    quietMs = voiced ? 0 : quietMs + durationMs
-    if (discardUntilQuiet) {
-      if (quietMs >= 250) discardUntilQuiet = false
+    // Sophon Live inserts zero PCM when the native playback queue is idle.
+    // Energy is evidence for monitoring, independent of which samples we play.
+    silenceMs = nonZero ? 0 : Math.min(playbackIdleMs, silenceMs + durationMs)
+    if (discardUntilSilence) {
+      if (silenceMs >= stopIdleMs) discardUntilSilence = false
       return []
     }
-    if (quietMs >= 300) return finish()
-    if (!responseId && !voiced) return []
+    if (silenceMs >= playbackIdleMs) return finish('pcm_idle')
+    if (!segment && !nonZero) return []
     const events = []
-    if (!responseId) {
-      responseId = `sophon_${randomUUID()}`
-      transcript = earlyText
+    if (!segment) {
+      segment = { id: `sophon_${randomUUID()}`, transcript: earlyText, frames: 0, pcmMs: 0, lowLevelMs: 0 }
       earlyText = ''
-      events.push({ type: 'response.created', response: { id: responseId }, __voicePlayback: true, __voiceAutomatic: true })
-      if (transcript) events.push({ type: 'response.output_audio_transcript.delta', response_id: responseId, delta: transcript })
+      events.push({
+        type: 'response.created', response: { id: segment.id }, __voicePlayback: true, __voiceAutomatic: true,
+      })
+      if (segment.transcript) events.push({
+        type: 'response.output_audio_transcript.delta', response_id: segment.id, delta: segment.transcript,
+      })
     }
-    events.push({ type: 'response.output_audio.delta', response_id: responseId, delta, __sophonVoiced: voiced })
+    segment.frames++
+    segment.pcmMs += durationMs
+    if (nonZero && !voiced) segment.lowLevelMs += durationMs
+    events.push({ type: 'response.output_audio.delta', response_id: segment.id, delta, __sophonVoiced: voiced })
     return events
   }
 
@@ -71,9 +82,9 @@ export function createLiveProtocol(rate, { emit } = {}) {
     conversationItemCreate: () => null,
     interruptPlayback({ stop } = {}) {
       if (!stop) return null
-      discardUntilQuiet = quietMs < 250
+      discardUntilSilence = silenceMs < stopIdleMs
       earlyText = ''
-      for (const event of finish('cancelled')) emit?.(event)
+      for (const event of finish('client_stop', 'cancelled')) emit?.(event)
       return null
     },
     normalizeIncoming(event) {
@@ -93,18 +104,18 @@ export function createLiveProtocol(rate, { emit } = {}) {
         case 'session.output_audio.delta':
           return repeated(event) ? null : output(event.delta)
         case 'session.output_transcript.delta': {
-          if (typeof event.delta !== 'string' || repeated(event) || discardUntilQuiet) return null
-          if (!responseId) {
+          if (typeof event.delta !== 'string' || repeated(event) || discardUntilSilence) return null
+          if (!segment) {
             earlyText = (earlyText + event.delta).slice(-256)
             return null
           }
-          transcript = (transcript + event.delta).slice(0, 3000)
-          return { type: 'response.output_audio_transcript.delta', response_id: responseId, delta: event.delta.slice(0, 256) }
+          segment.transcript = (segment.transcript + event.delta).slice(0, 3000)
+          return { type: 'response.output_audio_transcript.delta', response_id: segment.id, delta: event.delta.slice(0, 256) }
         }
         case 'response.done':
           return event // Local completion on an explicit playback stop.
         case 'session.closed':
-          return finish('cancelled')
+          return finish('session_closed', 'cancelled')
         case 'error':
           return {
             type: 'error', error: { code: String(event.error?.code || 'SOPHON_LIVE_ERROR').slice(0, 80),

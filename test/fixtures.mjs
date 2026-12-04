@@ -20,6 +20,15 @@ export const audio = (rate, voiced = true) => {
   return bytes.toString('base64')
 }
 
+export function toneFrame(rate, amplitude, frequency) {
+  const samples = Math.round(rate / 10)
+  const bytes = Buffer.alloc(samples * 2)
+  for (let i = 0; i < samples; i++) {
+    bytes.writeInt16LE(Math.round(amplitude * Math.sin(2 * Math.PI * frequency * i / rate)), i * 2)
+  }
+  return bytes.toString('base64')
+}
+
 export function complete(text, toolCalls) {
   return {
     id: 'chatcmpl-test', object: 'chat.completion', created: 1, model: 'synthetic-text',

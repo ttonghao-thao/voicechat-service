@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { providerKey, validTimeZone } from './config.mjs'
 import { pcmActivity } from './providers/audio.mjs'
+import { sophonLiveMedia } from './providers/live.mjs'
 import { calendarDate } from './tools/weather.mjs'
 import { enabledToolNames, toolFailure, toolNames } from './tools/index.mjs'
 
@@ -36,7 +37,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function record(turn, type, data = {}, key) {
       monitor.record(turn, type, data, key)
-      if (['sophon.delegation.suppressed', 'voice.output.wait_elapsed',
+      if (['sophon.delegation.received', 'sophon.delegation.suppressed', 'voice.output.wait_elapsed', 'voice.input.playback_overlap',
         'sophon.result.no_followup_audio'].includes(type) || (
         ['web_search', 'get_weather'].includes(data.tool)
         && ['backend.tool.restricted', 'backend.tool.completed'].includes(type)
@@ -310,9 +311,15 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function observeResponse(g, event) {
       const response = responseTurn(g, event)
+      const id = event.response?.id || event.response_id
+      const liveMedia = event[sophonLiveMedia]
+      if (liveMedia) {
+        logger.info('voice.output.segment_closed', {
+          ownerId, sessionId, turnId: response?.turn.id, responseId: id, status: event.response?.status, ...liveMedia,
+        })
+      }
       if (!response) return
       const { turn } = response
-      const id = event.response?.id || event.response_id
       if (event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta') {
         const voiced = event.__sophonVoiced ?? (!response.voiced && pcmActivity(event.delta, g.frontend.provider.outputSampleRate).voiced)
         if (voiced && g.mode === 'live') g.lastLiveOutputMono = performance.now()
@@ -338,7 +345,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (!turn.answer) turn.answer = clip(event.transcript, 1600)
         record(turn, 'voice.output.transcript', { responseId: id })
       } else if (event.type === 'response.done') {
-        record(turn, 'voice.output.generated', { responseId: id, status: event.response?.status })
+        record(turn, 'voice.output.generated', {
+          responseId: id, status: event.response?.status,
+          ...(liveMedia ? { liveMedia } : {}),
+        })
       } else if (event.type === 'response.interrupted') {
         record(turn, 'voice.output.interrupted', { responseId: id, evidence: 'provider' })
       }
@@ -446,7 +456,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           if (g.voiceMs >= 120 && (!g.turn || g.turn.endedAt || g.turn.finishedAt)) {
             newTurn(g, 'partial', g.voiceStart)
           }
-          if (inputStarted) g.liveTurn = g.turn
+          if (inputStarted) {
+            g.liveTurn = g.turn
+            if (g.livePlayback) {
+              record(g.liveTurn, 'voice.input.playback_overlap', { responseId: g.livePlayback })
+            }
+          }
         } else if (g.voiceMs) {
           g.gapMs += durationMs
           if (g.gapMs >= 450) {
@@ -499,7 +514,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         return event.type.startsWith('sophon.')
       },
       onPlayback(id, phase) {
-        const response = generation?.responses.get(id)
+        const g = generation
+        const response = g?.responses.get(id)
+        if (g?.mode === 'live') {
+          if (response && phase === 'started') g.livePlayback = id
+          else if (g.livePlayback === id) g.livePlayback = null
+        }
         if (!response?.voiced) return
         const { turn } = response
         if (phase === 'started') {

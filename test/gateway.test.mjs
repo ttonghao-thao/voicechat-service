@@ -5,10 +5,11 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createService } from '../integration/service.mjs'
+import { createLiveProtocol, sophonLiveMedia } from '../integration/providers/live.mjs'
 import { voiceSessionFactory } from '../integration/voice-session.mjs'
 import { buildConversationTurns, mergeConversationHistory, upsertAssistantTranscript } from '../.build/qwen/web/src/message-order.js'
 import { audio, authRequest, complete, connectVoice, eventually, externalFixture, fixtureConfig,
-  kbId, ownerA, ownerB, requestTool, silentLogger } from './fixtures.mjs'
+  kbId, ownerA, ownerB, requestTool, silentLogger, toneFrame } from './fixtures.mjs'
 
 async function create(t, options, fetchImpl) {
   const upstream = await externalFixture(t)
@@ -29,6 +30,73 @@ function delegation(id, task) {
 function liveOutput(native, voiced = true) {
   native.send({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
 }
+
+test('Live forwards a low-amplitude speech tail before marking the audio segment done', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'voice-tail')
+  const native = upstream.connections[0]
+  for (let i = 0; i < 2; i++) client.send({ type: 'audio.append', audio: audio(16000) })
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= 2,
+    'user audio forwarded')
+  const loud = toneFrame(16000, 2200, 440)
+  const quiet = toneFrame(16000, 220, 660)
+  const silence = audio(16000, false)
+  const body = [loud, loud, loud, silence, ...Array(8).fill(quiet)]
+  native.send({ type: 'session.output_audio.delta', delta: loud })
+  const start = await client.wait('response.started')
+  client.send({ type: 'playback.started', responseId: start.responseId })
+  const caption = '南京是江苏省的省会，也是一座历史文化名城。'
+  native.send({ type: 'session.output_transcript.delta', delta: caption })
+  for (const delta of [...body.slice(1), silence, silence, silence]) {
+    native.send({ type: 'session.output_audio.delta', delta })
+  }
+  const done = await client.wait('audio.done', event => event.responseId === start.responseId)
+  assert.equal((await client.wait('transcript.final', event => event.responseId === start.responseId)).content, caption)
+  const packets = client.events.slice(0, client.events.indexOf(done))
+    .filter(event => event.type === 'audio.delta' && event.responseId === start.responseId)
+  assert.equal(packets.filter(event => event.audio === quiet).length, 8, 'quiet frames reaching the browser')
+  assert.deepEqual(packets.map(event => event.audio), [...body, silence, silence])
+  const events = app.monitor.detail(ownerA.owner_id, start.turnId).events
+  const terminal = events.find(event => event.type === 'voice.output.generated' && event.responseId === start.responseId)
+  assert.deepEqual(terminal.liveMedia, {
+    reason: 'pcm_idle', frames: 14, pcmMs: 1400, lowLevelMs: 800,
+    silenceMs: 300, transcriptChars: caption.length,
+  })
+  for (let i = 0; i < 5; i++) client.send({ type: 'audio.append', audio: silence })
+  for (let i = 0; i < 2; i++) client.send({ type: 'audio.append', audio: loud })
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= 9,
+    'new input still forwarded while the client is playing')
+  const next = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.id !== start.turnId)
+  const overlap = app.monitor.detail(ownerA.owner_id, next.id).events.find(event => event.type === 'voice.input.playback_overlap')
+  assert.equal(overlap.responseId, start.responseId)
+  client.send({ type: 'playback.ended', responseId: start.responseId })
+})
+
+test('Live discards even quiet samples of a cancelled segment until native silence', () => {
+  const rate = 24000
+  const silent = audio(rate, false)
+  // A sample on the other PCM stride is still real data, even when inaudible.
+  const low = Buffer.alloc(rate / 5)
+  low.writeInt16LE(30, 2)
+  const quiet = low.toString('base64')
+  const emitted = []
+  const protocol = createLiveProtocol(rate, { emit: event => emitted.push(event) })
+  const push = delta => protocol.normalizeIncoming({ type: 'session.output_audio.delta', delta })
+  assert.deepEqual(push(silent), [])
+  const start = push(quiet)
+  const id = start[0].response.id
+  assert.equal(start[1].delta, quiet)
+  assert.equal(start[1].__sophonVoiced, false)
+  protocol.interruptPlayback({ stop: true })
+  assert.equal(emitted[0].response.id, id)
+  assert.equal(emitted[0].response.status, 'cancelled')
+  assert.equal(emitted[0][sophonLiveMedia].reason, 'client_stop')
+  for (let i = 0; i < 4; i++) assert.deepEqual(push(quiet), [])
+  for (let i = 0; i < 3; i++) assert.deepEqual(push(silent), [])
+  const next = push(quiet)
+  assert.notEqual(next[0].response.id, id)
+  assert.equal(next[1].delta, quiet)
+})
 
 test('Live preserves separate playback IDs while grouping caption chunks within each observed utterance', async t => {
   const { upstream, origin, app } = await create(t)

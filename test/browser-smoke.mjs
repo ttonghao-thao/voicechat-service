@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { createService } from '../integration/service.mjs'
-import { audio, eventually, externalFixture, fixtureConfig, ownerA, silentLogger } from './fixtures.mjs'
+import { instrumentBrowserAudio } from '../voice-evaluation/browser-audio.mjs'
+import { audio, complete, eventually, externalFixture, fixtureConfig, ownerA, requestTool, silentLogger, toneFrame } from './fixtures.mjs'
 
 test('actual Chrome authenticates, starts browser voice, saves settings and displays owner operations', async t => {
   const upstream = await externalFixture(t)
@@ -93,4 +95,96 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   await page.getByText('已恢复默认设置。', { exact: true }).waitFor()
   assert.equal(await publicSearch.isChecked(), true)
   assert.deepEqual(errors, [])
+})
+
+test('Chrome plays the quiet end of both a direct Live answer and a delegated search result', async t => {
+  const upstream = await externalFixture(t)
+  upstream.setModel(body => body.messages.at(-1)?.role === 'tool'
+    ? complete('收到公开检索的受控股市摘要。')
+    : complete(null, [requestTool('web_search', { query: '股市情况' })]))
+  const config = fixtureConfig(t, upstream, { TAVILY_API_KEY: 'tavily-fixture' })
+  const searches = []
+  const app = await createService(config, {
+    logger: silentLogger,
+    async fetchImpl(input, options) {
+      if (String(input) !== config.tools.tavily.url) return fetch(input, options)
+      searches.push(JSON.parse(options.body))
+      return Response.json({ results: [{
+        title: '受控股市摘要', content: '用于验收播报链路的测试内容。', url: 'https://example.com/market',
+      }] })
+    },
+  })
+  const server = app.start()
+  await once(server, 'listening')
+  let browser
+  t.after(async () => {
+    await browser?.close()
+    await app.close()
+  })
+  browser = await chromium.launch({
+    channel: process.env.VOICECHAT_CHROME_CHANNEL || 'chrome',
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+    ignoreDefaultArgs: ['--mute-audio'],
+  })
+  const page = await browser.newPage({ locale: 'zh-CN', permissions: ['microphone'] })
+  await page.addInitScript(instrumentBrowserAudio, { inject: true })
+  const received = []
+  const sent = []
+  page.on('websocket', socket => {
+    socket.on('framereceived', ({ payload }) => received.push(JSON.parse(payload.toString())))
+    socket.on('framesent', ({ payload }) => sent.push(JSON.parse(payload.toString())))
+  })
+  const origin = `http://127.0.0.1:${server.address().port}`
+  await page.goto(`${origin}/c#d.${ownerA.token}`)
+  await page.getByRole('button', { name: 'Connect' }).click()
+  await page.waitForURL(`${origin}/`)
+  const voice = page.frameLocator('iframe[title="Qwen 实时语音对话"]')
+  await voice.getByRole('button', { name: /开启麦克风|Enable microphone/i }).first().click()
+  const native = await eventually(() => upstream.connections[0], 'browser Live connection')
+  await eventually(() => received.find(event => event.type === 'voice.ready'), 'browser voice ready')
+
+  const loud = toneFrame(16000, 2200, 440)
+  const quiet = toneFrame(16000, 220, 660)
+  const silence = audio(16000, false)
+  async function verifyPlayback(caption) {
+    const startIndex = received.length
+    native.send({ type: 'session.output_audio.delta', delta: loud })
+    const response = await eventually(() => received.slice(startIndex).find(event => event.type === 'response.started'),
+      'browser response start')
+    native.send({ type: 'session.output_transcript.delta', delta: caption })
+    for (const delta of [loud, loud, ...Array(8).fill(quiet), silence, silence, silence]) {
+      await delay(95)
+      native.send({ type: 'session.output_audio.delta', delta })
+    }
+    await eventually(() => sent.find(event => event.type === 'playback.ended' && event.responseId === response.responseId),
+      'browser playback ended', 4500)
+    await voice.locator('article.assistant').getByText(caption, { exact: true }).waitFor()
+    assert.equal(received.filter(event => event.responseId === response.responseId
+      && event.type === 'audio.delta' && event.audio === quiet).length, 8)
+    const rendered = await voice.locator('main.app').evaluate(() => window.voiceEvaluation.drain())
+    const quietSeconds = rendered.reduce((seconds, track) => seconds + track.chunks.reduce((duration, block) => {
+      const pcm = Buffer.from(block.pcm, 'base64')
+      let peak = 0
+      for (let i = 0; i < pcm.length; i += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(i)))
+      return duration + (peak >= 120 && peak <= 350 ? pcm.length / 2 / track.rate : 0)
+    }, 0), 0)
+    assert.ok(quietSeconds >= 0.55, `quiet PCM rendered by Chrome: ${quietSeconds.toFixed(3)} s`)
+    return quietSeconds
+  }
+
+  const directTail = await verifyPlayback('南京是江苏省的省会，也是一座历史文化名城。')
+  assert.equal(searches.length, 0)
+  assert.equal(upstream.counts.llm, 0)
+  native.send({
+    type: 'session.delegation.created', event_id: 'market-delegation-event', offset_ms: 2400,
+    delegation: { id: 'market-delegation', type: 'delegation', target: 'client', task: '查询今天的股市情况' },
+  })
+  const result = await eventually(() => native.wire.find(event => event.type === 'session.commentary.append'),
+    'search result returned to Live')
+  assert.equal(result.delegation_id, 'market-delegation')
+  assert.match(result.content, /受控股市摘要/)
+  assert.equal(searches.length, 1)
+  assert.equal(searches[0].query, '股市情况')
+  const searchTail = await verifyPlayback('收到公开检索的受控股市摘要。')
+  t.diagnostic(`Quiet PCM rendered by Chrome: direct ${directTail.toFixed(3)} s, search ${searchTail.toFixed(3)} s`)
 })

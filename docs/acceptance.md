@@ -1,5 +1,19 @@
 # 实施计划与验收
 
+## Live 播报截断排查与修复（2026-12-04）
+
+南京介绍和股市查询均报告字幕多于实际播报。南京日志中同一个响应 ID 的客户端播放回执相隔约 2.31 秒。`response.done` 属于 Gateway 创建的播放段，随后 `voice.output.wait_elapsed` 对应另一个输入轮次。Sophon Live 使用原生委派事件，`hasFunctionCall=false` 只表示该播放段没有 Realtime 函数事件。[Sophon Live 协议](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/README.md#protocol-coverage)
+
+1. 核对 Sophon 的原生 PCM、Gateway 分段与浏览器播放队列。通过受控 Live 帧复现低振幅尾段丢失。
+2. 按 Live 连续 PCM 协议使用零值补帧划分闲置区间。语音能量阈值继续用于输入端与监控判定，播放传输保留非零 PCM。
+3. 用真实本地 Gateway 和 Chrome 验证直接回答、委派回传、真正静音及取消路径。记录每段音频时长与结束原因，便于与线上日志对照。
+
+旧 Gateway 在字幕完整的受控场景中只转发了 8 帧低振幅尾音中的 1 帧。修复后 8 帧按原字节顺序转发，并在其后真实零值补帧达到 300 ms 时结束该段。Chrome 的 Web Audio 输出采样确认直接回答和模拟 Tavily 检索回传均渲染了低振幅尾音。显式取消仍丢弃旧 PCM，等待零值补帧后才接受新一段。[固定 Sophon 上游补帧实现](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/gateway.py#L493-L523)
+
+运维日志的 `voice.output.segment_closed` 包含段结束原因、转发帧数、PCM 时长和低振幅时长。`voice.input.playback_overlap` 记录客户端开始播放后、结束回执前确认的新输入活动，可用于定位声学回授或用户打断。`sophon.delegation.received` 单独记录原生委派。这些记录用于关联音频段、用户输入及工具，保留原有正文记录设置。
+
+当前线上门户连接返回 `client_occupied`，未取得这两次线上响应的原生 PCM。以上根因和修复范围来自受控复现，南京和股市原始场景的复测待部署后进行。本地 Node 测试 24/24、Chrome 测试 2/2、Web 生产构建和源码归档补丁检查通过。
+
 ## Live 线上首轮问题修复（2026-12-04）
 
 以 [线上基线](../voice-evaluation/baselines/2026-12-04-live.md) 为输入。主要涉及 Sophon Live 适配、Gateway 话轮关联、公开查询输入核对和 Web 窄屏布局。
