@@ -1,0 +1,63 @@
+# VoiceChat 独立线上验收
+
+以 Playwright 打开真实 Gateway 门户。会话凭据只用于浏览器认证。用例串行执行，每个用例使用独立浏览器上下文。脚本使用当前账号的语音模式及工具权限。报告中的语音内容以浏览器播放录音、独立 ASR 和页面证据共同判断。
+
+## 首轮实施与验收范围
+
+| 阶段 | 验收产物 |
+| --- | --- |
+| 仓库与部署审计 | 核对 Qwen Web、Gateway、Sophon Live、后台工具和运维权限。记录浏览器、模型标签和可读取的构建指纹。 |
+| 真实语音闭环 | 合成中文与稳态噪声样本、真实 WSS、送入浏览器采集链路、录制浏览器输出、保存接收音轨和页面截图。 |
+| 规则与独立评审 | 记录语音活性和时序。Whisper.cpp 形成独立转录。人工或 Codex 依据用例预期复核结果，写入 `judgments.json`。 |
+| 探索与回归 | 本机 Ollama 根据实际播放的独立转录生成同会话后续追问，最多三轮。复测用例与同环境版本对比使用相同输入素材和 ID。 |
+| 扩展验收 | 真机声学、多浏览器、Realtime、双账号、多噪声级别、现场服务端观测、隔离故障和压力供应各自所需证据。首轮以实际可测维度出报告。 |
+
+## 本机运行
+
+使用 Node 22、已安装的 Chrome、FFmpeg。生成素材时使用 macOS `say` 中文 Tingting 和 Python 3。可用已装好的仓库依赖，或在本目录用 `npm ci --ignore-scripts` 安装固定的 Playwright。
+
+在 Git 工作区之外创建一个权限为 `0600` 的文本文件，写入单行 HTTPS 门户 Connect 链接。将它的绝对路径放入 `VOICE_EVAL_URL_FILE`。每次换部署、账号能力或浏览器时使用新的输出目录。生产重试使用新运行目录保留原始失败。
+
+```sh
+export VOICE_EVAL_URL_FILE=/absolute/private/portal.txt
+make -C voice-evaluation eval-all OUT=../state/voice-evaluation/baseline
+export VOICE_EVAL_WHISPER_MODEL=/absolute/models/ggml-small.bin
+make -C voice-evaluation eval-transcribe OUT=../state/voice-evaluation/baseline
+node voice-evaluation/report.mjs state/voice-evaluation/baseline
+```
+
+`eval-smoke`、`eval-completeness`、`eval-duplex`、`eval-tools`、`eval-ui` 运行对应子集。 `node voice-evaluation/run.mjs <输出目录> <用例ID...>` 可精确选择用例。当前五次重复用例为短问候与三要点完整性。音频目录包含每次实际使用的输入，续跑和对比时可用 `VOICE_EVAL_INPUT_DIR` 直接读取已授权的固定录音。目录名为逻辑用例 ID，文件名为 `input-1.wav`、`input-2.wav` 等。需要独立 ASR 处理浏览器接收分轨时，给 `transcribe.mjs` 添加 `--received`。
+
+自主探索使用独立本机模型，向其提供用户已说的话与独立 ASR 的播放结果，评审预期留在用例清单。下列示例要求本机 Ollama 已监听且模型已存在。
+
+```sh
+export VOICE_EVAL_OLLAMA_URL=http://127.0.0.1:11434
+export VOICE_EVAL_OLLAMA_MODEL=qwen3.5:2b
+make -C voice-evaluation eval-explore OUT=../state/voice-evaluation/baseline
+```
+
+将经人工或独立评审核对过的用例结论写入输出目录里的 `judgments.json`。键 `cases` 按运行 ID 定位，包含 `state`、`reason`、`findings`。可再提供 `defects`、`coverage` 和 `notes`。报告保留设备采集的原始自动状态，只有明确评审才覆盖最终状态。版本对比先生成两次报告，再执行 `node voice-evaluation/report.mjs <本次目录> <上次目录>`。比较前核对用例版本、输入录音、浏览器、模式与部署配置。无独立转录的语义用例保持待核对。
+
+## 容器入口
+
+独立 Compose 工程安装锁定的 Playwright 和无头 Chromium，以只读方式挂载输入录音和 URL 秘密。预生成录音的目录结构见上。将运行结果写到独立目录，转录和评审在宿主运行。容器运行需在装有 Docker 的环境验证。
+
+```sh
+export VOICE_EVAL_URL_FILE=/absolute/private/portal.txt
+export VOICE_EVAL_FIXTURES=/absolute/fixtures
+export VOICE_EVAL_RESULTS=/absolute/results
+docker compose -f voice-evaluation/compose.yaml run --rm --build evaluation /results BASIC-001
+```
+
+## 证据和判定
+
+| 点位 | 数据 |
+| --- | --- |
+| T1 | 实际送入浏览器的 WAV、排程起止与场景。Browser 假设备先完成 getUserMedia 权限流程，再由 Web Audio 送入原采集链路。 |
+| T2 | Gateway 处理前后音频需服务端支持。浏览器出站仅记录网关输入帧元数据。 |
+| T3、T4 | 浏览器能收到的流式模型文本、响应 ID、公开任务事件。原生上游事件、Router 实参、工具响应和服务端回执依赖已有授权观测。 |
+| T5 | 浏览器接收的音频按 responseId 归档。 |
+| T6 | 页面真实 Web Audio 播放调度后，在 destination 入口旁路采样，保留静音、间隙和停止。首音频以采样块估计，块长随浏览器采样率变化。外放、操作系统输出和声学链路需设备验收。 |
+| T7 | DOM 消息、事件、浏览器错误、移动布局与截图。 |
+
+用例和报告保存在被 Git 忽略的 `state/`。报告记录工具状态及实质播放，时延首包使用客户端时钟，首音频分布保留提前、缺失和样本数。附件中的 380 条建议规模、真实设备测试、隔离网络故障、压测和安全测试需要各自的数据与环境。

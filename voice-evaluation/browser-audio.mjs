@@ -1,0 +1,103 @@
+// Installed only in the Playwright browser context. The portal uses its normal
+// acquisition, worklet, WebSocket, jitter buffer, and playback scheduling.
+export function instrumentBrowserAudio({ inject }) {
+  const Context = window.AudioContext
+  if (!Context || !navigator.mediaDevices) return
+  const nativeConnect = AudioNode.prototype.connect
+  const injectedContexts = new WeakSet()
+  const output = new Map()
+  const acquisitions = []
+  const epoch = () => performance.timeOrigin + performance.now()
+  let microphone
+
+  const acquire = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+  navigator.mediaDevices.getUserMedia = async constraints => {
+    const device = await acquire(constraints)
+    if (!constraints.audio || constraints.video || !inject) return device
+    device.getTracks().forEach(track => track.stop())
+    const context = new Context()
+    injectedContexts.add(context)
+    await context.resume()
+    const destination = context.createMediaStreamDestination()
+    const silence = context.createConstantSource()
+    silence.offset.value = 0
+    silence.connect(destination)
+    silence.start()
+    microphone = { context, destination }
+    acquisitions.push({ context, track: destination.stream.getAudioTracks()[0] })
+    return destination.stream
+  }
+
+  // Observe the mixed signal at the nodes connected to the browser's audio
+  // destination. The tap emits silence into the original output graph.
+  AudioNode.prototype.connect = function (destination, ...ports) {
+    const connected = nativeConnect.call(this, destination, ...ports)
+    const context = this.context
+    if (destination !== context.destination || injectedContexts.has(context)) return connected
+    if (!output.has(context)) {
+      const tap = context.createScriptProcessor(2048, 1, 1)
+      const state = { rate: context.sampleRate, chunks: [], lastSignalAt: null, tap }
+      output.set(context, state)
+      tap.onaudioprocess = event => {
+        const channel = event.inputBuffer.getChannelData(0)
+        const start = epoch() - 1000 * channel.length / state.rate
+        const pcm = new Int16Array(channel.length)
+        let active = false
+        for (let i = 0; i < channel.length; i++) {
+          const sample = channel[i]
+          active ||= Math.abs(sample) > 0.005
+          pcm[i] = Math.max(-32768, Math.min(32767, Math.round(sample * 32768)))
+        }
+        if (active) state.lastSignalAt = start
+        const bytes = new Uint8Array(pcm.buffer)
+        state.chunks.push({ at: start, active, pcm: btoa(String.fromCharCode(...bytes)) })
+      }
+      nativeConnect.call(tap, destination)
+    }
+    nativeConnect.call(this, output.get(context).tap, ports[0] ?? 0, 0)
+    return connected
+  }
+
+  window.voiceEvaluation = {
+    async inject(wav) {
+      if (!microphone || microphone.destination.stream.getAudioTracks()[0].readyState !== 'live') {
+        throw new Error('Injected browser microphone is inactive')
+      }
+      const { context, destination } = microphone
+      const bytes = Uint8Array.from(atob(wav), byte => byte.charCodeAt(0))
+      const audio = await context.decodeAudioData(bytes.buffer)
+      const source = context.createBufferSource()
+      source.buffer = audio
+      source.connect(destination)
+      const lead = 0.07
+      const start = epoch() + lead * 1000
+      source.start(context.currentTime + lead)
+      return { start, end: start + audio.duration * 1000, duration: audio.duration }
+    },
+    stats() {
+      const states = [...output.values()]
+      return {
+        lastSignalAt: Math.max(0, ...states.map(state => state.lastSignalAt || 0)),
+        activeTracks: acquisitions.filter(({ track }) => track.readyState === 'live').length,
+      }
+    },
+    drain() {
+      return [...output.values()].map(state => ({ rate: state.rate, chunks: state.chunks.splice(0) }))
+    },
+    preview(after) {
+      for (const state of output.values()) {
+        const window = state.chunks.filter(chunk => chunk.at >= after)
+        const first = window.findIndex(chunk => chunk.active)
+        const last = window.findLastIndex(chunk => chunk.active)
+        if (first >= 0) return { rate: state.rate, chunks: window.slice(Math.max(0, first - 6), last + 8) }
+      }
+      return null
+    },
+    async close() {
+      await Promise.all(acquisitions.map(async ({ context, track }) => {
+        track.stop()
+        if (context.state !== 'closed') await context.close()
+      }))
+    },
+  }
+}

@@ -1,0 +1,5 @@
+[
+  {"id":"EXPL-001","dimensions":[2,4,5,6,10,11],"name":"根据实际播放自主追问","utterances":["请简单和我聊聊，为什么晴朗的天空通常是蓝色的？"],"explore":true,"required":["根据独立 ASR 和实际播放生成新输入","追问只涉及日常知识和同一会话上下文","保留每轮播放和追问决策"],"quietMs":3600,"timeoutMs":28000},
+  {"id":"REG-WEATHER-001","dimensions":[5,7,8,10,11],"name":"单句天气任务最小复现","utterances":["北京明天会下雨吗？"],"required":["针对北京次日播报降雨结果或明确失败","无重复过渡播报","工具执行须能关联到可观察的证据"],"service":"weather","quietMs":3500,"minAfterMs":14000,"timeoutMs":35000},
+  {"id":"REG-WEATHER-LONG","dimensions":[5,7,8,10,11],"name":"同一句天气扩展观察窗口","utterances":["北京明天会下雨吗？"],"required":["延长观察到输入结束后至少 29 秒","针对北京次日播报降雨结果或明确失败","区分当天与次日"],"service":"weather","quietMs":3500,"minAfterMs":29000,"timeoutMs":36000}
+]

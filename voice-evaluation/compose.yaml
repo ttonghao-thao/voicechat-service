@@ -1,0 +1,21 @@
+services:
+  evaluation:
+    build: .
+    init: true
+    shm_size: 1g
+    environment:
+      VOICE_EVAL_INPUT_DIR: /fixtures
+      VOICE_EVAL_URL_FILE: /run/secrets/portal
+    secrets:
+      - portal
+    volumes:
+      - type: bind
+        source: ${VOICE_EVAL_FIXTURES:?set absolute fixture directory}
+        target: /fixtures
+        read_only: true
+      - type: bind
+        source: ${VOICE_EVAL_RESULTS:?set absolute result directory}
+        target: /results
+secrets:
+  portal:
+    file: ${VOICE_EVAL_URL_FILE:?set absolute path to the portal link file}

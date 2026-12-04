@@ -1,0 +1,7 @@
+{
+  "name": "voicechat-service-evaluation",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=22 <23"},
+  "dependencies": {"playwright": "1.63.0"}
+}

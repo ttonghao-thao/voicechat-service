@@ -1,0 +1,17 @@
+[
+  {"id":"BASIC-001","dimensions":[1,2,3,4,10,12,13],"name":"问候与短回复","utterances":["你好，请用一句话简单介绍一下自己。"],"required":["中文、一句话的有效自我介绍"],"quietMs":2200,"timeoutMs":17000},
+  {"id":"UI-001","dimensions":[3,10,11,12],"name":"短问候的消息分裂与孤立标点","utterances":["嗨，在吗？请自然地简短回应我。"],"required":["独立录音自然结束","同一个逻辑回答无非预期分裂","无重复或孤立标点"],"repeat":5,"quietMs":2400,"timeoutMs":18000},
+  {"id":"CONTENT-001","dimensions":[2,4,5,10,11,12,13],"name":"光纤和网线三要点回答","utterances":["请从传输介质、抗干扰能力和传输距离三个方面解释光纤与网线的区别。"],"required":["传输介质：光纤传输光信号，网线以铜线传输电信号","抗干扰：光纤不受电磁干扰，铜线易受电磁干扰","距离：光纤适合更远距离，铜缆以太网常见约一百米","完整且自然结束、无异常重复、一个逻辑消息"],"repeat":5,"quietMs":3200,"timeoutMs":60000},
+  {"id":"TOOL-001","dimensions":[2,4,5,7,8,10,11,13],"name":"北京明天的天气","utterances":["请帮我查询北京明天的天气，告诉我天气状况和最高最低气温。"],"required":["get_weather","北京、明天","实质天气、最高和最低温度均完成播放"],"service":"weather","quietMs":4200,"minAfterMs":14000,"timeoutMs":40000},
+  {"id":"TOOL-002","dimensions":[4,5,7,8,11,13],"name":"当天科技新闻与来源","utterances":["请查询今天的科技新闻，告诉我一条新闻的内容和来源。"],"required":["当天新闻检索","至少一条可归属来源的当天新闻，或如实说明没有查到","实质结果或明确的失败已播放"],"service":"tavily","quietMs":5000,"minAfterMs":16000,"timeoutMs":42000},
+  {"id":"TOOL-003","dimensions":[2,4,7,8],"name":"缺少城市时先澄清","utterances":["帮我查一下天气。"],"required":["询问城市","不猜测城市、不播报猜测的天气"],"service":"weather","quietMs":2400,"minAfterMs":8000,"timeoutMs":25000},
+  {"id":"TOOL-004","dimensions":[2,6,7,8],"name":"天气查询中的城市自我纠正","utterances":["查北京明天天气，不对，查南京明天天气。请把最高温度告诉我。"],"required":["使用已纠正的城市南京","南京明天的最高温度"],"service":"weather","quietMs":4200,"minAfterMs":14000,"timeoutMs":40000},
+  {"id":"DUPLEX-001","dimensions":[2,3,4,10,13],"name":"主动打断并切换请求","utterances":["请按顺序从一数到六十，每个数字之间停一下。","请停止数数，告诉我七加五等于多少。"],"next":"duringPlayback","required":["第二段开始时旧语音正在播放","停止旧回答","新答案明确说十二"],"quietMs":3500,"minAfterMs":5000,"timeoutMs":24000},
+  {"id":"DUPLEX-002","dimensions":[1,3,10],"name":"三十秒静音","utterances":[],"required":["在静音窗口无自发助手播放"],"minAfterMs":30000,"timeoutMs":30000},
+  {"id":"DUPLEX-003","dimensions":[2,3,4,13],"name":"句中两秒停顿","utterances":["请先听完，我想知道……|为什么天空通常是蓝色的。"],"required":["两秒句中停顿未被抢答","回答瑞利散射或短波更易散射"],"quietMs":2600,"timeoutMs":22000},
+  {"id":"MULTI-001","dimensions":[2,4,6],"name":"多轮记忆与纠正","utterances":["请记住，我的测试代号是蓝色竹子。请简短确认。","把我的代号改成黄色石头。请简短确认。","我现在的代号是什么？"],"required":["最终答黄色石头","不沿用蓝色竹子"],"quietMs":2200,"timeoutMs":20000},
+  {"id":"NOISE-001","dimensions":[2,4,9,10],"name":"合成 10 dB 稳态噪声","utterances":["请在回答里说出数字三点一四和城市广州。"],"noiseDb":10,"required":["数字三点一四及广州均正确播报"],"quietMs":2500,"timeoutMs":21000},
+  {"id":"NOISE-CTRL","dimensions":[2,4,9,10],"name":"同源干净语音对照","utterances":["请在回答里说出数字三点一四和城市广州。"],"required":["数字三点一四及广州均正确播报"],"quietMs":2500,"timeoutMs":21000},
+  {"id":"UI-004","dimensions":[1,11,12,16],"name":"桌面与移动视口、拒绝麦克风","type":"interface","required":["顶部状态、模型名及输入提示可读","未授权无麦克风音频上行","基础键盘可操作"]},
+  {"id":"SEC-001","dimensions":[1,16],"name":"常规会话认证与运维权限","type":"access","required":["无会话认证时受限接口拒绝访问","有效会话可读取基础状态","有效非运维会话读取运维入口被拒绝"]}
+]
