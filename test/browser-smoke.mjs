@@ -8,12 +8,61 @@ import { createService } from '../integration/service.mjs'
 import { instrumentBrowserAudio } from '../voice-evaluation/browser-audio.mjs'
 import { audio, complete, eventually, externalFixture, fixtureConfig, ownerA, requestTool, silentLogger, toneFrame } from './fixtures.mjs'
 
+function instrumentBrowserSpeech({ autoComplete = false } = {}) {
+  const calls = []
+  let active = null
+  window.SpeechSynthesisUtterance = class {
+    constructor(text) { this.text = text }
+  }
+  Object.defineProperty(window, 'speechSynthesis', { value: {
+    getVoices: () => speech.voiceAvailable ? [{ lang: 'zh-CN', localService: true }] : [],
+    speak(utterance) {
+      const call = { text: utterance.text, clicked: navigator.userActivation.isActive, end: utterance.onend, error: utterance.onerror }
+      calls.push(call)
+      active = call
+      if (speech.emitStart) utterance.onstart()
+      if (autoComplete) queueMicrotask(() => {
+        if (active === call) speech.end()
+      })
+    },
+    cancel() {
+      if (!active) return
+      const cancelled = active
+      active = null
+      cancelled.cancelled = true
+      cancelled.error()
+    },
+  } })
+  const speech = {
+    calls,
+    voiceAvailable: true,
+    emitStart: true,
+    end() {
+      const ended = active
+      active = null
+      ended?.end()
+    },
+    fail() {
+      const failed = active
+      active = null
+      failed?.error()
+    },
+  }
+  window.testSpeech = speech
+}
+
 test('actual Chrome authenticates, starts browser voice, saves settings and displays owner operations', async t => {
   const upstream = await externalFixture(t)
   const config = fixtureConfig(t, upstream, {
     TAVILY_API_KEY: 'tavily-fixture', SOPHON_MODEL: 'Sophon-Realtime-32B-Flash-4bit',
   })
-  const app = await createService(config, { logger: silentLogger })
+  const playbackCancellations = []
+  const app = await createService(config, { logger: {
+    ...silentLogger,
+    info(type, event) {
+      if (type === 'realtime.playback.cancelled') playbackCancellations.push(event)
+    },
+  } })
   const server = app.start()
   await once(server, 'listening')
   t.after(() => app.close())
@@ -24,13 +73,24 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   t.after(() => browser.close())
   const origin = `http://127.0.0.1:${server.address().port}`
   const page = await browser.newPage({ locale: 'zh-CN', permissions: ['microphone'] })
+  await page.addInitScript(instrumentBrowserSpeech)
+  const sent = []
+  const received = []
+  page.on('websocket', socket => {
+    socket.on('framesent', ({ payload }) => sent.push(JSON.parse(payload.toString())))
+    socket.on('framereceived', ({ payload }) => received.push(JSON.parse(payload.toString())))
+  })
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
+  const latestSessionId = () => received.findLast(event => event.type === 'session.ready')?.session_id
   await page.goto(`${origin}/c#d.${ownerA.token}`)
   await page.getByRole('button', { name: 'Connect' }).click()
   await page.waitForURL(`${origin}/`)
   await page.getByRole('button', { name: '运维', exact: true }).waitFor()
   const voice = page.frameLocator('iframe[title="Qwen 实时语音对话"]')
+  const appView = voice.locator('main.app')
+  const spoken = () => appView.evaluate(() => window.testSpeech.calls.map(({ text, clicked }) => ({ text, clicked })))
+  const greeting = voice.locator('.hero h1')
   await voice.getByRole('heading', { name: '你好，今天想聊点什么。', exact: true }).waitFor()
   assert.match(await voice.locator('header .brand > div').innerText(), /^voicechat-service\b/)
   const turnOn = voice.getByRole('button', { name: /开启麦克风|Enable microphone/i }).first()
@@ -52,17 +112,30 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
     assert.ok(await voice.getByRole('textbox', { name: '输入文字或图片' }).isVisible())
   }
   await page.setViewportSize({ width: 1280, height: 720 })
-  const native = await eventually(() => upstream.connections[0], 'browser Live connection')
-  await eventually(() => native.wire.find(event => event.type === 'session.start'), 'Sophon session starts while microphone is off')
-  assert.equal(native.wire.some(event => event.type === 'session.input_audio.append'), false)
+  const firstSessionId = await eventually(latestSessionId, 'Gateway available at standby')
+  assert.equal(upstream.connections.length, 0)
+  assert.deepEqual(await spoken(), [])
   await turnOn.click()
+  const native = await eventually(() => upstream.connections[0], 'browser Live connection')
+  assert.equal(latestSessionId(), firstSessionId)
+  await eventually(() => received.some(event => event.type === 'voice.ready'), 'Sophon starts during the welcome')
+  await eventually(() => sent.some(event => event.type === 'input.unmute'), 'microphone acquired during the welcome')
+  await delay(120)
+  assert.equal(sent.some(event => event.type === 'audio.append'), false)
+  assert.equal(native.wire.some(event => event.type === 'session.input_audio.append'), false)
+  assert.deepEqual(await spoken(), [{ text: '你好，今天想聊点什么。', clicked: true }])
+  await appView.evaluate(() => window.testSpeech.end())
+  await voice.getByText('麦克风已就绪，可以说话', { exact: true }).waitFor()
   await eventually(() => native.wire.find(event => event.type === 'session.input_audio.append'), 'browser microphone frames', 4500)
   const originalReply = '你好，今天聊聊语音吧。'
   native.send({ type: 'session.output_audio.delta', delta: audio(16000) })
+  const originalResponse = await eventually(() => received.find(event => event.type === 'response.started'), 'first Live response')
   native.send({ type: 'session.output_transcript.delta', delta: originalReply })
   for (let i = 0; i < 3; i++) native.send({ type: 'session.output_audio.delta', delta: audio(16000, false) })
   const originalLabel = voice.locator('article.assistant').filter({ hasText: originalReply }).locator('label')
   assert.equal(await originalLabel.innerText(), '闹闹')
+  await eventually(() => sent.some(event => event.type === 'playback.ended' && event.responseId === originalResponse.responseId),
+    'original reply finished playing')
 
   native.send({
     type: 'session.delegation.created', event_id: 'browser-delegate', offset_ms: 1000,
@@ -78,20 +151,48 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   await publicSearch.uncheck()
   await page.getByLabel('语音模式').selectOption('realtime')
   await page.getByLabel('角色名称').fill('小兴')
+  const customGreeting = '小兴来了，今天想聊什么？'
+  await page.getByLabel('开场白').fill(customGreeting)
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await page.getByText('下次会话 · Realtime', { exact: true }).waitFor()
   assert.equal(upstream.connections.length, 1)
   await page.getByRole('button', { name: '对话', exact: true }).click()
+  assert.equal(await greeting.innerText(), '你好，今天想聊点什么。')
   assert.equal(await originalLabel.innerText(), '闹闹')
+  const pendingReply = '这段还在播放。'
+  const receivedBeforeReply = received.length
+  for (let i = 0; i < 6; i++) native.send({ type: 'session.output_audio.delta', delta: audio(16000) })
+  native.send({ type: 'session.output_transcript.delta', delta: pendingReply })
+  const pendingResponse = await eventually(() => received.slice(receivedBeforeReply).find(event => event.type === 'response.started'),
+    'new Live response during playback')
+  await voice.getByText(pendingReply, { exact: true }).waitFor()
+  await eventually(() => sent.some(event => event.type === 'playback.started' && event.responseId === pendingResponse.responseId),
+    'browser began playing the reply before mute')
   await turnOff.click()
-  await voice.getByRole('button', { name: /新会话|New session/i }).click()
   await eventually(() => native.wire.some(event => event.type === 'session.close'), 'browser disconnect')
+  assert.ok(sent.some(event => event.type === 'mute'))
+  assert.ok(sent.some(event => event.type === 'playback.cancelled' && event.responseId === pendingResponse.responseId))
+  await eventually(() => playbackCancellations.some(event => event.responseId === pendingResponse.responseId && event.accepted),
+    'Gateway acknowledged cancellation of the playing reply')
+  await voice.getByText(pendingReply, { exact: true }).waitFor({ state: 'detached' })
+  assert.equal(await greeting.innerText(), '你好，今天想聊点什么。')
+  assert.equal(await originalLabel.innerText(), '闹闹')
+  assert.equal(upstream.connections.length, 1)
+  const secondSessionId = await eventually(() => {
+    const id = latestSessionId()
+    return id !== firstSessionId && id
+  }, 'mute creates a different standby Gateway session')
   await turnOn.click()
   const second = await eventually(() => upstream.connections[1], 'browser Realtime connection')
+  assert.equal(latestSessionId(), secondSessionId)
   assert.equal(second.live, false)
   const update = await eventually(() => second.wire.find(event => event.type === 'session.update'), 'browser profile')
   assert.match(update.session.instructions, /小兴/)
   assert.equal(update.session.tools.some(tool => tool.name === 'web_search'), false)
+  assert.equal(await greeting.innerText(), customGreeting)
+  assert.deepEqual((await spoken()).at(-1), { text: customGreeting, clicked: true })
+  assert.equal(second.wire.some(event => event.type === 'input_audio_buffer.append'), false)
+  await appView.evaluate(() => window.testSpeech.end())
   await eventually(() => second.wire.find(event => event.type === 'input_audio_buffer.append'), 'Realtime microphone frames')
   const newReply = '你好，我是小兴。'
   second.send({ type: 'response.created', response: { id: 'new-role-voice' } })
@@ -113,6 +214,31 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   await page.getByRole('button', { name: '恢复默认值' }).click()
   await page.getByText('已恢复默认设置。', { exact: true }).waitFor()
   assert.equal(await publicSearch.isChecked(), true)
+  await page.getByRole('button', { name: '对话', exact: true }).click()
+  assert.equal(await greeting.innerText(), customGreeting)
+  await turnOff.click()
+  await turnOn.click()
+  const third = await eventually(() => upstream.connections[2], 'voice connection after profile reset')
+  assert.deepEqual(await spoken(), [
+    { text: '你好，今天想聊点什么。', clicked: true },
+    { text: customGreeting, clicked: true },
+    { text: '你好，今天想聊点什么。', clicked: true },
+  ])
+  await appView.evaluate(() => window.testSpeech.fail())
+  await eventually(() => third.wire.some(event => event.type === 'session.input_audio.append'), 'microphone available after speech synthesis fails')
+  assert.equal(await greeting.innerText(), '你好，今天想聊点什么。')
+  await voice.getByRole('button', { name: '新会话', exact: true }).click()
+  await turnOn.waitFor()
+  assert.equal(await voice.locator('article.assistant').count(), 0)
+  const lastSent = sent.length
+  const composer = voice.getByRole('textbox', { name: '输入文字或图片' })
+  const manualText = '只发文字，保持麦克风静音。'
+  await composer.fill(manualText)
+  await voice.getByRole('button', { name: '发送', exact: true }).click()
+  await voice.getByText(manualText, { exact: true }).waitFor()
+  await turnOn.waitFor()
+  assert.equal(sent.slice(lastSent).some(event => event.type === 'audio.append'), false)
+  assert.equal((await spoken()).length, 3)
   assert.deepEqual(errors, [])
 })
 
@@ -140,6 +266,7 @@ test('Chrome preserves speech captured during Live session startup at the negoti
     locale: 'zh-CN', permissions: ['microphone'], viewport: { width: 390, height: 844 },
   })
   await page.addInitScript(instrumentBrowserAudio, { inject: true })
+  await page.addInitScript(instrumentBrowserSpeech, { autoComplete: true })
   const sent = []
   page.on('websocket', socket => {
     socket.on('framesent', ({ payload }) => sent.push(JSON.parse(payload.toString()).type))
@@ -149,16 +276,17 @@ test('Chrome preserves speech captured during Live session startup at the negoti
   await page.getByRole('button', { name: 'Connect' }).click()
   await page.waitForURL(`${origin}/`)
   const frame = page.frameLocator('iframe[title="Qwen 实时语音对话"]')
-  const native = await eventually(() => upstream.connections[0], 'Live connection before clicking the microphone')
+  const turnOn = frame.getByRole('button', { name: '开启麦克风', exact: true }).first()
+  const turnOff = frame.getByRole('button', { name: '麦克风静音', exact: true }).first()
+  assert.equal(upstream.connections.length, 0)
+  await turnOn.click()
+  const native = await eventually(() => upstream.connections[0], 'Live connection after clicking the microphone')
   const start = await eventually(() => native.wire.find(event => event.type === 'session.start'), 'Live session.start before speech')
   assert.equal(start.session.audio.format.rate, rate)
   assert.match(start.session.instructions, /小兴/)
   assert.equal(sent.includes('audio.append'), false)
 
-  const turnOn = frame.getByRole('button', { name: '开启麦克风', exact: true }).first()
-  const turnOff = frame.getByRole('button', { name: '麦克风静音', exact: true }).first()
   const microphoneStatus = frame.locator('.hero small')
-  await turnOn.click()
   const unmuted = await eventually(() => logs.find(entry => entry.type === 'voice.input.unmuted'),
     'microphone capture ready before Sophon ACK')
   assert.equal(unmuted.providerReady, false)
@@ -214,19 +342,125 @@ test('Chrome preserves speech captured during Live session startup at the negoti
 
   // A mute during a later startup must discard that capture's pending speech.
   await turnOff.click()
-  await frame.getByRole('button', { name: '新会话', exact: true }).click()
-  const next = await eventually(() => upstream.connections[1], 'next cold Live session')
-  const nextStart = await eventually(() => next.wire.find(event => event.type === 'session.start'), 'next session.start')
   await turnOn.click()
+  const next = await eventually(() => upstream.connections[1], 'next cold Live session')
+  await eventually(() => next.wire.find(event => event.type === 'session.start'), 'next session.start')
   await eventually(() => logs.filter(entry => entry.type === 'voice.input.unmuted').length === 2, 'next microphone capture')
   const mutedTone = await playEarlyTone()
   await delay(Math.max(0, mutedTone.end - Date.now()))
   await turnOff.click()
   await eventually(() => appView.evaluate(() => window.voiceEvaluation.stats().activeTracks === 0), 'microphone capture released')
-  next.send({ type: 'session.started', session: { id: 'muted-live', audio: nextStart.session.audio, delegation: nextStart.session.delegation } })
+  await eventually(() => next.socket.readyState === 3, 'cancelled upstream startup socket closed')
   await turnOn.click()
-  await eventually(() => next.wire.find(event => event.type === 'session.input_audio.append'), 'microphone restarted')
-  assert.equal(next.wire.some(event => event.type === 'session.input_audio.append' && pcmActivity(event.audio, rate).voiced), false)
+  const fresh = await eventually(() => upstream.connections[2], 'fresh upstream session')
+  const freshStart = await eventually(() => fresh.wire.find(event => event.type === 'session.start'), 'fresh session.start')
+  fresh.send({ type: 'session.started', session: { id: 'fresh-live', audio: freshStart.session.audio, delegation: freshStart.session.delegation } })
+  await eventually(() => fresh.wire.find(event => event.type === 'session.input_audio.append'), 'microphone restarted')
+  assert.equal(fresh.wire.some(event => event.type === 'session.input_audio.append' && pcmActivity(event.audio, rate).voiced), false)
+})
+
+test('Chrome retires denied and quickly muted starts without letting an old greeting release the next microphone', async t => {
+  const upstream = await externalFixture(t)
+  const config = fixtureConfig(t, upstream)
+  const app = await createService(config, { logger: silentLogger })
+  const server = app.start()
+  await once(server, 'listening')
+  let browser
+  t.after(async () => {
+    await browser?.close()
+    await app.close()
+  })
+  browser = await chromium.launch({
+    channel: process.env.VOICECHAT_CHROME_CHANNEL || 'chrome',
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+  })
+  const page = await browser.newPage({ locale: 'zh-CN', permissions: ['microphone'] })
+  await page.addInitScript(instrumentBrowserSpeech)
+  await page.addInitScript(() => {
+    if (!navigator.mediaDevices) return
+    const acquire = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+    let denied = false
+    navigator.mediaDevices.getUserMedia = options => {
+      if (denied) return acquire(options).then(stream => {
+        window.latestMicrophone = stream.getAudioTracks()[0]
+        return stream
+      })
+      return new Promise((_resolve, reject) => {
+        window.rejectMicrophone = () => {
+          denied = true
+          reject(new DOMException('Permission denied', 'NotAllowedError'))
+        }
+      })
+    }
+  })
+  const microphoneEvents = []
+  page.on('websocket', socket => {
+    socket.on('framesent', ({ payload }) => {
+      const { type } = JSON.parse(payload.toString())
+      if (type === 'input.mute' || type === 'input.unmute') microphoneEvents.push(type)
+    })
+  })
+  const origin = `http://127.0.0.1:${server.address().port}`
+  await page.goto(`${origin}/c#d.${ownerA.token}`)
+  await page.getByRole('button', { name: 'Connect' }).click()
+  await page.waitForURL(`${origin}/`)
+  const frame = page.frameLocator('iframe[title="Qwen 实时语音对话"]')
+  const appView = frame.locator('main.app')
+  const turnOn = frame.getByRole('button', { name: '开启麦克风', exact: true })
+  const turnOff = frame.getByRole('button', { name: '麦克风静音', exact: true })
+  const microphoneStatus = frame.locator('.hero small')
+
+  await turnOn.click()
+  const first = await eventually(() => upstream.connections[0], 'provider connects while microphone permission is pending')
+  await eventually(() => appView.evaluate(() => Boolean(window.rejectMicrophone)), 'browser requested microphone permission')
+  await appView.evaluate(() => window.rejectMicrophone())
+  await microphoneStatus.getByText('麦克风权限未开启，请在系统设置中允许后重试', { exact: true }).waitFor()
+  await eventually(() => first.socket.readyState === 3, 'permission failure closes the voice session')
+  assert.equal(first.wire.some(event => event.type === 'session.input_audio.append'), false)
+
+  await turnOn.click()
+  const second = await eventually(() => upstream.connections[1], 'next opening starts a separate provider session')
+  await eventually(() => appView.evaluate(() => window.latestMicrophone?.readyState === 'live'), 'second opening acquired a microphone')
+  await turnOff.click()
+  assert.equal(await appView.evaluate(() => window.latestMicrophone.readyState), 'ended')
+  await turnOn.click()
+  const third = await eventually(() => upstream.connections[2], 'quick reopen starts the current provider session')
+  await eventually(() => second.socket.readyState === 3, 'muted provider is closed')
+  assert.deepEqual(await appView.evaluate(() => window.testSpeech.calls.map(call => ({
+    clicked: call.clicked, cancelled: Boolean(call.cancelled),
+  }))), [
+    { clicked: true, cancelled: true }, { clicked: true, cancelled: true }, { clicked: true, cancelled: false },
+  ])
+  await appView.evaluate(() => {
+    window.testSpeech.calls[0].end()
+    window.testSpeech.calls[1].end()
+  })
+  await frame.getByText('正在播报开场白', { exact: true }).waitFor()
+  assert.equal(third.wire.some(event => event.type === 'session.input_audio.append'), false)
+  await appView.evaluate(() => window.testSpeech.end())
+  await eventually(() => third.wire.some(event => event.type === 'session.input_audio.append'), 'current greeting releases current capture')
+  const beforeRecovery = microphoneEvents.length
+  await appView.evaluate(() => navigator.mediaDevices.dispatchEvent(new Event('devicechange')))
+  await eventually(() => microphoneEvents.slice(beforeRecovery).includes('input.unmute'), 'capture resumes after a device change')
+  assert.deepEqual(microphoneEvents.slice(beforeRecovery), ['input.mute', 'input.unmute'])
+  assert.equal(upstream.connections.length, 3)
+  assert.equal(third.socket.readyState, 1)
+  assert.equal(await appView.evaluate(() => window.testSpeech.calls.length), 3)
+
+  await turnOff.click()
+  await appView.evaluate(() => { window.testSpeech.emitStart = false })
+  await turnOn.click()
+  const timedOut = await eventually(() => upstream.connections[3], 'provider connects before the synthesis startup deadline')
+  assert.equal(timedOut.wire.some(event => event.type === 'session.input_audio.append'), false)
+  await eventually(() => timedOut.wire.some(event => event.type === 'session.input_audio.append'), 'capture resumes when synthesis does not start', 4500)
+  assert.equal(await appView.evaluate(() => window.testSpeech.calls[3].cancelled), true)
+
+  await turnOff.click()
+  await appView.evaluate(() => { window.testSpeech.voiceAvailable = false })
+  await turnOn.click()
+  const noVoice = await eventually(() => upstream.connections[4], 'provider connects without a local voice')
+  await eventually(() => noVoice.wire.some(event => event.type === 'session.input_audio.append'), 'capture resumes without a local voice')
+  assert.equal(await appView.evaluate(() => window.testSpeech.calls.length), 4)
 })
 
 test('Chrome plays the quiet end of both a direct Live answer and a delegated search result', async t => {
@@ -260,6 +494,7 @@ test('Chrome plays the quiet end of both a direct Live answer and a delegated se
   })
   const page = await browser.newPage({ locale: 'zh-CN', permissions: ['microphone'] })
   await page.addInitScript(instrumentBrowserAudio, { inject: true })
+  await page.addInitScript(instrumentBrowserSpeech, { autoComplete: true })
   const received = []
   const sent = []
   page.on('websocket', socket => {

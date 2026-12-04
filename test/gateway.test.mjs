@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { createService } from '../integration/service.mjs'
 import { createLiveProtocol, sophonLiveMedia } from '../integration/providers/live.mjs'
@@ -308,6 +309,88 @@ test('mode and persona change at the next connection, profiles persist, and ordi
   assert.equal(app.monitor.profile(ownerA.owner_id, config.defaults).mode, 'realtime')
   assert.ok(readFileSync(join(config.stateDir, 'voicechat.sqlite')))
 })
+
+test('greeting is owner-scoped, validated, and preserved when legacy profile clients save', async t => {
+  const { config, origin, request } = await create(t)
+  const defaults = await request('/api/voicechat/profile').then(response => response.json())
+  assert.equal(defaults.greeting, '你好，今天想聊点什么。')
+  const { greeting: defaultGreeting, ...legacy } = defaults
+  const stored = { ...legacy, name: '旧角色' }
+  const db = new DatabaseSync(join(config.stateDir, 'voicechat.sqlite'))
+  try {
+    db.prepare('INSERT INTO profiles (owner, profile) VALUES (?, ?)').run(ownerA.owner_id, JSON.stringify(stored))
+  } finally {
+    db.close()
+  }
+  assert.deepEqual(await request('/api/voicechat/profile').then(response => response.json()), {
+    ...stored, greeting: defaultGreeting,
+  })
+  const save = body => request('/api/voicechat/profile', { method: 'PUT', body })
+  assert.equal((await save(legacy).then(response => response.json())).greeting, defaultGreeting)
+  for (const greeting of ['  ', '好'.repeat(81)]) {
+    assert.equal((await save({ ...legacy, greeting })).status, 400)
+  }
+  assert.equal((await save({ ...legacy, greeting: '好'.repeat(80) })).status, 200)
+  const customGreeting = '小兴来啦。'
+  assert.equal((await save({ ...legacy, greeting: ` ${customGreeting} ` }).then(response => response.json())).greeting, customGreeting)
+  const saved = await save({ ...legacy, name: '小兴' }).then(response => response.json())
+  assert.equal(saved.greeting, customGreeting)
+  assert.equal(saved.name, '小兴')
+  assert.equal((await authRequest(origin, ownerB)('/api/voicechat/profile').then(response => response.json())).greeting, defaultGreeting)
+  assert.equal((await request('/api/voicechat/profile', { method: 'DELETE' }).then(response => response.json())).greeting, defaultGreeting)
+})
+
+for (const mode of ['live', 'realtime']) {
+  test(`${mode} mute and disconnect abort an in-flight query and isolate its result from a fresh session`, async t => {
+    const late = Promise.withResolvers()
+    const releaseLateResponse = () => late.resolve(Response.json({ code: '500' }))
+    t.after(releaseLateResponse)
+    let oldSignal
+    const { upstream, app, origin } = await create(t, { SOPHON_MODE: mode }, (input, options) => {
+      if (!oldSignal && new URL(input).pathname === '/geo/v2/city/lookup') {
+        oldSignal = options.signal
+        return late.promise
+      }
+      return fetch(input, options)
+    })
+    upstream.setModel(body => body.messages.at(-1).role === 'tool'
+      ? complete('新会话的北京天气。')
+      : complete(null, [requestTool('get_weather', { city: '北京', date: '明天' })]))
+    const query = native => {
+      if (native.live) {
+        native.send(delegation('weather-turn', '北京明天天气'))
+        return
+      }
+      native.send({ type: 'response.created', response: { id: 'weather-response' } })
+      native.send({ type: 'response.function_call_arguments.done', response_id: 'weather-response', name: 'get_weather',
+        call_id: 'weather-turn', arguments: '{"city":"北京","date":"明天"}' })
+      native.send({ type: 'response.done', response: { id: 'weather-response', status: 'completed' } })
+    }
+    const old = await connectVoice(t, origin, ownerA, 'before-mute')
+    const previous = upstream.connections[0]
+    query(previous)
+    await eventually(() => oldSignal, 'first query is awaiting a result')
+    const oldClosed = once(old.ws, 'close')
+    old.send({ type: 'mute' })
+    old.ws.close()
+    await oldClosed
+    await eventually(() => previous.socket.readyState === 3 && oldSignal.aborted, 'upstream and tool abort on mute')
+
+    const next = await connectVoice(t, origin, ownerA, 'after-mute')
+    const replacement = upstream.connections[1]
+    assert.equal(next.events.some(event => event.type === 'audio.delta'), false)
+    query(replacement)
+    const wireResult = native => native.wire.filter(event => native.live
+      ? event.type === 'session.commentary.append' : event.item?.type === 'function_call_output')
+    await eventually(() => wireResult(replacement).length === 1, 'fresh query completed while old request is still pending')
+    releaseLateResponse()
+    await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows.some(turn => (
+      turn.sessionId === 'before-mute' && turn.status === 'cancelled'
+    )), 'ended generation recorded as cancelled')
+    assert.equal(wireResult(previous).length, 0)
+    assert.equal(wireResult(replacement).length, 1)
+  })
+}
 
 test('Realtime advertises and enforces the tool set for each owner', async t => {
   const { upstream, config, origin, request } = await create(t, {

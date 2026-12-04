@@ -19,17 +19,18 @@
   </header>
   <main>
     <section id="chat" aria-label="实时对话">
-      <iframe src="/conversation" allow="microphone; autoplay" title="Qwen 实时语音对话"></iframe>
+      <iframe id="conversation" src="/conversation" allow="microphone; autoplay" title="Qwen 实时语音对话"></iframe>
     </section>
     <section id="settings" class="panel" hidden>
       <h1>角色与模式</h1>
-      <p>保存后在对话页点击「新会话」，新设置即生效。</p>
+      <p>保存后，下次开启麦克风时生效。</p>
       <form id="profile">
         <label>语音模式<select name="mode">
           <option value="live">Live · 后台委派</option>
           <option value="realtime">Realtime · 原生工具</option>
         </select></label>
         <label>角色名称<input name="name" required maxlength="50" autocomplete="off"></label>
+        <label>开场白<input name="greeting" required maxlength="80"></label>
         <label>角色 instructions<textarea name="instructions" required maxlength="1600" rows="4"></textarea></label>
         <label>语言风格<input name="style" maxlength="160"></label>
         <label>查询时区<input name="timeZone" maxlength="80" placeholder="留空时使用浏览器时区"></label>

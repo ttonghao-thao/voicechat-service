@@ -44,6 +44,9 @@ export function voicechatRoutes(config, monitor) {
     app.get('/api/voicechat/profile', wrap((req, res) => res.json(monitor.profile(owner(req), config.defaults))))
     app.put('/api/voicechat/profile', wrap((req, res) => {
       const value = profileSchema.parse(req.body)
+      if (!Object.hasOwn(req.body, 'greeting')) {
+        value.greeting = monitor.profile(owner(req), config.defaults).greeting
+      }
       monitor.saveProfile(owner(req), value)
       return res.json(value)
     }))

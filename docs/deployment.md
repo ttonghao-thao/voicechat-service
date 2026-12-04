@@ -13,10 +13,9 @@ sudo docker version
 sudo docker compose version
 
 sudo install -d -m 0755 -o "$(id -un)" /opt/voicechat-service
-git clone --branch main https://github.com/ttonghao-thao/voicechat-service.git /opt/voicechat-service
+(umask 022; git clone --branch main https://github.com/ttonghao-thao/voicechat-service.git /opt/voicechat-service)
 cd /opt/voicechat-service
-umask 077
-test -f .env || cp .env.example .env
+(umask 077; test -f .env || cp .env.example .env)
 chmod 0600 .env
 openssl rand -hex 32
 openssl rand -hex 32
@@ -256,9 +255,8 @@ sudo docker compose --env-file .env --profile https exec -T https nginx -s reloa
 ```sh
 cd /opt/voicechat-service
 git status --short --branch
-umask 077
 backup_dir=$(mktemp -d "$HOME/voicechat-backup.XXXXXXXX")
-cp .env "$backup_dir/.env"
+install -m 0600 .env "$backup_dir/.env"
 git rev-parse HEAD > "$backup_dir/revision"
 old_id=$(sudo docker compose --env-file .env ps -q voice-agent)
 old_image=$(sudo docker inspect --format '{{.Image}}' "$old_id")
@@ -266,7 +264,7 @@ old_tag="rollback-$(date -u +%Y%m%d%H%M%S)"
 sudo docker image tag "$old_image" "voicechat-service:$old_tag"
 printf '%s\n' "$old_tag" > "$backup_dir/image-tag"
 printf '%s\n' "$backup_dir"
-git pull --ff-only origin main &&
+(umask 022; git pull --ff-only origin main) &&
 git diff "$(cat "$backup_dir/revision")" HEAD -- .env.example
 ```
 
@@ -281,7 +279,7 @@ git diff "$(cat "$backup_dir/revision")" HEAD -- .env.example
   release_tag=$(git rev-parse --short=12 HEAD)
   sudo env VOICECHAT_REVISION="$revision" VOICECHAT_IMAGE_TAG="$release_tag" docker compose --env-file .env build voice-agent
   sudo docker compose --env-file .env stop voice-agent
-  sudo docker run --rm --volumes-from "$old_id":ro --user 0 --entrypoint tar "$old_image" -C /data -cpf - . > "$backup_dir/voice-state.tar"
+  (umask 077; sudo docker run --rm --volumes-from "$old_id":ro --user 0 --entrypoint tar "$old_image" -C /data -cpf - . > "$backup_dir/voice-state.tar")
   tar -tf "$backup_dir/voice-state.tar"
   if grep -q '^VOICECHAT_IMAGE_TAG=' .env; then
     sed -i "s/^VOICECHAT_IMAGE_TAG=.*/VOICECHAT_IMAGE_TAG=$release_tag/" .env
@@ -307,6 +305,18 @@ git diff "$(cat "$backup_dir/revision")" HEAD -- .env.example
 ```
 
 如果发布包含不兼容的状态格式变化，按该版本的迁移说明从快照恢复到独立数据卷，并先验证旧版能读取。升级验收完成后再清理旧镜像和备份。
+
+### 镜像源码权限错误
+
+如果 `voice-agent` 日志出现 `EACCES` 读取 `/app/integration/` 或 `/app/scripts/health.mjs`，检查部署目录里的源码权限。Docker 从本地构建上下文保留文件权限，旧镜像可能拷入在 `umask 077` 下创建的源码，导致容器中的 `node` 用户无法读取。新 Dockerfile 在构建时为应用源码和健康检查脚本补足读取权限。修复既有部署时，先执行下面的权限调整与镜像构建，再启动容器。 [Docker COPY 文件元数据](https://docs.docker.com/reference/dockerfile/#copying-from-the-build-context)
+
+```sh
+sudo chmod -R a+rX integration
+sudo chmod a+r scripts/health.mjs
+sudo env VOICECHAT_REVISION="$(git rev-parse HEAD)" docker compose --env-file .env build voice-agent
+sudo docker compose --env-file .env up -d --no-build --wait
+sudo docker compose --env-file .env ps
+```
 
 ## 运维命令
 

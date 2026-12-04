@@ -25,6 +25,8 @@ COPY --from=build /app/.build/qwen/config/ .build/qwen/config/
 COPY --from=build /app/.build/qwen/web/dist/ .build/qwen/web/dist/
 COPY integration/ integration/
 COPY scripts/health.mjs scripts/health.mjs
+# The build context may have been checked out under a restrictive umask.
+RUN chmod -R a+rX integration && chmod a+r scripts/health.mjs
 USER node
 HEALTHCHECK --interval=20s --timeout=5s --start-period=10s --retries=3 CMD ["node", "scripts/health.mjs"]
 CMD ["node", "--disable-warning=ExperimentalWarning", "integration/main.mjs"]

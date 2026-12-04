@@ -49,17 +49,25 @@ function updateProfile(profile) {
   get('mode').textContent = profile.mode === 'live' ? '下次会话 · Live' : '下次会话 · Realtime'
 }
 
+function applySavedProfile(profile) {
+  updateProfile(profile)
+  get('conversation').contentWindow?.postMessage({
+    type: 'voicechat.profile.saved',
+    greeting: profile.greeting,
+  }, location.origin)
+}
+
 profileForm.addEventListener('submit', event => {
   event.preventDefault()
   guarded(async () => {
     const value = Object.fromEntries(new FormData(profileForm))
     value.publicSearch = profileForm.elements.publicSearch.checked
-    updateProfile(await request('/profile', 'PUT', value))
+    applySavedProfile(await request('/profile', 'PUT', value))
     notice('已保存。')
   })()
 })
 get('reset').addEventListener('click', guarded(async () => {
-  updateProfile(await request('/profile', 'DELETE'))
+  applySavedProfile(await request('/profile', 'DELETE'))
   notice('已恢复默认设置。')
 }))
 
