@@ -30,6 +30,7 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   t.after(() => browser.close())
   const origin = `http://127.0.0.1:${server.address().port}`
   const page = await browser.newPage({ locale: 'zh-CN', permissions: ['microphone'] })
+  await page.addInitScript(instrumentBrowserAudio, { inject: true })
   await page.addInitScript(() => {
     window.speechSynthesisAccesses = 0
     Object.defineProperty(window, 'speechSynthesis', { get() {
@@ -128,6 +129,10 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   assert.equal(upstream.connections.length, 1)
   await page.getByRole('button', { name: '对话', exact: true }).click()
   assert.equal(await originalLabel.innerText(), '闹闹')
+  const newQuestionStart = Math.max(overlapStart + 1000, Math.round(performance.now() - voiceReadyAt))
+  native.send({ type: 'session.input_transcript.delta', delta: '能再说一个观点吗？',
+    start_ms: newQuestionStart, end_ms: newQuestionStart + 800 })
+  await voice.locator('article.user').getByText('能再说一个观点吗？', { exact: true }).waitFor()
   const pendingReply = '这段还在播放。'
   const receivedBeforeReply = received.length
   for (let i = 0; i < 6; i++) native.send({ type: 'session.output_audio.delta', delta: audio(16000) })
@@ -443,11 +448,13 @@ test('Chrome plays the quiet end of both a direct Live answer and a delegated se
   const searches = []
   const app = await createService(config, {
     logger: silentLogger,
+    clock: { now: () => new Date('2026-12-05T08:00:00Z') },
     async fetchImpl(input, options) {
       if (String(input) !== config.tools.tavily.url) return fetch(input, options)
       searches.push(JSON.parse(options.body))
       return Response.json({ results: [{
         title: '受控股市摘要', content: '用于验收播报链路的测试内容。', url: 'https://example.com/market',
+        published_date: '2026-12-05T07:59:59Z',
       }] })
     },
   })
@@ -495,7 +502,7 @@ test('Chrome plays the quiet end of both a direct Live answer and a delegated se
     }
     await eventually(() => sent.find(event => event.type === 'playback.ended' && event.responseId === response.responseId),
       'browser playback ended', 4500)
-    await voice.locator('article.assistant').getByText(caption, { exact: true }).waitFor()
+    await voice.locator('article.assistant').filter({ hasText: caption }).waitFor()
     assert.equal(received.filter(event => event.responseId === response.responseId
       && event.type === 'audio.delta' && event.audio === quiet).length, 8)
     const rendered = await voice.locator('main.app').evaluate(() => window.voiceEvaluation.drain())
@@ -524,4 +531,74 @@ test('Chrome plays the quiet end of both a direct Live answer and a delegated se
   assert.equal(searches[0].query, '股市情况')
   const searchTail = await verifyPlayback('收到公开检索的受控股市摘要。')
   t.diagnostic(`Quiet PCM rendered by Chrome: direct ${directTail.toFixed(3)} s, search ${searchTail.toFixed(3)} s`)
+})
+
+test('Chrome keeps stable question and answer bubbles and stops the active output without stopping the microphone', async t => {
+  const upstream = await externalFixture(t)
+  const app = await createService(fixtureConfig(t, upstream), { logger: silentLogger })
+  const server = app.start()
+  await once(server, 'listening')
+  t.after(() => app.close())
+  const browser = await chromium.launch({ channel: process.env.VOICECHAT_CHROME_CHANNEL || 'chrome',
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ locale: 'zh-CN', permissions: ['microphone'] })
+  await page.addInitScript(instrumentBrowserAudio, { inject: true })
+  const sent = []
+  const received = []
+  page.on('websocket', socket => {
+    socket.on('framesent', ({ payload }) => sent.push(JSON.parse(payload.toString())))
+    socket.on('framereceived', ({ payload }) => received.push(JSON.parse(payload.toString())))
+  })
+  const origin = `http://127.0.0.1:${server.address().port}`
+  await page.goto(`${origin}/c#d.${ownerA.token}`)
+  await page.getByRole('button', { name: 'Connect' }).click()
+  const voice = page.frameLocator('iframe[title="Qwen 实时语音对话"]')
+  await voice.getByRole('button', { name: /开启麦克风|Enable microphone/i }).first().click()
+  const native = await eventually(() => upstream.connections[0], 'Live connection')
+  await eventually(() => received.find(event => event.type === 'voice.ready'), 'logical voice generation')
+  const input = (delta, start_ms, end_ms) => native.send({ type: 'session.input_transcript.delta', delta, start_ms, end_ms })
+  input('请告诉我', 10, 200)
+  const user = voice.locator('article.user')
+  await user.getByText('请告诉我', { exact: true }).waitFor()
+  const questionId = await user.getAttribute('data-message-id')
+  input('航天的三个特点？', 600, 1200)
+  await user.getByText('请告诉我航天的三个特点？', { exact: true }).waitFor()
+  assert.equal(await user.count(), 1)
+  assert.equal(await user.getAttribute('data-message-id'), questionId)
+  const output = (voiced = true) => native.send({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
+  const text = delta => native.send({ type: 'session.output_transcript.delta', delta })
+  output()
+  text('航天需要可靠的推进系统。')
+  for (let i = 0; i < 3; i++) output(false)
+  const assistant = voice.locator('article.assistant')
+  await assistant.getByText('航天需要可靠的推进系统。', { exact: true }).waitFor()
+  const answerId = await assistant.getAttribute('data-message-id')
+  await eventually(() => sent.find(event => event.type === 'playback.ended'), 'first segment complete')
+  for (let i = 0; i < 9; i++) output()
+  text('还需要精确控制。')
+  await assistant.getByText('航天需要可靠的推进系统。还需要精确控制。', { exact: true }).waitFor()
+  assert.equal(await assistant.count(), 1)
+  assert.equal(await assistant.getAttribute('data-message-id'), answerId)
+  const layout = await voice.locator('.messages').evaluate(list => {
+    const user = list.querySelector('article.user').getBoundingClientRect()
+    const assistant = list.querySelector('article.assistant').getBoundingClientRect()
+    return user.right > assistant.right && user.left > assistant.left
+  })
+  assert.equal(layout, true)
+  const secondId = (await eventually(() => received.filter(event => event.type === 'response.started')[1], 'second response')).responseId
+  await eventually(() => sent.some(event => event.type === 'playback.started' && event.responseId === secondId), 'second segment rendering')
+  const before = native.wire.filter(event => event.type === 'session.input_audio.append').length
+  await voice.getByRole('button', { name: '停止播报', exact: true }).click()
+  const stop = await eventually(() => sent.find(event => event.type === 'playback.cancelled' && event.interruptId
+    && event.responseId === secondId), 'Chrome issued stop receipt after clearing sources')
+  assert.ok(stop.stopMs >= 0 && stop.stopMs <= 300)
+  assert.ok(stop.renderedPcmMs >= 0 && stop.renderedPcmMs < 900)
+  await assistant.getByText('已打断，文字可能未全部播出', { exact: true }).waitFor()
+  for (let i = 0; i < 4; i++) output()
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= before + 2, 'mic remained active')
+  const wireStop = received.findIndex(event => event.interruptId === stop.interruptId)
+  assert.ok(!received.slice(wireStop).some(event => event.type === 'audio.delta' && event.responseId === secondId))
+  if (process.env.VOICECHAT_BROWSER_EVIDENCE) await page.screenshot({ path: process.env.VOICECHAT_BROWSER_EVIDENCE })
+  t.diagnostic(`Browser source stop dispatch: ${stop.stopMs.toFixed(2)} ms, rendered PCM estimate: ${stop.renderedPcmMs} ms`)
 })

@@ -392,8 +392,16 @@ sudo docker compose --env-file .env --profile https --profile acme down
 | `SOPHON_LIVE_API_KEY` | 空 | Live 专用 Key，空值使用 `SOPHON_API_KEY`。 |
 | `SOPHON_REALTIME_API_KEY` | 空 | Realtime 专用 Key，空值使用 `SOPHON_API_KEY`。 |
 | `SOPHON_LIVE_PCM_RATE` | `16000` | Live PCM 采样率，单位 Hz，按服务端配置选 `16000` 或 `24000`。 |
+| `SOPHON_LIVE_CAPTION_MERGE_MS` | `800` | Live 中相邻且尚未确认独立的转写片段合并间隔，接受 `120`–`1500` 整数毫秒。重启 Gateway 生效，只影响消息关联。 |
+| `SOPHON_LIVE_RESULT_TTL_MS` | `30000` | Live 任务完成后待交付结果的有效期，接受 `1000`–`120000` 整数毫秒。重启 Gateway 生效。 |
 
 Live ASR 与 Realtime 内置 back office 的开关由 Sophon 服务端管理。Realtime 对照部署使用关闭内置 back office 的配置。
+
+### 时间同步和专项升级
+
+在 Linux 宿主执行 `timedatectl show -p NTPSynchronized --value`，使用 chrony 的主机执行 `chronyc tracking`。确认时钟同步后执行 `date -u`，再用 `docker compose exec -T voice-agent date -u` 比较 UTC。容器启动日志 `clock.host_sync_unverified` 表示 Gateway 未收到宿主同步状态，需要按宿主检查结果判定。会话时区在「角色与模式」保存，未填写时使用浏览器的有效 IANA 时区。
+
+两项新增配置均可省略，现有 `.env`、SQLite 和数据卷可原样升级。升级前保存旧镜像标签和数据备份，先在隔离入口验证 Live、Realtime、麦克风、停止播报和真实工具。生产切换及镜像回滚使用[后续版本升级](#后续版本升级)的既有命令。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [专项验收记录](realtime-interaction-remediation.md)
 
 ### 增强模型与工具
 

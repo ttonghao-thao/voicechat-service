@@ -3,17 +3,43 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { providerKey, validTimeZone } from './config.mjs'
 import { pcmActivity } from './providers/audio.mjs'
 import { sophonLiveMedia } from './providers/live.mjs'
-import { calendarDate } from './tools/weather.mjs'
+import { systemClock } from './time.mjs'
 import { enabledToolNames, toolFailure, toolNames } from './tools/index.mjs'
 
 const turnIdleMs = 12_000
 const playbackStartToleranceMs = 150
 const playbackEchoTailMs = 300
+const captionSettleMs = 350
+const acousticOverlapMs = 300
+const inputQuietMs = 450
+const deliveryPollMs = 100
+const maxPendingResults = 8
 const maxNativeIds = 4096
 const validId = value => typeof value === 'string' && /^[\w.:-]{1,180}$/.test(value)
 const clip = (value, limit) => typeof value === 'string' ? [...value.trim()].slice(0, limit).join('') : ''
 const terminal = new Set(['completed', 'failed', 'cancelled'])
 const captionKey = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+const sentenceEnd = /[。！？.!?]\s*$/u
+const terminalMessage = new Set(['completed', 'interrupted', 'failed'])
+const playbackPhaseOrder = { received: 1, queued: 2, started: 3, completed: 4, interrupted: 4 }
+const stopSpeech = /^(?:(?:请|先|麻烦你)?(?:停(?:一下|下|止)?|别说了|不要说了|等一下|等一等|等等)|(?:please)?(?:stop|wait|holdon)(?:please)?)$/iu
+const acknowledgement = /^(?:嗯+|哦+|啊|对|对的|是的|好的|好|明白|yeah|yes|okay|ok|mhm)$/iu
+
+function interactionIntent(text) {
+  const key = captionKey(text)
+  if (/^(?:请|先|那就)?(?:别查了|不用查了|不用了|不查了|取消(?:刚才|之前|当前|这个)?(?:的)?(?:查询|任务)|cancel(?:the)?(?:search|query|task)|stopsearching)$/iu.test(key)) return 'cancel'
+  if (/^(?:请|那)?(?:继续(?:说|查|刚才的查询|刚才的任务)?|(?:刚才|之前|前面)(?:的)?(?:查询)?结果(?:呢|是什么)?|(?:请)?说一下刚才的结果|continue|resume|whats?theresult)$/iu.test(key)) return 'resume'
+  if (/^(?:请|先|帮我)?(?:改查|换查|改为查询|改成查询).+/u.test(text)
+    || /(?:不查|不要查|别查|取消查询)[^。！？]{1,80}(?:了[，,\s]*查|[，,\s]+查|改查|改为|换成|换查)|不对[，,\s]*(?:请)?(?:改)?查|\b(?:instead of|rather than)\b.*\b(?:search|weather)\b/iu.test(text)) return 'replace'
+  return ''
+}
+
+function joinText(left, right) {
+  if (!left) return right.replace(/^\s*[。！？、，；]+/u, '')
+  if (sentenceEnd.test(left)) right = right.replace(/^\s*。+/u, '')
+  const space = /[a-z\d]$/iu.test(left) && /^[a-z\d]/iu.test(right) ? ' ' : ''
+  return left + space + right
+}
 
 function matchesPlaybackPrefix(prefix, anchor, played) {
   for (let start = played.indexOf(anchor); start >= 0; start = played.indexOf(anchor, start + 1)) {
@@ -52,20 +78,25 @@ function smallSet(map, key, value, max = 128) {
   if (map.size > max) map.delete(map.keys().next().value)
 }
 
-function semanticInstruction(task, transcript, history, settings) {
-  const end = settings.timeZone
-    ? `当前日期 ${calendarDate(new Date(), settings.timeZone)}（${settings.timeZone}）。`
-    : '用户未提供时区；必要时询问。'
+function semanticInstruction(task, transcript, history) {
   return [
     `当前任务\n${task}`,
     ...(transcript && transcript !== task ? [`同一输入的参考转写\n${transcript}`] : []),
-    ...(history.length ? [`本连接近期任务与回答（供指代参考）\n${JSON.stringify(history)}`] : []),
-    end,
+    ...(history.length ? [`本连接近期任务与回答（供指代参考）\n${JSON.stringify(history)}\n后台结果与已生成字幕可能尚未播出。仅凭播放回执无法确定用户听到了哪些文字。遇到追问时补充用户可能没听到的内容。`] : []),
   ].join('\n\n')
 }
 
-export function voiceSessionFactory({ config, monitor, executionContexts, logger }) {
-  return function createSession({ ownerId, sessionId, taskOperations, taskManager, isActive, getFrontend, emit }) {
+function playbackEvidence(response) {
+  return {
+    status: response.invalidated ? 'interrupted' : response.playbackPhase || 'unconfirmed',
+    receivedPcmMs: Math.round(response.receivedPcmMs || 0),
+    renderedPcmMs: response.renderedPcmMs ?? null,
+    textAlignment: 'unknown',
+  }
+}
+
+export function voiceSessionFactory({ config, monitor, executionContexts, logger, clock = systemClock }) {
+  return function createSession({ ownerId, sessionId, taskOperations, taskManager, isActive, getFrontend, emit, recordMessage }) {
     let settings = { ...config.defaults, locale: 'zh-CN' }
     let enabledTools = []
     let generation = null
@@ -81,19 +112,22 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       }
     }
 
-    function newTurn(g, observation, { at = Date.now(), mono = performance.now() } = {}) {
+    function newTurn(g, observation, { at = clock.now().valueOf(), mono = performance.now() } = {}) {
+      if (g.mode === 'live' && g.turn && g.active?.turn !== g.turn && g.frontend.protocol?.outputIdle?.() && !browserPlaying(g)) {
+        finishAnswer(g, g.turn)
+      }
       const turn = {
         id: randomUUID(), ownerId, sessionId, connectionGeneration: g.id,
         mode: g.mode, model: config.sophon.model, startedAt: at, startedMono: mono,
-        timeZone: settings.timeZone || null, asr: 'unobserved', observation,
+        timeZone: settings.timeZone || null, timeZoneSource: settings.timeZoneSource, asr: 'unobserved', observation,
         behavior: 'unknown', status: 'observing', tools: new Set(),
       }
       g.turn = turn
-      record(turn, 'voice.turn.observed')
+      record(turn, 'voice.turn.observed', { requestReceivedAtUtc: new Date(at).toISOString(), timeZoneSource: turn.timeZoneSource })
       return turn
     }
 
-    function endInput(g, turn, anchor = performance.now(), stamp = Date.now()) {
+    function endInput(g, turn, anchor = performance.now(), stamp = clock.now().valueOf()) {
       if (turn.endedMono !== undefined) return
       turn.endedMono = anchor
       turn.endedAt = stamp
@@ -108,7 +142,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       clearTimeout(g.timers.get(turn))
       const timer = setTimeout(() => {
         g.timers.delete(turn)
-        if (generation !== g || g.active?.turn === turn || turn.status !== 'observing') return
+        if (generation !== g || g.active?.turn === turn || browserPlaying(g, turn)
+          || [...g.responses.values()].some(response => response.turn === turn && response.message && !response.outputClosed)) return
+        if (g.caption?.turn === turn) finishCaption(g, { seal: true })
+        finishAnswer(g, turn)
+        if (turn.status !== 'observing') return
         if (turn.behavior === 'unknown' && (turn.observation === 'complete' || g.liveTurn === turn) && !turn.audioObserved) {
           if (turn.observation === 'complete') turn.behavior = 'no_response'
           record(turn, 'voice.output.wait_elapsed', {
@@ -124,18 +162,48 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       g.timers.set(turn, timer)
     }
 
-    function publishCaption(caption, phase) {
-      if (!caption.text.trim()) return
-      const { turn, text } = caption
-      turn.transcript = text
-      turn.asr = 'observed'
-      emit({ type: `transcript.${phase}`, role: 'user', content: text, turnId: turn.id })
+    function newMessage(turn, role, createdAt) {
+      return { messageId: `live_${randomUUID()}`, turnId: turn.id, role, content: '', revision: 0, createdAt }
     }
 
-    function finishCaption(g) {
+    function publishMessage(g, turn, message, { content, status, pending = false, reason, ...links }) {
+      if (!content?.trim() || terminalMessage.has(message.status)) return
+      if (message.content === content && message.status === status && message.pending === pending
+        && Object.entries(links).every(([key, value]) => message[key] === value)) return
+      Object.assign(message, links, { content, status, pending, revision: message.revision + 1, updatedAt: clock.now().valueOf() })
+      const snapshot = { ...message, sessionId, connectionGeneration: g.id, eventSequence: ++g.messageSequence }
+      emit({ type: 'voice.message', ...snapshot })
+      if (terminalMessage.has(status)) recordMessage?.(snapshot)
+      record(turn, 'voice.message.updated', { messageId: message.messageId, role: message.role,
+        revision: message.revision, eventSequence: snapshot.eventSequence, status, reason, responseId: message.responseId,
+        delegationId: message.delegationId, taskId: message.taskId })
+    }
+
+    function finishAnswer(g, turn, status = 'completed') {
+      const message = g.assistantMessages.get(turn.id)
+      if (message) publishMessage(g, turn, message, { content: message.content, status, reason: 'turn_boundary' })
+    }
+
+    function publishCaption(g, caption, phase) {
+      if (!caption.text.trim()) return
+      const { turn, text, message } = caption
+      turn.transcript = text
+      turn.asr = 'observed'
+      publishMessage(g, turn, message, { content: text, status: caption.sealed ? 'completed' : 'streaming',
+        pending: phase === 'delta', reason: caption.reason })
+      if (caption.lastLegacy?.phase !== phase || caption.lastLegacy?.text !== text) {
+        emit({ type: `transcript.${phase}`, role: 'user', content: text, turnId: turn.id, messageId: message.messageId })
+        caption.lastLegacy = { phase, text }
+      }
+    }
+
+    function finishCaption(g, { seal = false } = {}) {
       const caption = g.caption
-      if (!caption || caption.final) return
+      if (!caption || caption.sealed || (caption.final && !seal)) return
+      caption.sealed = seal
       caption.final = true
+      if (seal) g.captionWatermark = Math.max(g.captionWatermark, caption.maxEnd)
+      caption.text = caption.raw
       if (caption.playback) {
         const { response, id } = caption.playback
         const cleaned = removePlaybackPrefix(caption.text, response.caption || '')
@@ -146,45 +214,128 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           caption.text = cleaned
         }
       }
-      publishCaption(caption, 'final')
+      publishCaption(g, caption, 'final')
       if (caption.text.trim()) record(caption.turn, 'voice.input.transcript')
+      if (generation === g && !caption.commandHandled && caption.turn === g.turn && caption.inputSequence === g.inputSequence) {
+        const key = captionKey(caption.text)
+        const intent = interactionIntent(caption.text)
+        if (key && (intent || stopSpeech.test(key)) && caption.playback
+          && captionKey(caption.playback.response.caption || '').includes(key)) {
+          record(caption.turn, 'voice.input.control_ambiguous', { responseId: caption.playback.id })
+          return
+        }
+        if (stopSpeech.test(key)) {
+          caption.commandHandled = true
+          g.pausedAtSequence = g.inputSequence
+          interruptPlayback(g, 'spoken_stop')
+        } else if (intent) {
+          caption.commandHandled = true
+          handleInteraction(g, intent)
+        } else if (acknowledgement.test(key)) {
+          g.benignThrough = g.inputSequence
+        }
+      }
+    }
+
+    function advanceInput(g) {
+      if (g.benignThrough !== g.inputSequence) g.benignSince = g.inputSequence
+      g.inputSequence++
+      g.liveResult = null
+      g.lastLiveOutputMono = null
     }
 
     function observeCaption(g, event) {
       const text = typeof event.delta === 'string' ? event.delta.slice(0, 96) : ''
-      if (!text || !Number.isFinite(event.startMs) || !Number.isFinite(event.endMs)) return
+      if (!text || !Number.isFinite(event.startMs) || !Number.isFinite(event.endMs)
+        || event.startMs < 0 || event.endMs <= event.startMs) return
       if (event.eventId && g.transcriptEvents.has(event.eventId)) return
       if (event.eventId) smallSet(g.transcriptEvents, event.eventId, true, 512)
       const prev = g.caption
-      if (!prev || prev.final || event.startMs < prev.end - 30 || event.startMs - prev.end > 120) {
-        finishCaption(g)
+      const start = event.startMs
+      const end = event.endMs
+      const now = performance.now()
+      const rangeKey = JSON.stringify([start, end, text])
+      if (g.transcriptRanges.has(rangeKey)) return
+      smallSet(g.transcriptRanges, rangeKey, true, 512)
+      if (start < g.captionWatermark) {
+        if (prev) record(prev.turn, 'voice.input.fragment_ignored', { startMs: start, endMs: end, reason: 'sealed_range' })
+        return
+      }
+      const gap = prev ? start - prev.end : 0
+      const nextQuestion = gap >= 0 && /[？?]\s*$/u.test(prev?.text || '') && /^[\p{L}\p{N}]/u.test(text)
+      const independent = nextQuestion || (gap > 120 && (sentenceEnd.test(prev?.text || '') || prev?.turn.audioObserved))
+      if (!prev || prev.sealed || gap > config.live.captionMergeMs || independent) {
+        const reason = !prev ? 'first_caption' : prev.sealed || independent ? 'input_boundary' : 'caption_gap'
+        finishCaption(g, { seal: true })
         const current = g.turn
-        const turn = current && !current.transcript && !current.finishedAt ? current : newTurn(g, 'partial')
+        const capturedAt = Math.min(clock.now().valueOf(), g.readyAt + start)
+        const turn = current && current !== prev?.turn && !current.transcript && !current.finishedAt
+          ? current : newTurn(g, 'partial', { at: capturedAt })
+        if (prev && independent && prev.inputSequence === g.inputSequence) advanceInput(g)
+        g.liveTurn = turn
         // Sophon offsets are measured from the Live session. Use that estimate
         // to check when the input was captured, even when ASR arrives later.
-        const received = performance.now()
+        const received = now
         const started = g.readyMono + event.startMs
         const playback = [...g.playbackWindows.values()].findLast(window =>
           started >= window.started - playbackStartToleranceMs
           && started <= (window.ended ?? received) + playbackEchoTailMs)
-        g.caption = { turn, text: '', end: event.endMs, received, final: false, playback }
+        g.caption = { turn, text: '', raw: '', prefix: '', parts: [], start, end, maxEnd: end, received, final: false, playback,
+          inputSequence: g.inputSequence, message: newMessage(turn, 'user', turn.startedAt), reason }
       }
       const caption = g.caption
-      caption.text = (caption.text + text).slice(0, 1600)
-      caption.end = event.endMs
+      if (caption.parts.length >= 1600) return
+      if (caption.parts.length && start < caption.end && now - caption.received >= captionSettleMs) {
+        // Separate ASR bursts can restart the estimated interval. Preserve
+        // the confirmed words and sort ranges only inside the current burst.
+        // There is still no proof that a restarted range identifies an input.
+        record(caption.turn, 'voice.input.caption_range_restart', { startMs: start, endMs: end, previousEndMs: caption.end })
+        Object.assign(caption, { prefix: caption.text, parts: [], start, end, reason: 'native_range_restart' })
+      }
+      if (caption.parts.some(part => start < part.end && end > part.start)) {
+        record(caption.turn, 'voice.input.fragment_ignored', { startMs: start, endMs: end, reason: 'overlap' })
+        return
+      }
+      if (start < caption.start && caption.start - end > config.live.captionMergeMs) return
+      const acousticTurn = g.liveTurn
+      if (acousticTurn && acousticTurn === g.turn && acousticTurn !== caption.turn
+        && !acousticTurn.delegationId && !acousticTurn.transcript && !browserPlaying(g, acousticTurn)
+        && ![...g.responses.values()].some(response => response.turn === acousticTurn)
+        && start >= caption.end && g.readyMono + end >= acousticTurn.startedMono - playbackStartToleranceMs) {
+        acousticTurn.status = 'observed'
+        acousticTurn.finishedAt = clock.now().valueOf()
+        record(acousticTurn, 'voice.input.caption_merged', { displayTurnId: caption.turn.id, gapMs: gap })
+        g.turn = g.liveTurn = caption.turn
+        caption.inputSequence = g.inputSequence
+        clearTimeout(g.timers.get(caption.turn))
+        g.timers.delete(caption.turn)
+      }
+      caption.parts.push({ start, end, text })
+      caption.parts.sort((left, right) => left.start - right.start)
+      const burst = caption.parts.reduce((content, part, index, all) => {
+        const paused = index && part.start > all[index - 1].end + 120
+        return paused ? joinText(content, part.text) : content + part.text
+      }, '')
+      caption.raw = joinText(caption.prefix, burst).slice(0, 1600)
+      caption.text = caption.raw
+      caption.start = Math.min(caption.start, start)
+      caption.end = Math.max(caption.end, end)
+      caption.maxEnd = Math.max(caption.maxEnd, end)
+      caption.final = false
       caption.received = performance.now()
-      if (!caption.playback) publishCaption(caption, 'delta')
+      if (!caption.playback) publishCaption(g, caption, 'delta')
       clearTimeout(g.captionTimer)
       g.captionTimer = setTimeout(() => {
         if (generation !== g) return
         finishCaption(g)
         scheduleClose(g, caption.turn)
-      }, 350)
+      }, captionSettleMs)
       g.captionTimer.unref()
     }
 
     function sendCommentary(g, entry, answer) {
-      if (generation !== g || g.signal.aborted || !isActive() || getFrontend() !== g.frontend) return false
+      if (generation !== g || g.signal.aborted || !isActive() || getFrontend() !== g.frontend
+        || g.delegations.get(entry.id) !== entry || entry.delivery !== 'pending') return false
       const eventId = `commentary_${randomUUID()}`
       const wire = g.frontend.send({
         type: 'session.commentary.append', event_id: eventId, delegation_id: entry.id,
@@ -194,13 +345,17 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         record(entry.turn, 'sophon.result.send_failed', { delegationId: entry.id, taskId: entry.taskId })
         return false
       }
+      entry.delivery = 'sent'
+      if (entry.taskId) g.lastSentResult = entry
+      entry.sentInputSequence = g.inputSequence
+      entry.followup = entry.inputSequence !== g.inputSequence || (g.turn && g.turn !== entry.turn)
       entry.turn.resultSentAt = Date.now()
       entry.turn.sentMono = performance.now()
       smallSet(g.receipts, eventId, entry, 512)
       record(entry.turn, 'sophon.result.sent', { delegationId: entry.id, taskId: entry.taskId, clientEventId: eventId })
       const timer = setTimeout(() => {
         g.resultTimers.delete(entry)
-        if (generation === g && g.inputSequence === entry.inputSequence && !entry.followupAudioObserved) {
+        if (generation === g && g.inputSequence === entry.sentInputSequence && !entry.followupAudioObserved) {
           record(entry.turn, 'sophon.result.no_followup_audio', {
             delegationId: entry.id, taskId: entry.taskId,
             acknowledged: Boolean(entry.turn.resultAcknowledgedAt), waitingMs: turnIdleMs,
@@ -210,6 +365,112 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       g.resultTimers.set(entry, timer)
       timer.unref()
       return true
+    }
+
+    function forbidResult(g, entry, reason) {
+      if (!entry || entry.delivery === 'forbidden') return
+      record(entry.turn, 'backend.delivery.forbidden', { taskId: entry.taskId, delegationId: entry.id,
+        reason, previousDelivery: entry.delivery })
+      entry.delivery = 'forbidden'
+      entry.answer = null
+      g.deliveries.delete(entry.id)
+      if (g.liveResult === entry) g.liveResult = null
+      clearTimeout(g.resultTimers.get(entry))
+      g.resultTimers.delete(entry)
+    }
+
+    function cancelEntry(g, entry, reason) {
+      if (!entry || entry.delivery === 'forbidden') return
+      forbidResult(g, entry, reason)
+      if (entry === g.active) {
+        entry.controller.abort()
+        void taskOperations.cancel(entry.taskId, { ownerId }).catch(() => logger.warn('backend.cancel_failed', { taskId: entry.taskId }))
+      }
+    }
+
+    function handleInteraction(g, intent) {
+      const awaiting = [...g.deliveries.values()].at(-1)
+      const lastSent = g.lastSentResult && performance.now() - g.lastSentResult.turn.sentMono < turnIdleMs
+        ? g.lastSentResult : null
+      const entry = intent === 'resume' ? awaiting || g.active : g.active || awaiting || lastSent
+      if (intent === 'resume') {
+        if (!entry || entry.delivery === 'forbidden' || (entry.execution !== 'running' && entry.delivery !== 'pending')) return false
+        if (entry.resumeSequence === g.inputSequence) return true
+        entry.resumeSequence = g.inputSequence
+        g.frontend.protocol?.resumeAfterInput?.()
+        record(entry.turn, 'backend.delivery.resume_requested', { taskId: entry.taskId, delegationId: entry.id })
+        scheduleDelivery(g)
+        return true
+      }
+      if (entry || browserPlaying(g)) interruptPlayback(g, intent === 'replace' ? 'task_replaced' : 'task_cancelled')
+      if (g.replacement) {
+        forbidResult(g, g.replacement, intent)
+        g.replacement = null
+      }
+      cancelEntry(g, entry, intent)
+      return Boolean(entry)
+    }
+
+    function browserPlaying(g, turn) {
+      return [...g.responses.values()].some(response => (!turn || response.turn === turn)
+        && !response.invalidated && !response.playbackEnded && ['queued', 'started'].includes(response.playbackPhase))
+    }
+
+    function deliveryWindowOpen(g, now) {
+      const inputActive = g.voiceMs && g.gapMs < inputQuietMs && now - (g.lastVoice?.mono ?? -Infinity) < inputQuietMs
+      return !inputActive && !browserPlaying(g) && g.frontend.protocol?.outputIdle?.() !== false
+    }
+
+    function scheduleDelivery(g) {
+      if (g.deliveryTimer || !g.deliveries.size || generation !== g || g.signal.aborted) return
+      g.deliveryTimer = setTimeout(() => {
+        g.deliveryTimer = null
+        if (generation !== g || g.signal.aborted) return
+        const now = performance.now()
+        for (const entry of g.deliveries.values()) {
+          if (now >= entry.deliveryDeadline) {
+            forbidResult(g, entry, 'delivery_expired')
+            continue
+          }
+          const sameInput = entry.inputSequence === g.inputSequence
+            || (g.benignThrough === g.inputSequence && entry.inputSequence >= g.benignSince)
+          const eligible = (sameInput && (g.pausedAtSequence ?? -1) < entry.inputSequence)
+            || entry.resumeSequence === g.inputSequence
+          if ((!eligible && !entry.control) || !deliveryWindowOpen(g, now)) {
+            if (!entry.held) record(entry.turn, 'backend.delivery.held', { taskId: entry.taskId, delegationId: entry.id,
+              reason: eligible || entry.control ? 'interaction_busy' : 'awaiting_resume' })
+            entry.held = true
+            continue
+          }
+          if (entry.taskId && taskOperations.get) {
+            const current = taskOperations.get(entry.taskId, { ownerId })
+            if (current?.ownerId !== ownerId || current.sessionId !== sessionId || current.turnId !== entry.turn.id
+              || current.status !== entry.execution) {
+              forbidResult(g, entry, 'task_no_longer_current')
+              continue
+            }
+          }
+          // Native websocket send and all invalidations run on this event
+          // loop. No await may separate the final guard from the send.
+          if (!sendCommentary(g, entry, entry.answer)) forbidResult(g, entry, 'send_failed')
+          g.deliveries.delete(entry.id)
+          entry.answer = null
+          break
+        }
+        scheduleDelivery(g)
+      }, deliveryPollMs)
+      g.deliveryTimer.unref()
+    }
+
+    function queueResult(g, entry, answer) {
+      if (entry.delivery !== 'none') return
+      if (g.deliveries.size >= maxPendingResults) forbidResult(g, g.deliveries.values().next().value, 'delivery_capacity')
+      entry.answer = clip(answer, 2600)
+      entry.delivery = 'pending'
+      entry.deliveryDeadline = performance.now() + config.live.deliveryTtlMs
+      g.deliveries.set(entry.id, entry)
+      record(entry.turn, 'backend.delivery.pending', { taskId: entry.taskId, delegationId: entry.id })
+      scheduleDelivery(g)
     }
 
     function onDelegation(g, event) {
@@ -225,8 +486,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         logger.warn('sophon.delegation.capacity')
         return
       }
+      const task = clip(delegation.task, 1600)
+      const intent = interactionIntent(task)
       const closedSearch = g.closedSearch
-      if (closedSearch?.inputSequence === g.inputSequence) {
+      if (!intent && closedSearch?.inputSequence === g.inputSequence) {
         const { turn, taskId } = closedSearch
         g.delegations.set(id, { id, turn, taskId })
         record(turn, 'sophon.delegation.suppressed', { delegationId: id, taskId, reason: 'no_new_user_input' }, `suppressed:${id}`)
@@ -235,13 +498,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const caption = g.caption
       // Live has no stable input ID. A recent caption within the service offset
       // window is supplemental evidence; another input may never supply its text.
-      const aligned = caption && caption.turn === g.turn && !caption.turn.delegationId
+      const aligned = caption && caption.turn === g.turn && caption.inputSequence === g.inputSequence && !caption.turn.delegationId
         && Math.abs(event.offsetMs - caption.end) <= 5000 && performance.now() - caption.received < 4000
-      if (aligned) finishCaption(g)
+      if (aligned) finishCaption(g, { seal: true })
       const transcript = aligned ? clip(caption.text, 1600) : ''
-      const task = clip(delegation.task, 1600)
       const turn = g.turn && !g.turn.delegationId && !g.turn.finishedAt ? g.turn : newTurn(g, 'unknown')
-      const entry = { id, turn, taskId: null, task, inputSequence: g.inputSequence }
+      const entry = { id, turn, taskId: null, task, transcript, inputSequence: g.inputSequence, delivery: 'none' }
       g.delegations.set(id, entry)
       turn.behavior = 'delegation'
       turn.delegationId = id
@@ -253,22 +515,57 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       record(turn, 'sophon.delegation.received', {
         delegationId: id, offsetMs: event.offsetMs, hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript),
       }, `delegation:${id}`)
+      if (intent === 'cancel' || (intent === 'resume' && handleInteraction(g, 'resume'))) {
+        turn.status = 'observed'
+        if (intent === 'cancel') {
+          const hadTask = handleInteraction(g, intent)
+          entry.control = true
+          queueResult(g, entry, hadTask ? '已停止这次查询。' : '当前没有仍在处理的查询。')
+        } else {
+          record(turn, 'backend.delegation.resume_only', { delegationId: id })
+        }
+        return
+      }
       if (!task && !transcript) {
         turn.status = 'error'
         turn.errorCode = 'SOPHON_TASK_MISSING'
-        sendCommentary(g, entry, '我没有听清要查询的内容，可以具体说一下吗？')
+        queueResult(g, entry, '我没有听清要查询的内容，可以具体说一下吗？')
         record(turn, 'backend.task.rejected', { errorCode: turn.errorCode })
         return
+      }
+      if (intent === 'replace') {
+        if (g.replacement) forbidResult(g, g.replacement, 'superseded_replacement')
+        const previous = g.active || [...g.deliveries.values()].at(-1) || g.liveResult
+        if (g.active) g.replacement = entry
+        interruptPlayback(g, 'task_replaced')
+        g.frontend.protocol?.resumeAfterInput?.()
+        cancelEntry(g, previous, 'replace')
+        if (g.replacement === entry || g.active === entry) return
       }
       if (g.active) {
         turn.status = 'error'
         turn.errorCode = 'SOPHON_TASK_BUSY'
-        sendCommentary(g, entry, '我正在处理前一个查询，请稍后再说一次。')
+        if (g.busySequence !== g.inputSequence) {
+          g.busySequence = g.inputSequence
+          queueResult(g, entry, '我正在处理前一个查询。可以等结果、取消它，或者稍后再查这项内容。')
+        }
         record(turn, 'backend.task.rejected', { errorCode: turn.errorCode })
         return
       }
+      submitDelegation(g, entry)
+    }
+
+    function submitDelegation(g, entry) {
+      if (generation !== g || g.signal.aborted || entry.delivery === 'forbidden' || !isActive()) return
+      const { id, task, transcript, turn } = entry
       const objective = task || transcript
-      const instruction = semanticInstruction(objective, transcript, g.history, settings)
+      const taskHistory = g.history.filter(record => record.entry.delivery !== 'forbidden').map(({ entry: recent, task: question, answer }) => ({
+        task: question, answer, delivery: recent.delivery,
+      }))
+      const heardHistory = [...g.responses.values()].filter(response => response.text?.trim()).slice(-4).map(response => ({
+        generated: clip(response.text, 440), playback: playbackEvidence(response),
+      }))
+      const instruction = semanticInstruction(objective, transcript, [...taskHistory, ...heardHistory])
       const deadline = performance.now() + config.agent.timeoutMs
       try {
         const snapshot = taskOperations.submit({
@@ -285,8 +582,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           return
         }
         g.active = entry
+        entry.controller = new AbortController()
+        entry.execution = 'running'
         executionContexts.set(entry.taskId, {
-          ownerId, signal: g.signal, timeZone: settings.timeZone, locale: settings.locale, deadline, instruction,
+          ownerId, signal: AbortSignal.any([g.signal, entry.controller.signal]), clock, requestReceivedAt: turn.startedAt,
+          timeZone: turn.timeZone, timeZoneSource: turn.timeZoneSource, locale: settings.locale, deadline, instruction,
           originalTask: objective, transcript, publicSearch: settings.publicSearch, enabledTools,
           role: { name: settings.name, instructions: settings.instructions, style: settings.style },
           markPrivate: () => { g.privateKnowledge = true },
@@ -316,7 +616,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       } catch {
         turn.status = 'error'
         turn.errorCode = 'TASK_ADMISSION_FAILED'
-        sendCommentary(g, entry, '这次查询没有开始，请稍后重试。')
+        queueResult(g, entry, '这次查询没有开始，请稍后重试。')
         record(turn, 'backend.task.rejected', { errorCode: turn.errorCode })
       }
     }
@@ -330,20 +630,55 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         entry.startedMono = performance.now()
         record(turn, 'backend.task.started', { taskId: task.id })
       }
+      if (type === 'task.cancelling') forbidResult(g, entry, 'task_manager_cancel')
       if (!terminal.has(task.status) || type !== `task.${task.status}`) return
       executionContexts.delete(entry.taskId)
       g.active = null
+      entry.execution = task.status
       turn.status = { completed: 'success', failed: 'error', cancelled: 'cancelled' }[task.status]
       turn.finishedAt = Date.now()
       if (task.status === 'failed' || entry.searchStopped) g.closedSearch = entry
       record(turn, `backend.task.${task.status}`, { taskId: task.id, errorCode: turn.errorCode })
-      if (task.status === 'cancelled') return
-      if (task.status === 'completed') {
-        g.history.push({ task: clip(entry.task || turn.transcript, 320), answer: clip(task.result, 440) })
+      if (task.status === 'cancelled') forbidResult(g, entry, 'cancelled')
+      if (task.status === 'completed' && entry.delivery !== 'forbidden') {
+        g.history.push({ entry, task: clip(entry.task || turn.transcript, 320), answer: clip(task.result, 440) })
         if (g.history.length > 4) g.history.shift()
       }
-      sendCommentary(g, entry, task.status === 'completed' ? task.result : task.error || '后台查询失败，请稍后重试。')
+      if (task.status !== 'cancelled') queueResult(g, entry, task.status === 'completed' ? task.result : task.error || '后台查询失败，请稍后重试。')
+      const replacement = g.replacement
+      if (replacement) {
+        g.replacement = null
+        submitDelegation(g, replacement)
+      }
     })
+
+    function clearLivePlayback(g, reason) {
+      const ids = [...g.responses].filter(([, response]) => !response.invalidated && !response.playbackEnded && !response.outputClosed)
+        .map(([id]) => id)
+      for (const [id, response] of g.responses) {
+        if (!response.invalidated && !response.playbackEnded && response.playbackQueued && !ids.includes(id)) ids.push(id)
+      }
+      if (!ids.length) return
+      const interruptId = randomUUID()
+      g.livePlayback = null
+      for (const id of ids) {
+        const response = g.responses.get(id)
+        response.invalidated = true
+        response.interruptId = interruptId
+        response.interruptedMono = performance.now()
+        record(response.turn, 'voice.playback.invalidate', { responseId: id, messageId: response.message.messageId,
+          interruptId, reason, connectionGeneration: g.id, sinceInputMs: g.lastVoice ? Math.round(performance.now() - g.voiceStart.mono) : null })
+        publishMessage(g, response.turn, response.message, {
+          content: response.message.content, responseId: id, status: 'interrupted', reason,
+        })
+      }
+      emit({ type: 'playback.clear', responseIds: ids, connectionGeneration: g.id, interruptId, reason })
+    }
+
+    function interruptPlayback(g, reason) {
+      clearLivePlayback(g, reason)
+      g.frontend.protocol?.interruptPlayback?.({ stop: true, reason })
+    }
 
     function responseTurn(g, event) {
       const responseId = event.response?.id || event.response_id
@@ -359,9 +694,24 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const liveTurn = liveResult?.turn || (recentSpeech ? g.liveTurn : null)
         const turn = continued || liveTurn
           || (g.turn && Date.now() - (g.turn.endedAt || g.turn.startedAt) < turnIdleMs ? g.turn : null)
-        if (turn || g.mode === 'live') {
-          smallSet(g.responses, responseId, { turn, liveResult, resultSpeech: Boolean(continued), voiced: false })
-          if (liveTurn) event.__voiceLivePresentation = { turnId: turn.id, taskId: liveResult?.taskId || null }
+        const observed = turn || (g.mode === 'live' ? newTurn(g, 'unknown') : null)
+        if (observed) {
+          const response = { turn: observed, liveResult, resultSpeech: Boolean(continued), voiced: false }
+          if (g.mode === 'live') {
+            let message = g.assistantMessages.get(observed.id)
+            if (message && liveResult?.followup && message.followupOf !== observed.id) {
+              finishAnswer(g, observed)
+              message = null
+            }
+            if (!message || terminalMessage.has(message.status)) {
+              message = newMessage(observed, 'assistant', clock.now().valueOf())
+              if (liveResult?.followup) message.followupOf = observed.id
+              smallSet(g.assistantMessages, observed.id, message)
+            }
+            Object.assign(response, { message, baseContent: message.content, text: '' })
+            event.__voiceLivePresentation = { turnId: observed.id, taskId: liveResult?.taskId || null }
+          }
+          smallSet(g.responses, responseId, response)
         }
       }
       return g.responses.get(responseId) || null
@@ -377,6 +727,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         })
       }
       const isAudio = event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta'
+      if (isAudio && response?.invalidated) return true
       const voiced = isAudio && (event.__sophonVoiced ?? (
         (!g.firstOutputObserved || response?.voiced === false)
         && pcmActivity(event.delta, g.frontend.provider.outputSampleRate).voiced
@@ -392,10 +743,20 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       }
       if (g.mode === 'live' && response && event.type === 'response.output_audio_transcript.delta') {
         response.caption = ((response.caption || '') + event.delta).slice(-512)
+        response.text = (response.text + event.delta).slice(0, 3000)
+        publishMessage(g, response.turn, response.message, {
+          content: joinText(response.baseContent, response.text).slice(0, 3200), status: 'streaming', pending: true,
+          responseId: id, ...(response.liveResult ? { taskId: response.liveResult.taskId, delegationId: response.liveResult.id,
+            attribution: 'candidate' } : {}), reason: 'output_transcript_delta',
+        })
       }
       if (!response?.turn) return
       const { turn } = response
       if (isAudio) {
+        if (g.mode === 'live') {
+          response.playbackQueued = true
+          response.receivedPcmMs = (response.receivedPcmMs || 0) + (event.__sophonPcmMs || 0)
+        }
         if (voiced && g.mode === 'live') g.lastLiveOutputMono = performance.now()
         if (!response.voiced && voiced) {
           response.voiced = true
@@ -419,6 +780,14 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (!turn.answer) turn.answer = clip(event.transcript, 1600)
         record(turn, 'voice.output.transcript', { responseId: id })
       } else if (event.type === 'response.done') {
+        if (g.mode === 'live') {
+          if (liveMedia?.reason === 'native_silence_after_overlap') clearLivePlayback(g, liveMedia.reason)
+          response.outputClosed = true
+          const status = event.response?.status === 'cancelled' ? 'interrupted'
+            : g.active?.turn === turn ? 'waiting_tool' : 'streaming'
+          publishMessage(g, turn, response.message, { content: response.message.content, status, responseId: id, reason: liveMedia?.reason })
+          scheduleClose(g, turn)
+        }
         record(turn, 'voice.output.generated', {
           responseId: id, status: event.response?.status,
           ...(liveMedia ? { liveMedia } : {}),
@@ -470,9 +839,22 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       generation = null
       if (!g) return
       clearTimeout(g.captionTimer)
+      clearTimeout(g.deliveryTimer)
+      if (g.mode === 'live') {
+        finishCaption(g, { seal: true })
+        const sealed = new Set()
+        for (const response of [...g.responses.values()].reverse()) {
+          if (sealed.has(response.turn.id)) continue
+          sealed.add(response.turn.id)
+          const interrupted = !response.outputClosed || browserPlaying(g, response.turn) || response.invalidated
+          finishAnswer(g, response.turn, interrupted ? 'interrupted' : 'completed')
+        }
+      }
       for (const timer of g.resultTimers.values()) clearTimeout(timer)
       for (const timer of g.timers.values()) clearTimeout(timer)
       g.controller.abort()
+      for (const entry of g.deliveries.values()) forbidResult(g, entry, 'disconnect')
+      if (g.replacement) forbidResult(g, g.replacement, 'disconnect')
       if (g.active) {
         const { turn, taskId } = g.active
         executionContexts.delete(taskId)
@@ -491,11 +873,22 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
     return {
       configure(client) {
         const profile = monitor.profile(ownerId, config.defaults)
-        settings = { ...profile, timeZone: validTimeZone(profile.timeZone || client.timeZone), locale: client.locale }
+        const savedZone = validTimeZone(profile.timeZone)
+        const browserZone = validTimeZone(client.timeZone)
+        settings = { ...profile, timeZone: savedZone || browserZone, locale: client.locale,
+          timeZoneSource: savedZone ? 'profile' : browserZone ? 'browser' : 'unknown' }
         enabledTools = enabledToolNames(config.tools, ownerId, settings.publicSearch)
         return providerKey(settings.mode)
       },
       assistantName: () => settings.name,
+      messageGeneration: () => generation?.mode === 'live' ? generation.id : undefined,
+      ownsPlayback: id => generation?.mode === 'live' && generation.responses.has(id),
+      onInterrupt() {
+        if (generation?.mode !== 'live') return false
+        generation.pausedAtSequence = generation.inputSequence
+        interruptPlayback(generation, 'client_stop')
+        return true
+      },
       sessionOptions() {
         const { name, instructions, style } = settings
         return { role: { name, instructions, style }, enabledTools, onWireSent }
@@ -505,9 +898,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const controller = new AbortController()
         generation = {
           id: frontend.connectionId, mode: frontend.provider.key === providerKey('realtime') ? 'realtime' : 'live',
-          readyMono: performance.now(),
+          readyMono: performance.now(), readyAt: clock.now().valueOf(),
           frontend, controller, signal: controller.signal, delegations: new Map(), calls: new Map(), receipts: new Map(),
-          items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(), playbackWindows: new Map(),
+          items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(),
+          transcriptRanges: new Map(), playbackWindows: new Map(),
+          assistantMessages: new Map(), messageSequence: 0, captionWatermark: 0, deliveries: new Map(),
           timers: new Map(), resultTimers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
         }
       },
@@ -526,16 +921,16 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           })
         }
         if (voiced) {
-          if (!g.voiceMs) g.voiceStart = { at: Date.now(), mono: performance.now() }
+          if (!g.voiceMs) g.voiceStart = { at: clock.now().valueOf(), mono: performance.now() }
           const inputStarted = g.mode === 'live' && g.voiceMs < 120 && g.voiceMs + durationMs >= 120
           if (inputStarted) {
-            g.inputSequence++
-            g.liveResult = null
-            g.lastLiveOutputMono = null
+            advanceInput(g)
+            g.frontend.protocol?.resumeAfterInput?.()
           }
           g.voiceMs += durationMs
+          if (g.mode === 'live' && g.voiceMs >= acousticOverlapMs) g.frontend.protocol?.observeOverlap?.()
           g.gapMs = 0
-          g.lastVoice = { at: Date.now(), mono: performance.now() }
+          g.lastVoice = { at: clock.now().valueOf(), mono: performance.now() }
           if (g.firstInputVoiceMono === undefined && g.voiceMs >= 120) {
             g.firstInputVoiceMono = g.voiceStart.mono
             logger.info('voice.input.first_voice', {
@@ -554,7 +949,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           }
         } else if (g.voiceMs) {
           g.gapMs += durationMs
-          if (g.gapMs >= 450) {
+          if (g.gapMs >= inputQuietMs) {
             if (g.turn?.observation === 'partial' && !g.turn.endedAt) {
               endInput(g, g.turn, g.lastVoice.mono, g.lastVoice.at)
             }
@@ -569,13 +964,19 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           onDelegation(g, event)
         } else if (g.mode === 'live' && event.type === 'sophon.input_transcript') {
           observeCaption(g, event)
+        } else if (g.mode === 'live' && event.type === 'sophon.playback.boundary') {
+          if (g.turn) record(g.turn, 'voice.playback.boundary', {
+            reason: event.reason, discardedFrames: event.discardedFrames, silenceMs: event.silenceMs,
+          })
         } else if (g.mode === 'live' && event.type === 'sophon.commentary.ack') {
           const entry = g.receipts.get(event.clientEventId)
-          if (entry) {
-            g.receipts.delete(event.clientEventId)
+          if (entry) g.receipts.delete(event.clientEventId)
+          if (entry && entry.delivery === 'sent') {
             entry.turn.resultAcknowledgedAt = Date.now()
-            if (entry.inputSequence === g.inputSequence) g.liveResult = entry
+            if (entry.sentInputSequence === g.inputSequence) g.liveResult = entry
             record(entry.turn, 'sophon.result.acknowledged', { delegationId: entry.id, taskId: entry.taskId, clientEventId: event.clientEventId })
+          } else if (entry) {
+            record(entry.turn, 'sophon.result.ack_after_invalidation', { delegationId: entry.id, taskId: entry.taskId })
           }
         } else if (g.mode === 'realtime' && event.type === 'sophon.function.ack') {
           const entry = g.calls.get(event.callId)
@@ -594,7 +995,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           if (toolNames.includes(event.name)) turn.tools.add(event.name)
           if (event.name === 'search_product_knowledge' && enabledTools.includes(event.name)) g.privateKnowledge = true
           record(turn, 'sophon.function.received', { callId: id, responseId: entry.responseId, tool: event.name })
-        } else if (event.type.startsWith('response.')) observeResponse(g, event)
+        } else if (event.type.startsWith('response.')) {
+          if (observeResponse(g, event)) return true
+        }
         else if (g.mode === 'realtime') observeRealtimeInput(g, event)
         if (event.type === 'error' && g.turn) {
           const turn = g.receipts.get(event.error?.event_id)?.turn || g.turn
@@ -603,20 +1006,41 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         }
         return event.type.startsWith('sophon.')
       },
-      onPlayback(id, phase) {
+      onPlayback(id, phase, details = {}) {
         const g = generation
         const response = g?.responses.get(id)
         if (g?.mode === 'live' && response) {
+          if ((details.connectionGeneration && details.connectionGeneration !== g.id) || response.playbackEnded
+            || (response.invalidated && phase !== 'interrupted')
+            || playbackPhaseOrder[phase] <= (playbackPhaseOrder[response.playbackPhase] || 0)) return false
+          if (phase === 'interrupted' && details.interruptId && response.interruptId !== details.interruptId) return false
+          response.playbackPhase = phase
+          if (phase === 'completed' || phase === 'interrupted') response.playbackEnded = true
+          if (response.playbackEnded && Number.isFinite(details.renderedPcmMs) && details.renderedPcmMs >= 0
+            && details.renderedPcmMs <= (response.receivedPcmMs || 0) + 5) {
+            response.renderedPcmMs = Math.round(details.renderedPcmMs)
+          }
           const window = g.playbackWindows.get(id)
           if (phase === 'started' && !window) {
             g.livePlayback = id
             smallSet(g.playbackWindows, id, { id, response, started: performance.now() }, 8)
-          } else if (phase !== 'started' && window) {
+          } else if (response.playbackEnded && window) {
             window.ended ??= performance.now()
             if (g.livePlayback === id) g.livePlayback = null
           }
+          if (response.liveResult) response.liveResult.candidatePlayback = phase
+          if (phase === 'interrupted') {
+            response.invalidated = true
+            publishMessage(g, response.turn, response.message, { content: response.message.content,
+              status: 'interrupted', responseId: id, reason: 'browser_stop_receipt' })
+          }
+          if (response.playbackEnded && response.outputClosed) scheduleClose(g, response.turn)
         }
-        if (!response?.voiced || !response.turn) return
+        if (response?.turn && (phase === 'received' || phase === 'queued')) {
+          record(response.turn, `voice.playback.${phase}`, { responseId: id })
+          return true
+        }
+        if (!response?.turn || (!response.voiced && phase !== 'interrupted')) return
         const { turn } = response
         if (phase === 'started') {
           turn.playbackStartedAt ??= Date.now()
@@ -632,7 +1056,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         } else {
           if (turn.behavior === 'unknown' || turn.behavior === 'direct_response') turn.behavior = 'interrupted'
         }
-        record(turn, `voice.playback.${phase}`, { responseId: id, resultLinked: response.resultSpeech })
+        record(turn, `voice.playback.${phase}`, { responseId: id, resultLinked: response.resultSpeech,
+          interruptId: response.interruptId,
+          ...(g.mode === 'live' ? { playback: playbackEvidence(response) } : {}),
+          clientStopMs: phase === 'interrupted' && Number.isFinite(details.stopMs) && details.stopMs >= 0 && details.stopMs <= 10000
+            ? details.stopMs : undefined,
+        })
+        return true
       },
       async executeRealtimeTool(name, args, context, business) {
         const g = generation
@@ -661,7 +1091,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           await delay(550, undefined, { signal }).catch(() => {})
         }
         const result = generation === g ? await business.execute(name, args, {
-          ownerId, signal, timeZone: settings.timeZone, locale: settings.locale,
+          ownerId, signal, clock, requestReceivedAt: turn.startedAt,
+          timeZone: turn.timeZone, timeZoneSource: turn.timeZoneSource, locale: settings.locale,
           transcript: turn.transcript, publicSearch: settings.publicSearch, privateKnowledge: g.privateKnowledge,
           record: (type, details) => record(turn, type, { ...details, callId: entry.id }),
         }) : toolFailure('TOOL_CANCELLED', '语音连接已结束。')

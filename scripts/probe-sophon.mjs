@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 import { loadSophonConfig } from '../integration/config.mjs'
@@ -19,7 +19,37 @@ const stats = {
   receiptCount: 0, nonSilentFrames: 0, nonSilentAfterResult: 0, inputTranscript: false,
 }
 const timeout = AbortSignal.timeout(45_000)
+const tracePath = process.env.SOPHON_PROBE_TRACE_FILE
+const wireTrace = []
+const identifiers = new Map()
+const alias = value => {
+  if (!value) return undefined
+  if (!identifiers.has(value)) identifiers.set(value, `id${identifiers.size + 1}`)
+  return identifiers.get(value)
+}
 let socket
+
+function capture(direction, event, ms, rate) {
+  if (!tracePath || wireTrace.length >= 800) return
+  const row = { direction, ms, type: event.type, fields: Object.keys(event), event_id: alias(event.event_id) }
+  for (const key of ['start_ms', 'end_ms', 'offset_ms']) if (Number.isFinite(event[key])) row[key] = event[key]
+  if (event.client_event_id) row.client_event_id = alias(event.client_event_id)
+  if (event.type === 'session.output_audio.delta' || event.type === 'session.input_audio.append') {
+    row.pcm = pcmActivity(event.delta || event.audio, rate)
+  }
+  if (['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)) row.delta = event.delta
+  if (event.type === 'session.started') {
+    row.session = { id: alias(event.session?.id), model: event.session?.model, audio: { format: event.session?.audio?.format },
+      delegation: { type: event.session?.delegation?.type } }
+  }
+  if (event.type === 'session.delegation.created') {
+    const { id, type, target, task } = event.delegation || {}
+    row.delegation = { id: alias(id), type, target, task }
+  }
+  if (event.type === 'session.commentary.append') row.delegation_id = alias(event.delegation_id)
+  if (event.type === 'error') row.error = { code: event.error?.code }
+  wireTrace.push(row)
+}
 
 try {
   const config = loadSophonConfig()
@@ -36,20 +66,28 @@ try {
   const key = live ? config.liveKey : config.realtimeKey
   stats.stage = 'upgrade'
   socket = new WebSocket(url, { headers: key ? { Authorization: `Bearer ${key}` } : {}, handshakeTimeout: 8000 })
-  const send = value => socket.send(JSON.stringify(value))
+  const start = performance.now()
+  const elapsed = () => Math.round(performance.now() - start)
+  const send = value => {
+    capture('out', value, elapsed(), rate)
+    socket.send(JSON.stringify(value))
+  }
   const ready = Promise.withResolvers()
   const callIds = new Map()
   const receipts = new Set()
   const pendingResponses = new Set()
   let sent = false
-  const start = performance.now()
   const addTrace = (type, fields = {}) => {
-    if (stats.trace.length < 250) stats.trace.push({ type, ms: Math.round(performance.now() - start), ...fields })
+    if (stats.trace.length < 250) stats.trace.push({ type, ms: elapsed(), ...fields })
   }
-  socket.on('error', () => {})
+  socket.on('error', error => {
+    const status = error.message.match(/Unexpected server response: (\d{3})/u)?.[1]
+    if (status) stats.httpStatus = Number(status)
+  })
   socket.on('message', raw => {
     let event
     try { event = JSON.parse(raw.toString()) } catch { return }
+    capture('in', event, elapsed(), rate)
     const type = event.type
     stats.events[type] = (stats.events[type] || 0) + 1
     if (type === 'session.started' || type === 'session.updated') ready.resolve(true)
@@ -156,5 +194,6 @@ try {
   process.exitCode = 1
 } finally {
   socket?.close()
+  if (tracePath) await writeFile(tracePath, JSON.stringify({ mode, expected, events: wireTrace }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
   console.log(JSON.stringify(stats, null, 2))
 }

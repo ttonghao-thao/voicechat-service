@@ -1,5 +1,5 @@
 import { compactText, fetchJson, invalidResponse, publicUrl, ToolError, unavailable } from './http.mjs'
-import { addDays, calendarDate } from './weather.mjs'
+import { addDays, calendarDate, explicitTimeZone, startOfDay, validDate } from '../time.mjs'
 
 const privateText = /内部|机密|保密|凭据|密钥|令牌|密码|客户资料|身份证|未公开|合同号|工单号|\b(?:internal|confidential|secret|private|password|credential|api[-_ ]?key|access[-_ ]?token|customer data)\b|(?:https?:\/\/|www\.)|\b\S+@\S+\.[\p{L}]{2,}\b|\b[A-Z]{1,4}\d{4,}\b|\b\d{7,}\b|\b[a-f0-9]{24,}\b/iu
 const normalized = value => value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
@@ -10,17 +10,11 @@ const today = /今天|今日|\btoday\b/iu
 const yesterday = /昨天|昨日|\byesterday\b/iu
 const latest = /最新|实时|刚刚|\b(?:latest|real-time|breaking)\b/iu
 const requestPrefix = /^(?:(?:请|麻烦你?|帮我|为我|联网|查询|查找|查一下|查一查|搜索|搜一下|检索)\s*)+/u
-const timePrefix = /^(?:(?:(?:今天|今日|昨天|昨日|最新|实时|近期|刚刚|\d{4}(?:年\d{1,2}月\d{1,2}日|-\d{2}-\d{2}))\s*)+(?:的?\s*(?:发布|刊发|报道|公布))?的?\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent)\s+)/iu
+const timePrefix = /^(?:(?:(?:今天|今日|昨天|昨日|最新|实时|近期|刚刚|本周|本月|今年|(?:最近|过去|近)[一二两三四五六七八九十\d]+\s*(?:个?小时|个?自然日|天)|\d{4}(?:年\d{1,2}月\d{1,2}日|-\d{2}-\d{2}))\s*)+(?:的?\s*(?:发布|刊发|报道|公布))?的?\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent|(?:past|last) \d+ (?:hours?|(?:calendar )?days?))\s+)/iu
 // The model may copy both the subject and the request about how to report it.
 // Keep the topic before the output instruction and verify it against each input.
 const newsOutputInstruction = /[，,。；;]\s*(?:请)?(?:告诉我|给我|列出|简述|总结|说明)(?:[一二两三四五\d]+条)?(?:新闻|报道|(?:其|这些|它的)?(?:内容|来源|标题|要点|摘要))/u
-const periods = {
-  week: /本周|这周|(?:最近|过去|近)(?:一周|七天|7天)|\b(?:this week|past week|last seven days)\b/iu,
-  month: /本月|这个月|(?:最近|过去|近)(?:一[个]?月|三十天|30天)|\b(?:this month|past month)\b/iu,
-  year: /今年|(?:最近|过去|近)一年|\b(?:this year|past year)\b/iu,
-}
 const daysByRange = { day: 1, week: 7, month: 30, year: 365 }
-const dateOnly = /^\d{4}-\d{2}-\d{2}$/
 
 function refuse(ctx, reason, matches = {}) {
   ctx.record?.('backend.tool.restricted', { tool: 'web_search', reason, ...matches })
@@ -30,36 +24,72 @@ function refuse(ctx, reason, matches = {}) {
   throw new ToolError('PUBLIC_SEARCH_RESTRICTED', message)
 }
 
-function searchWindow(args, text, now, timeZone, news) {
-  const localDate = calendarDate(now, timeZone)
-  const day = news && (today.test(text) ? localDate : yesterday.test(text) ? addDays(localDate, -1) : null)
-  if (day) {
-    // Tavily filters by its publish-date estimate. Allow adjacent UTC dates
-    // here and enforce the session's calendar day when reading the results.
-    return { day, parameters: { start_date: addDays(day, -1), end_date: addDays(day, 1) } }
+function countOf(value) {
+  if (/^\d+$/u.test(value)) return Number(value)
+  const digit = char => '零一二三四五六七八九'.indexOf(char === '两' ? '二' : char)
+  if (!value.includes('十')) return digit(value)
+  const [tens, ones] = value.split('十')
+  return (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0)
+}
+
+function publicationIntent(args, text, news) {
+  const counted = text.match(/(?:最近|过去|近)([\d一二两三四五六七八九十]+)\s*(?:个)?(小时|自然日|天)|\b(?:past|last) (\d+) (hours?|(?:calendar )?days?)\b/iu)
+  if (counted) return { kind: /小时|hour/iu.test(counted[2] || counted[4]) ? 'last_hours' : 'last_calendar_days', count: countOf(counted[1] || counted[3]) }
+  const dates = [...text.matchAll(/(\d{4})(?:年|-)(\d{1,2})(?:月|-)(\d{1,2})(?:日)?/gu)].map(match =>
+    `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`)
+  if (dates.length) return { kind: 'absolute', start: dates[0], through: dates[1] }
+  if (today.test(text)) return { kind: 'today' }
+  if (yesterday.test(text)) return { kind: 'yesterday' }
+  if (/本周|这周|\bthis week\b/iu.test(text)) return { kind: 'this_week' }
+  if (/本月|这个月|\bthis month\b/iu.test(text)) return { kind: 'this_month' }
+  if (/今年|\bthis year\b/iu.test(text)) return { kind: 'this_year' }
+  if (args.publication) return args.publication
+  const rolling = /过去一周|最近一周|\bpast week\b/iu.test(text) ? 'week'
+    : /过去一个月|最近一个月|\bpast month\b/iu.test(text) ? 'month'
+      : /过去一年|最近一年|\bpast year\b/iu.test(text) ? 'year'
+        : latest.test(text) ? 'day' : args.freshness || (news ? 'day' : null)
+  return rolling ? { kind: 'last_hours', count: daysByRange[rolling] * 24 } : null
+}
+
+function searchWindow(intent, anchor, timeZone) {
+  if (!intent) return null
+  const { kind, count } = intent
+  if (count !== undefined && (!Number.isSafeInteger(count) || count < 1 || count > (kind === 'last_hours' ? 8760 : 365))) {
+    throw new ToolError('SEARCH_RANGE_INVALID', '请确认要查的发布时间范围。')
   }
-  const requested = news && Object.keys(periods).find(range => periods[range].test(text))
-  const range = requested || (news && latest.test(text) ? 'day' : args.freshness) || (news ? 'day' : null)
-  return range ? {
-    earliest: now.valueOf() - daysByRange[range] * 86_400_000,
-    parameters: { time_range: range },
-  } : null
+  if (kind === 'last_hours') return { start: anchor - count * 3_600_000, end: anchor }
+  if (!timeZone) throw new ToolError('SEARCH_TIMEZONE_REQUIRED', '请确认要按哪个时区计算发布日期。')
+  const localDate = calendarDate(anchor, timeZone)
+  let first = localDate
+  let through = localDate
+  if (kind === 'yesterday') first = through = addDays(localDate, -1)
+  if (kind === 'last_calendar_days') first = addDays(localDate, 1 - count)
+  if (kind === 'this_week') first = addDays(localDate, -((new Date(localDate).getUTCDay() + 6) % 7))
+  if (kind === 'this_month') first = `${localDate.slice(0, 7)}-01`
+  if (kind === 'this_year') first = `${localDate.slice(0, 4)}-01-01`
+  if (kind === 'absolute') {
+    first = intent.start
+    through = intent.through || first
+    if (!validDate(first) || !validDate(through) || through < first || through > localDate
+      || Date.parse(through) - Date.parse(first) > 366 * 86_400_000) {
+      throw new ToolError('SEARCH_RANGE_INVALID', '请确认有效的发布日期范围。')
+    }
+  }
+  return { first, through, start: startOfDay(first, timeZone), end: startOfDay(addDays(through, 1), timeZone) }
 }
 
 function publishDate(value, now, timeZone, window) {
-  const stamp = typeof value === 'string' ? Date.parse(value) : NaN
-  if (!Number.isFinite(stamp)) return null
-  const onlyDay = dateOnly.test(value)
-  const iso = new Date(stamp).toISOString()
-  if (onlyDay && iso.slice(0, 10) !== value) return null
-  const localDay = onlyDay ? value : calendarDate(new Date(stamp), timeZone)
-  if (onlyDay ? localDay > calendarDate(now, timeZone) : stamp > now.valueOf()) return null
-  if (window?.day && localDay !== window.day) return null
-  if (window?.earliest !== undefined) {
-    const outside = onlyDay ? localDay < calendarDate(new Date(window.earliest), timeZone) : stamp < window.earliest
-    if (outside) return null
+  if (validDate(value)) {
+    if (value > calendarDate(now, timeZone)) return null
+    if (!window) return value
+    if (window.first) return value >= window.first && value <= window.through ? value : null
+    return startOfDay(value, timeZone) >= window.start && startOfDay(addDays(value, 1), timeZone) <= window.end ? value : null
   }
-  return iso
+  const stamp = typeof value === 'string' ? Date.parse(value) : NaN
+  if (!Number.isFinite(stamp) || stamp > now.valueOf() || (window && (stamp < window.start || stamp >= window.end))) return null
+  const date = new Date(stamp)
+  const isoWithZone = validDate(value.slice(0, 10)) && /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/iu.test(value)
+  return isoWithZone || date.toUTCString() === value ? date.toISOString() : null
 }
 
 export async function searchWeb(args, ctx, config, fetchImpl) {
@@ -86,16 +116,33 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
     }
     query = topic
   }
-  const now = ctx.now || new Date()
-  const timeZone = ctx.timeZone || 'UTC'
-  const window = searchWindow(args, text, now, timeZone, news)
+  const now = ctx.now
+  const zoneMentioned = /时区|\b(?:time\s?zone|UTC|GMT)\b|\w+\/[\w+-]+/iu.test(text)
+  const explicit = zoneMentioned ? explicitTimeZone(text) : null
+  if (explicit?.invalid) throw new ToolError('SEARCH_TIMEZONE_REQUIRED', '请确认要按哪个时区计算发布日期。')
+  const requestedZone = explicit?.zone || ctx.timeZone
+  const timeZone = requestedZone || 'UTC'
+  const intent = publicationIntent(args, text, news)
+  const window = searchWindow(intent, ctx.requestReceivedAt ?? now.valueOf(), requestedZone)
+  const range = window ? {
+    start: new Date(window.start).toISOString(), end: new Date(window.end).toISOString(), timezone: timeZone,
+    kind: intent.kind,
+  } : null
+  if (range) ctx.record?.('backend.tool.time_resolved', { tool: 'web_search', timeIntent: intent, range,
+    timeZoneSource: explicit?.zone ? 'request' : ctx.timeZoneSource || 'utc_fallback' })
+  // Fetch with a wider date filter and enforce the half-open interval locally.
+  // Tavily filters by the estimated publication date without a user IANA timezone.
+  const dates = window ? {
+    start_date: addDays(window.first || range.start.slice(0, 10), -1),
+    end_date: addDays(window.through || range.end.slice(0, 10), 1),
+  } : {}
   const payload = await fetchJson(fetchImpl, config.url, {
     signal: ctx.signal,
     headers: { Authorization: `Bearer ${config.key}` },
     json: {
       query, search_depth: 'basic', max_results: 3,
       ...(news ? { topic: 'news' } : {}),
-      ...(window ? { ...window.parameters, include_published_date: true, filter_by_published_date: true } : {}),
+      ...dates, include_published_date: true, ...(window ? { filter_by_published_date: true } : {}),
       include_answer: false, include_raw_content: false,
     },
   })
@@ -109,7 +156,8 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
       ? [{ title, url, excerpt, publishedAt }]
       : []
   }).slice(0, 3)
-  if (sources.length) return { status: 'ok', sources }
+  const evidence = { fetchedAt: ctx.clock.now().toISOString(), publicationRange: range, timezone: timeZone }
+  if (sources.length) return { status: 'ok', ...evidence, sources }
   const message = window ? '没有查到这个时间范围内可核验的公开来源。' : '没有查到可核验的公开来源。'
-  return { status: 'not_found', message, sources }
+  return { status: 'not_found', ...evidence, message, sources }
 }

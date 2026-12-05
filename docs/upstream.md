@@ -29,7 +29,7 @@ openssl dgst -sha256 vendor/qwen-audio-agent-source.tar.gz
 [补丁](../patches/qwen-host.patch)保留普通 Qwen 宿主的默认行为。Voicechat 使用以下注入点。
 
 - `gateway-application` 与 `gateway-http-routes` 接收宿主路由和语音连接生命周期扩展。认证从 upstream Gateway Access 取得身份。产品选项要求回环访问也出示凭据。
-- `realtime-session-runtime` 在新语音连接启动时读取服务器保存的角色和模式，观察真实 provider 事件和浏览器播放回执。扩展不使用客户端声明的 provider 或客户端工具。
+- `realtime-session-runtime` 在新语音连接启动时读取服务器保存的角色和模式，观察真实 provider 事件和浏览器播放回执。Live Web 按连接代次和逻辑消息快照显示。上游物理 response ID 仍用于播放生命周期，恢复记录使用逻辑消息 ID。
 - `task-operations` 允许宿主以既有 Task 入口提交 canonical instruction，安排静默任务并沿用上游生命周期和取消。Live commentary 独立绑定原生 delegation ID，使用当前连接回传一次。
 - Realtime 复用公开导出的 GA 协议和上游原生工具执行路径。宿主观察已经写入 socket 的结果与续答请求，绑定相关回执和播放证据。
 - SQLite 保存角色设置、运维事件与评估。TaskStore 和上游 Journal 保留任务状态元数据。对话正文驻留在当前 Gateway 进程，监控正文采用独立开关和有界脱敏。

@@ -19,8 +19,9 @@ const targetValue = process.env.VOICE_EVAL_URL_FILE
   ? readFileSync(process.env.VOICE_EVAL_URL_FILE, 'utf8').trim()
   : process.env.VOICE_EVAL_URL
 const target = new URL(targetValue || 'https://invalid.local')
-if (!targetValue || target.protocol !== 'https:' || !target.hash || target.username || target.password) {
-  throw new Error('Set VOICE_EVAL_URL_FILE or VOICE_EVAL_URL to an authorized HTTPS portal connect link')
+const loopback = target.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(target.hostname)
+if (!targetValue || (!loopback && target.protocol !== 'https:') || !target.hash || target.username || target.password) {
+  throw new Error('Set VOICE_EVAL_URL_FILE or VOICE_EVAL_URL to an authorized HTTPS or loopback HTTP portal connect link')
 }
 const baseURL = target.origin
 function redact(value) {
@@ -53,7 +54,7 @@ function wav(path, rate, pcm) {
   writeFileSync(path, Buffer.concat([header, pcm]))
 }
 
-function speech(text, path, noiseDb) {
+function speech(text, path, noiseDb, pauseMs = 2000) {
   const rate = 16000
   const pcm = Buffer.concat(text.split('|').flatMap((part, index) => {
     const aiff = path + '.' + index + '.aiff'
@@ -65,7 +66,7 @@ function speech(text, path, noiseDb) {
     while (start < end && Math.abs(buffer.readInt16LE(start)) < 300) start += 2
     while (end > start && Math.abs(buffer.readInt16LE(end - 2)) < 300) end -= 2
     const clipped = buffer.subarray(Math.max(0, start - 640), Math.min(buffer.length, end + 960))
-    return index === 0 ? [clipped] : [Buffer.alloc(rate * 2 * 2), clipped]
+    return index === 0 ? [clipped] : [Buffer.alloc(Math.round(rate * pauseMs / 1000) * 2), clipped]
   }))
   if (noiseDb !== undefined) {
     const mix = execFileSync('python3', ['-c', [
@@ -86,6 +87,7 @@ const allowed = [
   'type', 'sessionId', 'provider', 'model', 'inputSampleRate', 'responseId', 'turnId', 'sampleRate',
   'role', 'origin', 'reason', 'state', 'content', 'delta', 'code', 'message', 'tool', 'name',
   'callId', 'phase', 'taskId', 'status', 'error',
+  'messageId', 'connectionGeneration', 'eventSequence', 'revision', 'followupOf', 'interruptId', 'stopMs', 'renderedPcmMs',
 ]
 function wireObserver(page) {
   const events = []
@@ -115,6 +117,7 @@ function wireObserver(page) {
           if (typeof field === 'string') event[key] = redact(field)
           else if (typeof field === 'number' || typeof field === 'boolean') event[key] = field
         }
+        if (Array.isArray(value.responseIds)) event.responseIds = value.responseIds.filter(id => typeof id === 'string').map(redact)
         if (value.error && typeof value.error === 'object') {
           event.error = Object.fromEntries(['code','message'].filter(k => typeof value.error[k] === 'string')
             .map(k => [k, redact(value.error[k])]))
@@ -224,9 +227,9 @@ async function voiceCase(context, spec, dir, auth) {
     if (process.env.VOICE_EVAL_INPUT_DIR) {
       copyFileSync(join(process.env.VOICE_EVAL_INPUT_DIR, spec.id, file), join(dir, file))
     } else {
-      speech(speechText, join(dir, file), spec.noiseDb)
+      speech(speechText, join(dir, file), spec.noiseDb, spec.pauseMs)
     }
-    return { text: speechText.replace('|', '（停顿两秒）'), file }
+    return { text: speechText.replace('|', `（停顿 ${spec.pauseMs ?? 2000}ms）`), file }
   })
   await context.grantPermissions(['microphone'])
   await context.addInitScript(instrumentBrowserAudio, { inject: true })
@@ -254,20 +257,35 @@ async function voiceCase(context, spec, dir, auth) {
       const input = inputs[index]
       const data = readFileSync(join(dir, input.file)).toString('base64')
       Object.assign(input, await frame.evaluate(wavData => window.voiceEvaluation.inject(wavData), data))
-      const interrupt = spec.next === 'duringPlayback' && index === 0
+      const interrupt = ['duringPlayback', 'stopPlayback'].includes(spec.next) && index === 0
       let observed
       if (interrupt) {
+        const earliest = spec.next === 'stopPlayback' ? input.start + 500 : input.end - 250
         observed = await waitFor(async () => {
           const stats = await frame.evaluate(() => window.voiceEvaluation.stats())
-          return stats.lastSignalAt >= input.end - 250 && Date.now() - stats.lastSignalAt < 220
+          return stats.lastSignalAt >= earliest && Date.now() - stats.lastSignalAt < 220
+            && (spec.next !== 'stopPlayback' || await frame.getByRole('button', { name: '停止播报', exact: true }).isVisible())
         }, 12000)
-        if (observed) await sleep(550)
+        if (observed) {
+          if (spec.next === 'stopPlayback') {
+            await frame.getByRole('button', { name: '停止播报', exact: true }).click({ timeout: 3500 })
+            await waitFor(() => events.some(event => event.type === 'playback.cancelled' && event.interruptId), 2500)
+            await sleep(Math.max(350, input.end - Date.now() + 350))
+          } else {
+            await sleep(spec.interruptDelayMs ?? 550)
+          }
+        }
       } else {
         observed = await waitForReply(frame, spec, input.end)
       }
       windows.push({ start: input.start, end: Date.now(), observed: Boolean(observed), interrupt })
       snapshots.push(await currentDOM(frame))
       if (!observed && interrupt) break
+      if (index + 1 < inputs.length && spec.afterTurnDelayMs) {
+        await frame.evaluate(() => window.voiceEvaluation.recordPlayback(false))
+        await sleep(spec.afterTurnDelayMs)
+        await frame.evaluate(() => window.voiceEvaluation.recordPlayback(true))
+      }
       if (spec.explore && observed && index < 2) {
         const preview = await frame.evaluate(at => window.voiceEvaluation.preview(at), input.start)
         if (!preview) break
@@ -297,6 +315,7 @@ async function voiceCase(context, spec, dir, auth) {
     }
   }
   const tracks = (await frame.evaluate(() => window.voiceEvaluation.drain())).filter(track => track.chunks.length)
+  const playbackClears = await frame.evaluate(() => window.voiceEvaluation.playbackClears())
   await frame.evaluate(() => window.voiceEvaluation.close())
   try {
     const details = await taskDetails(page, events)
@@ -323,6 +342,21 @@ async function voiceCase(context, spec, dir, auth) {
     return { responseId, rate, file, duration: pcm.length / rate / 2 }
   })
   const active = rendered.flatMap(track => track.blocks.filter(block => block.active).map(block => block.at))
+  const interruptionReceipts = playbackClears.map(clear => {
+    const receipt = events.find(event => event.type === 'playback.cancelled' && event.interruptId === clear.id)
+    const before = inputs.findLast(input => input.start <= clear.at)
+    const next = inputs.find(input => input.start > clear.at)
+    const bounds = rendered.flatMap(track => track.blocks.map(block => ({ ...block, end: block.at + track.blockMs })))
+    const previouslyActive = bounds.some(block => block.active && block.end >= clear.at - 200 && block.at < clear.at)
+    const measuredTo = Math.min(next?.start ?? Infinity, clear.at + 350)
+    const oldBlocks = bounds.filter(block => block.active && block.end > clear.at && block.at < measuredTo)
+    const lastActive = Math.max(clear.at, ...oldBlocks.map(block => block.end))
+    const quietConfirmed = bounds.filter(block => !block.active && block.at >= lastActive && block.end <= measuredTo).length >= 2
+    const browserStopUpperMs = spec.next === 'stopPlayback' && previouslyActive && quietConfirmed
+      ? Math.ceil(lastActive - clear.at) : null
+    return { id: clear.id, trigger: receipt?.reason, jsStopMs: receipt?.stopMs ?? null, browserStopUpperMs,
+      receivedAfterInputMs: before && before !== inputs[0] && spec.next === 'duringPlayback' ? Math.round(clear.at - before.start) : null }
+  })
   const latency = inputs.filter(input => input.start).map((input, index) => {
     const next = inputs[index + 1]?.start || Infinity
     const signal = active.find(at => at >= input.start && at < next)
@@ -345,7 +379,7 @@ async function voiceCase(context, spec, dir, auth) {
     reason = '在场景观察窗口内未确认预期语音响应或打断前提'
   }
   return { state, reason, inputs, windows, readyMs: ready ? ready.at - readyStart : null, mute,
-    latency, inbound, exploration, playback: rendered.map(({ blocks, ...track }) => ({ ...track, activeBlocks: blocks.filter(b => b.active).length })), screenshot: screenSaved,
+    latency, interruptionReceipts, inbound, exploration, playback: rendered.map(({ blocks, ...track }) => ({ ...track, activeBlocks: blocks.filter(b => b.active).length })), screenshot: screenSaved,
     protocol: Object.fromEntries([...new Set(events.map(event => event.type))].map(type => [type, events.filter(event => event.type === type).length])) }
 }
 

@@ -7,8 +7,23 @@ export function instrumentBrowserAudio({ inject }) {
   const injectedContexts = new WeakSet()
   const output = new Map()
   const acquisitions = []
+  const clears = []
+  let recordPlayback = true
   const epoch = () => performance.timeOrigin + performance.now()
   let microphone
+
+  window.WebSocket = class extends window.WebSocket {
+    constructor(...args) {
+      super(...args)
+      this.addEventListener('message', ({ data }) => {
+        if (typeof data !== 'string' || !data.includes('playback.clear')) return
+        try {
+          const event = JSON.parse(data)
+          if (event.type === 'playback.clear' && event.interruptId) clears.push({ id: event.interruptId, at: epoch() })
+        } catch { /* A non-Gateway socket message has no playback evidence. */ }
+      })
+    }
+  }
 
   const acquire = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
   navigator.mediaDevices.getUserMedia = async constraints => {
@@ -49,6 +64,7 @@ export function instrumentBrowserAudio({ inject }) {
           pcm[i] = Math.max(-32768, Math.min(32767, Math.round(sample * 32768)))
         }
         if (active) state.lastSignalAt = start
+        if (!recordPlayback) return
         const bytes = new Uint8Array(pcm.buffer)
         state.chunks.push({ at: start, active, pcm: btoa(String.fromCharCode(...bytes)) })
       }
@@ -59,6 +75,8 @@ export function instrumentBrowserAudio({ inject }) {
   }
 
   window.voiceEvaluation = {
+    recordPlayback(enabled) { recordPlayback = enabled },
+    playbackClears() { return [...clears] },
     async inject(wav) {
       if (!microphone || microphone.destination.stream.getAudioTracks()[0].readyState !== 'live') {
         throw new Error('Injected browser microphone is inactive')

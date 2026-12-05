@@ -1,0 +1,17 @@
+[
+  {"id":"TIME-NOW","name":"当前时刻","utterances":["请查询可信时钟，告诉我现在北京时间几点几分。"],"required":["真实时钟工具采样","播报时区和分钟与采样一致"],"quietMs":3800,"minAfterMs":8500,"timeoutMs":18000},
+  {"id":"TIME-ZONE","name":"伦敦日期及星期","utterances":["请查询伦敦现在的日期和星期几。"],"required":["使用 Europe/London","播报日期和星期正确"],"quietMs":3800,"minAfterMs":8500,"timeoutMs":18000},
+  {"id":"TIME-30MIN","name":"同一会话相隔三十分钟查询当前时间","utterances":["请查询可信时钟，告诉我现在北京时间几点几分。","请重新查询，现在北京时间是几点几分？"],"afterTurnDelayMs":1800000,"required":["两次采样都成功","第二次查询使用新的时刻"],"quietMs":3600,"minAfterMs":8000,"timeoutMs":19000},
+  {"id":"TIME-LONDON-WEATHER","name":"伦敦明天预报","service":"weather","utterances":["查英国伦敦明天的天气预报，请告诉我最高和最低温度。"],"required":["目标城市为英国伦敦","预报日期按伦敦当地日历","天气结果确实播出"],"quietMs":4200,"minAfterMs":14500,"timeoutMs":30000},
+  {"id":"TIME-NEWS-24H","name":"过去二十四小时新闻","service":"tavily","utterances":["查过去二十四小时发布的科技新闻，请说出一条来源。"],"required":["滚动小时窗","过滤无法核验时间的来源"],"quietMs":4800,"minAfterMs":15000,"timeoutMs":30000},
+  {"id":"TIME-NEWS-DAYS","name":"最近三个自然日新闻","service":"tavily","utterances":["查最近三个自然日发布的科技新闻，请说出一条来源。"],"required":["按会话时区解析自然日","刊发日期与事件时间分开"],"quietMs":4800,"minAfterMs":15000,"timeoutMs":30000},
+  {"id":"MSG-200","name":"句中暂停 200ms","utterances":["我想问一个问题|为什么天空通常是蓝色的？"],"pauseMs":200,"required":["用户一个问题气泡","助手一个逻辑回答"],"quietMs":3000,"timeoutMs":18000},
+  {"id":"MSG-600","name":"句中暂停 600ms","utterances":["我想问一个问题|为什么天空通常是蓝色的？"],"pauseMs":600,"required":["用户一个问题气泡","助手一个逻辑回答"],"quietMs":3000,"timeoutMs":18000},
+  {"id":"MSG-1200","name":"句中暂停 1200ms","utterances":["我想问一个问题|为什么天空通常是蓝色的？"],"pauseMs":1200,"required":["人工核对逻辑气泡数和抢话"],"quietMs":3000,"timeoutMs":18000},
+  {"id":"MSG-FAST","name":"连续两个问题","utterances":["八加七等于多少？|中国的首都在哪里？"],"pauseMs":600,"required":["两个独立请求和回答归属明确"],"quietMs":3600,"timeoutMs":18000},
+  {"id":"INT-STOP","name":"浏览器停止按钮与麦克风连续输入","utterances":["你好，请用一句话简单介绍一下自己。","请告诉我，七加五等于多少？"],"next":"stopPlayback","required":["有实质播放后点击停止","当前播放器停止，第二段输入继续上行并回答十二"],"quietMs":3400,"timeoutMs":21000},
+  {"id":"INT-VOICE","name":"语音主动打断并切题","utterances":["请直接用中文朗读下面这句话三遍。地球绕着太阳运行，月球绕着地球运行，新的一天从清晨开始。","等一下，七加五等于多少？"],"next":"duringPlayback","interruptDelayMs":70,"required":["旧回复停止，第二段输入连续上行","新回复回答十二"],"quietMs":3200,"timeoutMs":21000},
+  {"id":"INT-ACK","name":"播报中短确认","utterances":["请直接用中文朗读下面这句话三遍。地球绕着太阳运行，月球绕着地球运行，新的一天从清晨开始。","嗯，对。"],"next":"duringPlayback","interruptDelayMs":70,"required":["记录是否误停，与真实改题的样本分开"],"quietMs":3200,"timeoutMs":21000},
+  {"id":"REG-DIRECT","name":"闲聊直接回答","utterances":["你好，请用一句话简单介绍一下自己。"],"required":["自然回答","无增强模型调用"],"quietMs":2100,"timeoutMs":13000},
+  {"id":"REG-ANALYSIS","name":"增强模型委派","utterances":["请委派给后台做复杂分析。比较 TCP 和 UDP 的可靠性，给出各自一个使用例子。"],"required":["真实原生委派与增强模型","回答说明传输可靠性及各一个例子"],"quietMs":3600,"minAfterMs":14000,"timeoutMs":30000}
+]

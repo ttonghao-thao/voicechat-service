@@ -6,6 +6,7 @@ import { createBusinessTools, realtimeToolSource } from './tools/index.mjs'
 import { voiceSessionFactory } from './voice-session.mjs'
 import { voicechatRoutes } from './http-routes.mjs'
 import { providerKey } from './config.mjs'
+import { systemClock } from './time.mjs'
 
 const require = createRequire(import.meta.url)
 const upstream = dirname(require.resolve('qwen-audio-agent/package.json'))
@@ -22,7 +23,7 @@ function taskMetadata(task) {
   }
 }
 
-export async function createService(config, { fetchImpl, logger: customLogger } = {}) {
+export async function createService(config, { fetchImpl, clock = systemClock, logger: customLogger } = {}) {
   Object.assign(process.env, {
     QWAUDIO_CONFIG_DIR: config.stateDir,
     QWAUDIO_STATE_DIR: config.stateDir,
@@ -50,11 +51,12 @@ export async function createService(config, { fetchImpl, logger: customLogger } 
   const logger = customLogger || createLogger({
     component: 'voicechat', fileName: 'gateway.log', level: 'info',
   })
+  logger.warn('clock.host_sync_unverified', { source: 'server_clock' })
   const monitor = createMonitor(config.stateDir, config.monitor, {
     warn: (event, fields) => logger.warn(event, fields),
   })
   const executionContexts = new Map()
-  const business = createBusinessTools(config.tools, { fetchImpl })
+  const business = createBusinessTools(config.tools, { fetchImpl, clock })
   const backend = createAiBackend({
     run: createSdkRunner(config.agent, business, { fetchImpl }),
     getContext: (id, ownerId) => {
@@ -112,7 +114,7 @@ export async function createService(config, { fetchImpl, logger: customLogger } 
       webSearchProvider: null, frontendMcp: null, frontendOpenApi: null, memoryProvider: null,
       publicEndpoint: null, webrtc: null,
       frontendToolSources: [realtimeToolSource(business)],
-      createVoiceSessionExtension: voiceSessionFactory({ config, monitor, executionContexts, logger }),
+      createVoiceSessionExtension: voiceSessionFactory({ config, monitor, executionContexts, logger, clock }),
       registerHostRoutes: voicechatRoutes(config, monitor),
     })
     let closing

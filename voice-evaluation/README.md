@@ -16,7 +16,7 @@
 
 使用 Node 22、已安装的 Chrome、FFmpeg。生成素材时使用 macOS `say` 中文 Tingting 和 Python 3。可用已装好的仓库依赖，或在本目录用 `npm ci --ignore-scripts` 安装固定的 Playwright。
 
-在 Git 工作区之外创建一个权限为 `0600` 的文本文件，写入单行 HTTPS 门户 Connect 链接。将它的绝对路径放入 `VOICE_EVAL_URL_FILE`。每次换部署、账号能力或浏览器时使用新的输出目录。生产重试使用新运行目录保留原始失败。
+创建权限为 `0600` 的私有文本文件，写入单行已授权门户 Connect 链接。公网使用 HTTPS，本机隔离验收可使用回环 HTTP。将绝对路径放入 `VOICE_EVAL_URL_FILE`。部署、账号能力或浏览器变化时使用新输出目录。生产重试使用新目录保留原始失败。
 
 ```sh
 export VOICE_EVAL_URL_FILE=/absolute/private/portal.txt
@@ -27,6 +27,8 @@ node voice-evaluation/report.mjs state/voice-evaluation/baseline
 ```
 
 `eval-smoke`、`eval-completeness`、`eval-duplex`、`eval-tools`、`eval-ui` 运行对应子集。 `node voice-evaluation/run.mjs <输出目录> <用例ID...>` 可精确选择用例。当前五次重复用例为短问候与三要点完整性。音频目录包含每次实际使用的输入，续跑和对比时可用 `VOICE_EVAL_INPUT_DIR` 直接读取已授权的固定录音。目录名为逻辑用例 ID，文件名为 `input-1.wav`、`input-2.wav` 等。需要独立 ASR 处理浏览器接收分轨时，给 `transcribe.mjs` 添加 `--received`。
+
+专项用例使用 `VOICE_EVAL_SCENARIOS=voice-evaluation/realtime-interaction.json`，包含 200/600/1200 ms 停顿、指定时区、滚动新闻窗口及播放打断。`TIME-30MIN` 在同一个连接中等待 30 分钟，使用专用 Sophon 容量。`INT-STOP` 在 Chrome 观察到非静音后点击「停止播报」，记录同一浏览器时间基准下的清理回执及 Web Audio 播放尾部边界。 `SOPHON_PROBE_TRACE_FILE` 可令 `probe:sophon` 输出一份已替换服务端 ID、只含 PCM 活性数据的线路记录，请使用可公开复现的合成语音输入。
 
 自主探索使用独立本机模型，向其提供用户已说的话与独立 ASR 的播放结果，评审预期留在用例清单。下列示例要求本机 Ollama 已监听且模型已存在。
 

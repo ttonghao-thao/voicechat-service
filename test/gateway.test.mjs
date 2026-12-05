@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { createService } from '../integration/service.mjs'
 import { createLiveProtocol, sophonLiveMedia } from '../integration/providers/live.mjs'
 import { voiceSessionFactory } from '../integration/voice-session.mjs'
-import { buildConversationTurns, mergeConversationHistory, upsertAssistantTranscript } from '../.build/qwen/web/src/message-order.js'
+import { buildConversationTurns, mergeConversationHistory, upsertAssistantTranscript, upsertVoiceSnapshot } from '../.build/qwen/web/src/message-order.js'
 import { audio, authRequest, complete, connectVoice, eventually, externalFixture, fixtureConfig,
   kbId, ownerA, ownerB, requestTool, silentLogger, toneFrame } from './fixtures.mjs'
 
@@ -117,17 +117,17 @@ test('Live removes the confirmed playback echo prefix and preserves a spoken cit
   await eventually(() => upstream.all[0], 'delegate received the current user text')
   const instruction = upstream.all[0].messages.at(-1).content
   assert.match(instruction, /同一输入的参考转写\n南京。/)
-  assert.doesNotMatch(instruction, /没说地点/)
+  assert.doesNotMatch(instruction.split('本连接近期任务与回答', 1)[0], /没说地点/)
 
   caption(['你没', '说地', '点，', '我查', '不了', '。'], overlappingStart)
-  await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows.some(row =>
-    app.monitor.detail(ownerA.owner_id, row.id).events.some(event => event.type === 'voice.input.playback_echo'
-      && event.remainingChars === 0)), 'echo-only ASR accounted for without a user caption')
+  await eventually(() => app.monitor.detail(ownerA.owner_id, city.turnId).events
+    .some(event => event.type === 'voice.input.fragment_ignored' && event.reason === 'sealed_range'), 'late overlapping ASR rejected')
   assert.equal(client.events.filter(event => event.type === 'transcript.final' && event.role === 'user').length, 1)
 
-  caption(['南京', '玄武湖', '呢？'], overlappingStart)
+  const followup = Math.max(offsetNow(), overlappingStart + 1200)
+  caption(['南京', '玄武湖', '呢？'], followup)
   await client.wait('transcript.final', event => event.role === 'user' && event.content === '南京玄武湖呢？')
-  caption([reply], offsetNow())
+  caption([reply], Math.max(offsetNow(), followup + 600))
   await client.wait('transcript.final', event => event.role === 'user' && event.content === reply)
   assert.ok(native.wire.filter(event => event.type === 'session.input_audio.append').length >= 9)
 })
@@ -153,9 +153,47 @@ test('Live discards even quiet samples of a cancelled segment until native silen
   assert.equal(emitted[0][sophonLiveMedia].reason, 'client_stop')
   for (let i = 0; i < 4; i++) assert.deepEqual(push(quiet), [])
   for (let i = 0; i < 3; i++) assert.deepEqual(push(silent), [])
+  assert.deepEqual(push(quiet), [])
+  protocol.resumeAfterInput()
+  for (let i = 0; i < 2; i++) assert.deepEqual(push(silent), [])
+  assert.equal(push(silent)[0].discardedFrames, 5)
   const next = push(quiet)
   assert.notEqual(next[0].response.id, id)
   assert.equal(next[1].delta, quiet)
+})
+
+test('Live explicit stop retires old audio, keeps sending PCM and requires a new input and silence boundary', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'audio-stop')
+  const native = upstream.connections[0]
+  liveOutput(native)
+  const start = await client.wait('response.started')
+  native.send({ type: 'session.output_transcript.delta', delta: '生成中的旧回答。' })
+  await client.wait('voice.message', event => event.content === '生成中的旧回答。')
+  client.send({ type: 'playback.started', responseId: start.responseId })
+  client.send({ type: 'interrupt' })
+  const clear = await client.wait('playback.clear')
+  assert.deepEqual(clear.responseIds, [start.responseId])
+  client.send({ type: 'playback.cancelled', responseId: start.responseId, connectionGeneration: clear.connectionGeneration,
+    interruptId: clear.interruptId, stopMs: 3 })
+  client.send({ type: 'playback.ended', responseId: start.responseId })
+  native.send({ type: 'session.output_transcript.delta', delta: '迟到文字' })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  liveOutput(native)
+  const oldAudio = client.events.filter(event => event.type === 'audio.delta' && event.responseId === start.responseId).length
+  for (let i = 0; i < 2; i++) client.send({ type: 'audio.append', audio: audio(16000) })
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length === 2, 'full duplex input')
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  liveOutput(native)
+  const next = await client.wait('response.started', event => event.responseId !== start.responseId)
+  await client.wait('audio.delta', event => event.responseId === next.responseId)
+  assert.equal(client.events.filter(event => event.type === 'audio.delta' && event.responseId === start.responseId).length, oldAudio)
+  assert.equal(client.events.filter(event => event.type === 'response.started').length, 2)
+  assert.ok(!client.events.some(event => event.content?.includes('迟到文字')))
+  assert.ok(!native.wire.some(event => ['cancel', 'response.cancel', 'response.create'].includes(event.type)))
+  const receipt = await eventually(() => app.monitor.detail(ownerA.owner_id, start.turnId).events
+    .find(event => event.type === 'voice.playback.interrupted'), 'interruption receipt')
+  assert.equal(receipt.clientStopMs, 3)
 })
 
 test('Live preserves separate playback IDs while grouping caption chunks within each observed utterance', async t => {
@@ -213,6 +251,76 @@ test('Live preserves separate playback IDs while grouping caption chunks within 
     [['嗨，有什么事吗？我在听。', '以下是查询结果。'], ['新问题的答复。']])
   const history = [first, next].map(event => ({ ...event, id: `voice:assistant:${event.responseId}` }))
   assert.equal(mergeConversationHistory(messages, history).length, messages.length)
+  const snapshots = client.events.filter(event => event.type === 'voice.message' && event.role === 'assistant')
+  assert.equal(new Set(snapshots.filter(event => event.turnId === first.turnId).map(event => event.messageId)).size, 1)
+  const answer = snapshots.findLast(event => event.turnId === first.turnId)
+  assert.equal(answer.content, '嗨，有什么事吗？我在听。以下是查询结果。')
+  assert.ok(answer.taskId)
+  assert.equal(answer.attribution, 'candidate')
+  assert.equal(answer.sessionId, 'voice-segments')
+  assert.ok(answer.connectionGeneration)
+  assert.notEqual(snapshots.at(-1).messageId, answer.messageId)
+})
+
+test('Live uses timed caption ranges for one logical input, rejects duplicates and preserves independent questions', async t => {
+  const { upstream, origin } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'logical-inputs')
+  const native = upstream.connections[0]
+  const caption = (delta, start_ms, end_ms) => native.send({ type: 'session.input_transcript.delta', delta, start_ms, end_ms })
+  caption('我想问一下', 100, 500)
+  caption('天气？', 1200, 1500)
+  caption('北京的', 700, 1200)
+  caption('北京的', 700, 1200)
+  const first = await client.wait('voice.message', event => event.content === '我想问一下北京的天气？')
+  assert.equal(first.revision, 3)
+  caption('东京呢？', 1700, 2050)
+  caption('旧内容', 700, 1200)
+  const next = await client.wait('voice.message', event => event.content === '东京呢？')
+  assert.notEqual(next.messageId, first.messageId)
+  assert.notEqual(next.turnId, first.turnId)
+  assert.ok(next.eventSequence > first.eventSequence)
+  assert.ok(!client.events.some(event => event.type === 'voice.message' && event.content.includes('旧内容')))
+})
+
+test('replay of a real Live timestamp restart preserves the arrival order of two ASR bursts', async t => {
+  const trace = JSON.parse(readFileSync(new URL('./fixtures/sophon-live-time-overlap.json', import.meta.url)))
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'replay-timed-live')
+  const protocol = createLiveProtocol(24000)
+  const started = trace.events.find(event => event.type === 'session.started')
+  assert.equal(protocol.normalizeIncoming(started).type, 'session.updated')
+  const pcm = trace.events.find(event => event.type === 'session.output_audio.delta' && event.pcm.nonZero)
+  assert.ok(protocol.normalizeIncoming({ ...pcm, delta: audio(24000) }).some(event => event.type === 'response.output_audio.delta'))
+  const bursts = Map.groupBy(trace.events.filter(event => event.type === 'session.input_transcript.delta'), event => event.ms)
+  const [first, second] = bursts.values()
+  assert.ok(second[0].start_ms < first.at(-1).end_ms)
+  first.forEach(upstream.connections[0].send)
+  const firstText = first.map(event => event.delta).join('')
+  const initial = await client.wait('transcript.final', event => event.content === firstText)
+  second.forEach(upstream.connections[0].send)
+  const fullText = firstText + second.map(event => event.delta).join('')
+  const snapshot = await client.wait('voice.message', event => event.content === fullText)
+  assert.equal(snapshot.messageId, initial.messageId)
+  assert.ok(app.monitor.detail(ownerA.owner_id, initial.turnId).events
+    .some(event => event.type === 'voice.input.caption_range_restart'))
+})
+
+test('the Web reducer rejects stale revisions, changed roles and other session generations', () => {
+  const event = { messageId: 'user-live', sessionId: 'active', connectionGeneration: 'new', turnId: 'turn-1',
+    role: 'user', revision: 2, content: '替换后的文字', status: 'streaming', pending: true }
+  const first = upsertVoiceSnapshot([], event, 'active', 'new')
+  for (const stale of [
+    { revision: 1, content: '旧 partial' }, { revision: 3, role: 'assistant' },
+    { revision: 3, sessionId: 'retired' }, { revision: 3, connectionGeneration: 'old' },
+  ]) assert.equal(upsertVoiceSnapshot(first, { ...event, ...stale }, 'active', 'new'), first)
+  const final = upsertVoiceSnapshot(first, { ...event, revision: 3, status: 'completed', pending: false }, 'active', 'new')
+  assert.equal(final[0].content, '替换后的文字')
+  assert.equal(upsertVoiceSnapshot(final, { ...event, revision: 4, content: '迟到分片' }, 'active', 'new'), final)
+  const restored = mergeConversationHistory(first, [{ id: event.messageId, role: 'user', turnId: event.turnId,
+    voiceStatus: 'completed', source: 'voice-user', content: '恢复后的终态' }])
+  assert.equal(restored.length, 1)
+  assert.equal(restored[0].content, '恢复后的终态')
+  assert.equal(restored[0].live, false)
 })
 
 test('Live records no downstream audio after observed PCM without claiming a provider VAD turn', t => {
@@ -255,7 +363,7 @@ test('Live registers client delegation only and binds a complete ASR-off task to
   assert.equal(commentary.delegation_id, 'original-id')
   assert.match(commentary.content, /TCP/)
   assert.equal(upstream.counts.llm, 1)
-  assert.deepEqual(upstream.all[0].tools.map(tool => tool.function.name), ['get_weather'])
+  assert.deepEqual(upstream.all[0].tools.map(tool => tool.function.name), ['get_current_datetime', 'get_weather'])
   assert.doesNotMatch(upstream.all[0].messages[0].content, /search_product_knowledge|web_search/)
   assert.match(upstream.all[0].messages.at(-1).content, /TCP 和 UDP/)
   assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
@@ -302,6 +410,29 @@ test('Live clarifies a missing native task with ASR unavailable and aborts an ac
   assert.equal(upstream.counts.llm, 1)
 })
 
+test('Live native time requests work without ASR and resample after thirty minutes in the same connection', async t => {
+  const upstream = await externalFixture(t)
+  let now = new Date('2026-12-05T15:45:00Z')
+  const app = await createService(fixtureConfig(t, upstream), { clock: { now: () => now }, logger: silentLogger })
+  const server = app.start()
+  await once(server, 'listening')
+  t.after(() => app.close())
+  await connectVoice(t, `127.0.0.1:${server.address().port}`, ownerA, 'same-clock-connection')
+  const native = upstream.connections[0]
+  native.send(delegation('clock-before', '请查询可信时钟，告诉我现在北京时间几点几分。'))
+  const first = await eventually(() => native.wire.find(event => event.delegation_id === 'clock-before'), 'first trusted time')
+  assert.match(first.content, /北京时间.*23:45/u)
+  now = new Date('2026-12-05T16:15:00Z')
+  native.send(delegation('clock-after', '查询当前准确时刻，时区 Asia/Shanghai'))
+  const second = await eventually(() => native.wire.find(event => event.delegation_id === 'clock-after'), 'resampled trusted time')
+  assert.match(second.content, /北京时间.*00:15/u)
+  const dates = app.monitor.list(ownerA.owner_id, {}).rows.flatMap(row => app.monitor.detail(ownerA.owner_id, row.id).events)
+    .filter(event => event.type === 'backend.tool.time_resolved').map(event => event.local_date).sort()
+  assert.deepEqual(dates, ['2026-12-05', '2026-12-06'])
+  assert.equal(upstream.connections.length, 1)
+  assert.equal(upstream.counts.llm, 0)
+})
+
 test('Realtime uses native tool calls once, sends the matching result and continues without an LLM request', async t => {
   const { upstream, app, origin } = await create(t, { SOPHON_MODE: 'realtime' })
   const client = await connectVoice(t, origin, ownerA, 'native-tool')
@@ -310,7 +441,7 @@ test('Realtime uses native tool calls once, sends the matching result and contin
   const update = native.wire[0]
   assert.equal(update.type, 'session.update')
   assert.equal(native.authorization, 'Bearer fixture-realtime')
-  assert.deepEqual(update.session.tools.map(tool => tool.name), ['get_weather'])
+  assert.deepEqual(update.session.tools.map(tool => tool.name), ['get_current_datetime', 'get_weather'])
   assert.doesNotMatch(update.session.instructions, /search_product_knowledge|web_search/)
   assert.equal(update.session.audio.input.format.rate, 24000)
   native.send({ type: 'input_audio_buffer.speech_started', item_id: 'utterance_a' })
@@ -460,10 +591,10 @@ test('Realtime advertises and enforces the tool set for each owner', async t => 
   await connectVoice(t, origin, ownerB, 'permissions')
   const [alpha, beta] = upstream.connections
   const registered = native => native.wire.find(event => event.type === 'session.update').session
-  assert.deepEqual(registered(alpha).tools.map(tool => tool.name), ['get_weather', 'search_product_knowledge', 'web_search'])
+  assert.deepEqual(registered(alpha).tools.map(tool => tool.name), ['get_current_datetime', 'get_weather', 'search_product_knowledge', 'web_search'])
   assert.match(registered(alpha).instructions, /search_product_knowledge/)
   assert.match(registered(alpha).instructions, /web_search/)
-  assert.deepEqual(registered(beta).tools.map(tool => tool.name), ['get_weather'])
+  assert.deepEqual(registered(beta).tools.map(tool => tool.name), ['get_current_datetime', 'get_weather'])
   assert.doesNotMatch(registered(beta).instructions, /search_product_knowledge|web_search/)
   beta.send({ type: 'response.created', response: { id: 'disabled-response' } })
   beta.send({ type: 'response.function_call_arguments.done', response_id: 'disabled-response', call_id: 'disabled-call',
@@ -608,4 +739,65 @@ test('explicit task cancellation is owner-scoped and stale Live work is never de
   assert.equal(restored.monitor.profile(ownerA.owner_id, config.defaults).name, profile.name)
   assert.equal(restored.monitor.detail(ownerA.owner_id, details.id).status, 'cancelled')
   assert.doesNotMatch(readFileSync(join(config.stateDir, 'tasks.json'), 'utf8'), /fixture-private-no-persist|过期结果/)
+})
+
+test('Live retains a running task through a playback stop and delivers the result once after native resume', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'resume-query')
+  const native = upstream.connections[0]
+  const waitForAnswer = Promise.withResolvers()
+  upstream.setModel(() => waitForAnswer.promise)
+  native.send(delegation('paused-query', '解释 TCP 和 UDP 区别'))
+  await eventually(() => upstream.all.length === 1, 'active enhancement request')
+  liveOutput(native)
+  const progress = await client.wait('response.started')
+  native.send({ type: 'session.output_transcript.delta', delta: '我来查询。' })
+  client.send({ type: 'interrupt' })
+  await client.wait('playback.clear')
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  waitForAnswer.resolve(complete('原查询的结果已准备好。'))
+  const row = await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows
+    .find(item => item.delegationId === 'paused-query' && item.status === 'success'), 'retained task completed')
+  await eventually(() => app.monitor.detail(ownerA.owner_id, row.id).events.some(event => event.type === 'backend.delivery.held'), 'result held')
+  const sent = () => native.wire.filter(event => event.type === 'session.commentary.append' && event.delegation_id === 'paused-query')
+  assert.equal(sent().length, 0)
+  native.send(delegation('resume-paused', '刚才的查询结果呢'))
+  native.send(delegation('resume-paused', '刚才的查询结果呢'))
+  await eventually(() => app.monitor.detail(ownerA.owner_id, row.id).resultAcknowledgedAt, 'resumed result receipt')
+  assert.equal(sent().length, 1)
+  liveOutput(native)
+  native.send({ type: 'session.output_transcript.delta', delta: '这是刚才查询的结果。' })
+  const spoken = await client.wait('voice.message', event => event.content === '这是刚才查询的结果。')
+  assert.equal(spoken.turnId, progress.turnId)
+  assert.equal(spoken.followupOf, row.id)
+  assert.equal(upstream.all.length, 1)
+  upstream.setModel(() => complete('补充缺失的内容。'))
+  native.send(delegation('missing-answer-followup', '请补充我刚才没听到的内容'))
+  await eventually(() => upstream.all.length === 2, 'follow-up context sent to enhancement model')
+  const instruction = upstream.all[1].messages.at(-1).content
+  assert.match(instruction, /"status":"interrupted"/u)
+  assert.match(instruction, /"renderedPcmMs":null,"textAlignment":"unknown"/u)
+  assert.match(instruction, /尚未播出/u)
+})
+
+test('Live native replacement and cancellation fence late tasks without needing input transcription', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'replace-query')
+  const native = upstream.connections[0]
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  upstream.setModel(body => body.messages.at(-1).content.includes('查上海') ? second.promise : first.promise)
+  native.send(delegation('beijing-query', '查询北京天气'))
+  await eventually(() => upstream.all.length === 1, 'old execution started')
+  native.send(delegation('shanghai-query', '不查北京了，查上海的天气'))
+  await eventually(() => upstream.all.length === 2, 'new execution started after the older task was cancelled')
+  first.resolve(complete('北京旧结果'))
+  native.send(delegation('cancel-shanghai', '别查了'))
+  await eventually(() => app.services.taskManager.list({ ownerId: ownerA.owner_id })
+    .filter(task => task.status === 'cancelled').length === 2, 'both affected tasks cancelled')
+  second.resolve(complete('上海迟到结果'))
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await eventually(() => native.wire.find(event => event.delegation_id === 'cancel-shanghai'), 'cancel-only commentary')
+  assert.ok(!native.wire.some(event => ['beijing-query', 'shanghai-query'].includes(event.delegation_id)))
+  assert.ok(!client.events.some(event => event.type === 'voice.message' && event.role === 'user'))
 })

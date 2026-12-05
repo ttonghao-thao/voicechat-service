@@ -17,7 +17,7 @@ const context = () => ({
   locale: 'zh-CN', now: new Date('2026-11-28T13:00:00Z'),
 })
 
-test('QWeather resolves the date in the user timezone and preserves attribution and weather facts', async () => {
+test('QWeather resolves the forecast date in the city timezone and preserves attribution and weather facts', async () => {
   const service = serviceConfig()
   const seen = []
   const tools = createBusinessTools(service, { fetchImpl: async (address, request) => {
@@ -37,6 +37,9 @@ test('QWeather resolves the date in the user timezone and preserves attribution 
   const result = await tools.execute('get_weather', { city: '北京', date: '明天' }, context())
   assert.equal(result.status, 'ok')
   assert.equal(result.data.date, '2026-11-29')
+  assert.equal(result.data.timezone, 'Asia/Shanghai')
+  assert.equal(result.data.forecastStartAt, '2026-11-29T07:00:00+08:00')
+  assert.ok(result.data.fetchedAt)
   assert.equal(result.data.low.value, 0)
   assert.equal(result.sources[0].title, 'QWeather')
   assert.equal(seen[0].request.headers['X-QW-Api-Key'], 'weather-fixture')
@@ -45,6 +48,51 @@ test('QWeather resolves the date in the user timezone and preserves attribution 
   const invalid = await tools.execute('get_weather', { city: '北京', date: '2026-02-30' }, context())
   assert.equal(invalid.errorCode, 'WEATHER_DATE_INVALID')
   assert.equal(seen.length, 2)
+})
+
+test('QWeather anchors tomorrow before a queue crosses local midnight and honors the requested date basis', async () => {
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async address => {
+    const url = new URL(address)
+    const beijing = url.searchParams.get('location') === '北京'
+    if (url.pathname.startsWith('/geo/')) return Response.json({ code: '200', location: [beijing
+      ? { id: '101010100', name: '北京', country: '中国', tz: 'Asia/Shanghai', lat: 39.9, lon: 116.4 }
+      : { id: '2643743', name: '伦敦', country: '英国', tz: 'Europe/London', lat: 51.5, lon: -0.12 }] })
+    const london = url.pathname.includes('/51.5/')
+    return Response.json({ metadata: { attributions: ['https://www.qweather.com/'] }, days: [1, 2].map(day => ({
+      forecastStartTime: `2027-01-0${day}T07:00:00${london ? 'Z' : '+08:00'}`,
+      temperatureMin: { value: 1, unit: '°C' }, temperatureMax: { value: 9, unit: '°C' },
+      daytime: { condition: { text: '晴' } }, nighttime: { condition: { text: '阴' } },
+    })) })
+  } })
+  const queued = { ...context(), requestReceivedAt: Date.parse('2026-12-31T16:30:00Z'), now: new Date('2027-01-01T00:02:00Z') }
+  const bj = await tools.execute('get_weather', { city: '北京', date: 'tomorrow', kind: 'forecast' }, queued)
+  const london = await tools.execute('get_weather', { city: '伦敦', date: 'tomorrow', kind: 'forecast' }, { ...queued, timeZone: null })
+  assert.equal(bj.data.date, '2027-01-02')
+  assert.equal(london.data.date, '2027-01-01')
+  const byUser = await tools.execute('get_weather', { city: '伦敦', date: '2027-01-03', kind: 'forecast' },
+    { ...queued, originalTask: '按我的时区查伦敦明天天气' })
+  assert.equal(byUser.data.date, '2027-01-02')
+  assert.equal(byUser.data.dateTimeZone, 'Asia/Shanghai')
+})
+
+test('current time samples at every invocation and identifies a UTC fallback or explicit query zone', async () => {
+  let now = new Date('2026-12-31T15:45:00Z')
+  const tools = createBusinessTools(serviceConfig(), { clock: { now: () => now }, fetchImpl() { assert.fail('time is local') } })
+  const { now: _, ...ctx } = context()
+  const a = await tools.execute('get_current_datetime', {}, ctx)
+  now = new Date('2026-12-31T16:15:00Z')
+  const b = await tools.execute('get_current_datetime', {}, { ...ctx, requestReceivedAt: a.data.sampled_at })
+  const london = await tools.execute('get_current_datetime', {}, { ...ctx, originalTask: '现在伦敦几点？' })
+  const utc = await tools.execute('get_current_datetime', {}, { ...ctx, timeZone: null })
+  assert.equal(a.data.local_date, '2026-12-31')
+  assert.equal(b.data.local_date, '2027-01-01')
+  assert.equal(b.data.weekday, 'Friday')
+  assert.equal(b.data.request_received_at_utc, a.data.sampled_at)
+  assert.equal(london.data.timezone, 'Europe/London')
+  assert.equal(utc.data.timezone_source, 'utc_fallback')
+  assert.equal((await tools.execute('get_current_datetime', { timezone: 'Mars/Olympus' }, ctx)).errorCode, 'TIMEZONE_INVALID')
+  assert.equal((await tools.execute('get_current_datetime', { timezone: 'America/New_York' },
+    { ...ctx, originalTask: '查当前本地时间' })).errorCode, 'TIMEZONE_UNCONFIRMED')
 })
 
 function cueFixture(request, revisionKb = kbId, found = true) {
@@ -112,7 +160,7 @@ test('Tavily sends an independent public query and blocks private, ungrounded an
   const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (address, init) => {
     sent.push({ address, args: JSON.parse(init.body) })
     return Response.json({ results: [
-      { title: 'Public source', url: 'https://example.com/news', content: 'Source excerpt', published_date: '2026-11-28' },
+      { title: 'Public source', url: 'https://example.com/news', content: 'Source excerpt', published_date: '2026-11-28T00:00:00Z' },
       { title: 'Invalid source', url: 'javascript:alert(0)', content: 'Invalid' },
     ] })
   } })
@@ -156,6 +204,7 @@ test('today news uses a shared verbatim topic and excludes stale, undated and fu
   const result = await tools.execute('web_search', args, scoped)
   assert.equal(result.status, 'ok')
   assert.deepEqual(result.sources.map(source => source.title), ['当天的新闻', '只标注刊发日'])
+  assert.equal(result.sources[1].publishedAt, '2026-12-04')
   assert.deepEqual(requests[0], {
     query: '科技新闻', topic: 'news', search_depth: 'basic', max_results: 3,
     start_date: '2026-12-03', end_date: '2026-12-05',
@@ -191,9 +240,28 @@ test('latest news defaults to dated recent results and archive searches retain b
     const result = await tools.execute('web_search', { query }, { ...context(), publicSearch: true, originalTask: query })
     assert.equal(result.status, 'not_found')
   }
-  assert.deepEqual(requests.map(request => [request.topic, request.time_range, request.filter_by_published_date]), [
-    ['news', 'day', true], ['news', 'day', true], ['news', 'week', true], [undefined, undefined, undefined],
+  assert.deepEqual(requests.map(request => [request.topic, request.start_date, request.filter_by_published_date]), [
+    ['news', '2026-11-26', true], ['news', '2026-11-26', true], ['news', '2026-11-22', true], [undefined, undefined, undefined],
   ])
+})
+
+test('Tavily distinguishes rolling hours and local calendar days and rejects imprecise boundary dates', async () => {
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async () => Response.json({ results: [
+    { title: '日期不足', published_date: '2026-03-29' },
+    { title: '小时范围内', published_date: '2026-03-29T12:01:00+01:00' },
+    { title: '仅在自然日内', published_date: '2026-03-28T16:00:00Z' },
+    { title: '缺少时区', published_date: '2026-03-29T12:00:00' },
+  ].map((item, i) => ({ ...item, url: `https://example.com/news-${i}`, content: '核对发布时间' })) }) })
+  const ctx = { ...context(), timeZone: 'Europe/London', publicSearch: true, now: new Date('2026-03-30T11:00:00Z') }
+  const search = (text, extra = {}) => tools.execute('web_search', { query: '科技新闻' }, { ...ctx, originalTask: text, ...extra })
+  const hours = await search('过去24小时的科技新闻')
+  const days = await search('最近三个自然日的科技新闻')
+  assert.deepEqual(hours.sources.map(source => source.title), ['小时范围内'])
+  assert.deepEqual(days.sources.map(source => source.title), ['日期不足', '小时范围内', '仅在自然日内'])
+  assert.equal(days.data.publicationRange.start, '2026-03-28T00:00:00.000Z')
+  assert.equal(days.data.publicationRange.end, '2026-03-30T23:00:00.000Z')
+  assert.equal((await search('今天的科技新闻', { timeZone: null })).errorCode, 'SEARCH_TIMEZONE_REQUIRED')
+  assert.equal((await search('2026-02-30的科技新闻')).errorCode, 'SEARCH_RANGE_INVALID')
 })
 
 test('tool timeout and upstream abort return bounded structured failures', async () => {

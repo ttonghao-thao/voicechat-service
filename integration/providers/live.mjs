@@ -3,13 +3,13 @@ import { openAiCompatibleProtocol } from 'qwen-audio-agent/realtime-provider'
 import { pcmActivity } from './audio.mjs'
 
 const playbackIdleMs = 300
-const stopIdleMs = 250
+const overlapEvidenceMs = 650
 export const sophonLiveMedia = Symbol('Sophon Live media')
 
 export function createLiveProtocol(rate, { emit } = {}) {
   let segment = null
   let silenceMs = 0
-  let discardUntilSilence = false
+  let hold = null
   let earlyText = ''
   const outputIds = new Set()
 
@@ -40,15 +40,26 @@ export function createLiveProtocol(rate, { emit } = {}) {
     ]
   }
 
+  function releaseHold() {
+    const { reason, discardedFrames } = hold
+    hold = null
+    return { type: 'sophon.playback.boundary', reason, discardedFrames, silenceMs }
+  }
+
   function output(delta) {
     const { voiced, nonZero, durationMs } = pcmActivity(delta, rate)
     if (!durationMs) return []
     // Sophon Live inserts zero PCM when the native playback queue is idle.
     // Energy is evidence for monitoring, independent of which samples we play.
     silenceMs = nonZero ? 0 : Math.min(playbackIdleMs, silenceMs + durationMs)
-    if (discardUntilSilence) {
-      if (silenceMs >= stopIdleMs) discardUntilSilence = false
+    if (hold) {
+      if (nonZero) hold.discardedFrames++
+      if (silenceMs >= playbackIdleMs && hold.hasNewInput) return [releaseHold()]
       return []
+    }
+    if (segment?.overlapAt !== undefined && silenceMs >= playbackIdleMs
+      && performance.now() - segment.overlapAt < overlapEvidenceMs) {
+      return finish('native_silence_after_overlap', 'cancelled')
     }
     if (silenceMs >= playbackIdleMs) return finish('pcm_idle')
     if (!segment && !nonZero) return []
@@ -66,7 +77,8 @@ export function createLiveProtocol(rate, { emit } = {}) {
     segment.frames++
     segment.pcmMs += durationMs
     if (nonZero && !voiced) segment.lowLevelMs += durationMs
-    events.push({ type: 'response.output_audio.delta', response_id: segment.id, delta, __sophonVoiced: voiced })
+    events.push({ type: 'response.output_audio.delta', response_id: segment.id, delta,
+      __sophonVoiced: voiced, __sophonPcmMs: durationMs })
     return events
   }
 
@@ -80,11 +92,21 @@ export function createLiveProtocol(rate, { emit } = {}) {
     responseCreate: () => null,
     responseCancel: () => null,
     conversationItemCreate: () => null,
-    interruptPlayback({ stop } = {}) {
+    observeOverlap() {
+      if (segment) segment.overlapAt = performance.now()
+    },
+    resumeAfterInput() {
+      if (!hold) return
+      hold.hasNewInput = true
+      if (silenceMs >= playbackIdleMs) emit?.(releaseHold())
+    },
+    outputIdle: () => !segment && (!hold || silenceMs >= playbackIdleMs),
+    interruptPlayback({ stop, reason = 'client_stop' } = {}) {
       if (!stop) return null
-      discardUntilSilence = silenceMs < stopIdleMs
+      silenceMs = 0
+      hold = { reason, hasNewInput: false, discardedFrames: 0 }
       earlyText = ''
-      for (const event of finish('client_stop', 'cancelled')) emit?.(event)
+      for (const event of finish(reason, 'cancelled')) emit?.(event)
       return null
     },
     normalizeIncoming(event) {
@@ -104,7 +126,7 @@ export function createLiveProtocol(rate, { emit } = {}) {
         case 'session.output_audio.delta':
           return repeated(event) ? null : output(event.delta)
         case 'session.output_transcript.delta': {
-          if (typeof event.delta !== 'string' || repeated(event) || discardUntilSilence) return null
+          if (typeof event.delta !== 'string' || repeated(event) || hold) return null
           if (!segment) {
             earlyText = (earlyText + event.delta).slice(-256)
             return null
@@ -113,6 +135,7 @@ export function createLiveProtocol(rate, { emit } = {}) {
           return { type: 'response.output_audio_transcript.delta', response_id: segment.id, delta: event.delta.slice(0, 256) }
         }
         case 'response.done':
+        case 'sophon.playback.boundary':
           return event // Local completion on an explicit playback stop.
         case 'session.closed':
           return finish('session_closed', 'cancelled')

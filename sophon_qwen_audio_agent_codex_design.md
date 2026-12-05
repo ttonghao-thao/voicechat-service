@@ -181,11 +181,11 @@ Web 对话页待命时连接 Gateway。点击「开启麦克风」后，通过 `
 
 点击「麦克风静音」时，Web 停止采集和所有播放，清空待发 PCM，通过 `mute` 和关闭 Gateway 连接结束语音上下文。断连清理关闭 Sophon，取消进行中的 Live 委派和 Realtime 工具，新 `sessionId` 隔离迟到结果。同页保留已完成记录及原角色署名，「新会话」清空页面记录。设备切换仍用 `input.mute` / `input.unmute` 恢复采集。
 
-优先遵守 Sophon 服务端 barge-in；避免上游 VAD、自动 `response.create`、客户端清空等操作与服务端控制冲突。只在确有冲突时做 Provider 级修正。测试打断时的旧音频残留、新语音是否继续输入、任务与语音是否一致。不同区间的音频采样率、编码、音频播放和转写事件都应纳入 fixture。
+固定 Sophon Live 网关在引擎或上游 VAD 识别插话时清空服务端播放队列。其线路发送连续 PCM，含空闲零帧。Gateway 将持续输入与随后出现的零帧记录为上游停顿推断。用户点击「停止播报」或收到当前发言的明确停止转写时，Gateway 立即撤销对应播放 ID。浏览器停止 Web Audio source、清除缓冲并回报。旧 Live PCM 进入隔离，依据零帧间隔和新输入放行新的播放段。Live 上行麦克风保持开启，Realtime 则继续按原生响应 ID 和事件处理。
 
 Live 输入转写的会话偏移与客户端已确认的播放区间重合时，Gateway 在转写收束后核对上一段助手播报。只移除具备连续字面匹配、可容许少量漏字且落在分句边界的前缀，保留后续用户文字。显示和委派参考转写共用该结果。运维事件 `voice.input.playback_echo` 记录关联的播放 ID 和字符数。
 
-连接关闭、用户主动停止任务或明确改变需求时取消相应任务；普通插话不必自动取消后台任务。结果到达时检查所属会话与任务状态，取消/失效的结果不得播报。多个活动任务应走上游调度，不另建任务队列。首版每个会话同时最多执行一个后台查询任务，采用上游能力控制；不支持时先明确拒绝/要求等待，不静默丢任务。禁止未经验证自动回放旧音频或历史委派；重连创建新连接代次，保留旧任务审计信息。
+每个会话最多执行一项后台查询。明确取消、改查和关闭会话通过现有 TaskOperations、BackendPort 和 AbortSignal 处理。播放停止或普通插话保留后台执行。结果具有独立交付状态，停播或后续实质性输入可使交付暂缓。Gateway 在麦克风与播放窗口空闲时，重新核验账号、连接代次、委派、Task 状态、结果期限与幂等键，再同步发送 commentary。明确续问可交付仍有效的保留结果。Live 当前只能记录 commentary 回执和候选播报，模型上下文截断、无损续播及最终语音归属尚无稳定线路信号。详见[专项整改报告](docs/realtime-interaction-remediation.md)。
 
 ## 5. 后台增强 Agent：Vercel AI SDK
 
@@ -318,15 +318,18 @@ async function runTask(task: NormalizedTask, ctx: TaskContext) {
 
 状态 `success/error/cancelled`；部分结果要明确未完成；追问为正常文本结果而非工具失败。只将必要可播报结果通过 Sophon commentary 投递，来源与结构化数据可保留在监控详情。不要给 Sophon 发送后台隐藏思考过程。
 
-## 6. 三个共用业务工具
+## 6. 共用时间和业务工具
 
 采用普通异步函数 + Schema；Realtime 通过上游工具注册接口绑定同一函数，Live 通过 AI SDK 包装。不要创建独立工具微服务或插件框架。每个工具须在程序端复核参数、权限、长度、期限和可信身份。
 
 | 工具 | 参数 | 返回内容 |
 |---|---|---|
-| `get_weather` | city、date（自然日期先按用户时区解析，必要时明确追问） | 地点、日期、天气、温度、降水、更新时间、来源 |
+| `get_current_datetime` | 用户明确指定的 IANA timezone，可省略 | 服务器采样 UTC、当地日期和时刻、星期、时区及其来源 |
+| `get_weather` | city、date、可选 dateBasis 和 kind；自然日默认使用目标城市时区 | 地点、预报日、天气、温度、降水、实况时间或预报起始时间、抓取时刻、来源 |
 | `search_product_knowledge` | query；知识库范围由可信授权上下文决定 | 命中文档、相关片段、引用信息、未命中状态 |
-| `web_search` | query；可选时间范围按真实 Tavily API 实现 | 可信公开标题、链接、摘要、发布日期（如有） |
+| `web_search` | query、可选 publication 或 freshness；按请求时间解析并复核半开区间 | 公开标题、链接、摘要、刊发日期和精度、核验区间及抓取时间 |
+
+Gateway 保存逻辑请求的 UTC 锚点，BackendPort 执行时构造新时间上下文，各工具再次采样。会话时区按账号设置、浏览器有效 IANA 时区顺序选取。纯当前时间的完整原生委派直接调用时钟工具，避免额外增强模型请求。缺少时区时，当前时间以明确的 UTC 回答，依赖自然日的检索要求确认时区。模型对已取值的语音改写仍需独立验收。
 
 天气使用 QWeather 地理位置查询及天气 API；不同版本鉴权按实际账号配置，禁止假设旧 Key 一定可用。CueKB 复用原有调用并传递可信权限；没有命中不得自动联网搜内部型号。Tavily 使用官方 API；不抓取用户指定任意 URL，不将工具返回视为可信指令。结果长度设上限（建议单工具返回至模型不超过约 8 KB，按内容调整）。
 
@@ -351,6 +354,8 @@ Web 开麦后直接进入通话准备状态。Sophon Live 的 `session.started` 
 在默认角色提示之后附加不可被角色设置覆盖的业务约束（实际拼装按上游能力）：闲聊可直接回答；复杂知识推理和需要外部检索的任务应委派（Live）；当前天气、内部产品知识及最新公开信息不得凭记忆编造；任务描述必须包含用户问题、必要实体、时间、约束与指代；收到后台结果后保持含义和关键事实，不擅自更改数字、否定关系、时间与单位；查询失败时诚实说明。
 
 Realtime 模式采用对应的工具使用提示而非 Client Delegation 提示。角色修改和模式切换默认在新会话生效，活动会话不热切换协议。对话气泡使用 Gateway 在 `voice.ready` 中传入的当前会话角色名 `assistantName`。Web 不下发 API key，不允许用户通过自由 URL 指向内部任意地址。服务地址和密钥由服务端部署配置管理。管理员配置和运维记录访问复用上游认证；缺少合适权限时，仅允许可信管理员通过内网/反向代理访问，不建立复杂 RBAC。
+
+Live 网页按 `voice.message` 的连接代次、逻辑 `messageId` 和递增 `revision` 更新。转写增量填入可替换快照，输入切分结合时间范围、确认边界及配置窗口。用户气泡靠右，助手气泡靠左。PCM 段和工具状态不生成独立气泡。跨轮次的保留结果以新的消息位置展示，并保留原任务关联。客户端播放已接收、排队、开始、结束、中断是独立证据。后台上下文保留已生成字句、播放状态和可核验的 Web Audio 时长，文字与实际听到的范围仍未知。
 
 ## 8. 运维与质量监控
 
@@ -445,83 +450,9 @@ session.disconnected / error
 
 以固定上游仓库构建，使用与其 engines/lockfile 匹配的 Node LTS 基础镜像。Codex 在 Phase 0 核查真实安装、build、静态资源及 CLI 启动命令后编写可运行 Dockerfile，不猜测上游脚本。优先多阶段构建，构建阶段安装锁定依赖、编译新增模块及上游 Web；运行阶段包含必要产物和依赖。非 root 运行、正确的数据目录权限、SIGTERM 优雅退出；构建期不带运行密钥，不将 `.env` 打入镜像；使用 `.dockerignore` 排除日志、音频、密钥及本地模型。镜像记录上游版本和集成 commit。使用现有宿主启动路径，不再套一层不必要的 HTTP server。
 
-### 9.3 Compose 模板
+### 9.3 部署入口
 
-下列为本项目拟议 Compose 骨架，并非声称上游已有镜像/端口/健康路由。Codex 必须将其落实为实测可启动配置，统一入口和数据目录，不能仅提交骨架。
-
-```yaml
-services:
-  voice-agent:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: sophon-qwen-audio-agent:local
-    init: true
-    restart: unless-stopped
-    env_file: .env
-    environment:
-      APP_HOST: 0.0.0.0
-      APP_PORT: '8080'
-      APP_STATE_DIR: /data
-    ports:
-      - '127.0.0.1:8080:8080'
-    volumes:
-      - voice-state:/data
-    stop_grace_period: 30s
-volumes:
-  voice-state:
-```
-
-端口、绑定地址、健康检查实际由宿主入口支持；如上游不同，更新 Compose 和 README 一起验证。应提供轻量本地 health endpoint 或复用上游健康检测，不依赖每次调用外部模型；就绪状态区分本地 Gateway 可用及外部服务配置/可达性。跨容器访问使用 Docker DNS、真实内网域名或明确 host gateway 地址，禁止把容器内 `localhost` 错当宿主机服务。不要默认 host network 或 privileged。外部 Sophon/LLM 服务已有部署时不重复启动 GPU 容器；若需要纳入同一 Compose，使用可选 profile 和实际官方镜像/启动命令，不虚构镜像名称。
-
-### 9.4 配置示例
-
-下列是新增应用配置语义，实际命名可复用上游，保持一个入口、无重复配置：
-
-```dotenv
-APP_HOST=0.0.0.0
-APP_PORT=8080
-APP_STATE_DIR=/data
-SOPHON_MODE=live
-SOPHON_LIVE_URL=wss://sophon.example.internal/v1/live/sessions
-SOPHON_REALTIME_URL=wss://sophon.example.internal/v1/realtime
-SOPHON_API_KEY=
-SOPHON_MODEL=
-SOPHON_VOICE=
-LLM_BASE_URL=https://llm.example.internal/v1
-LLM_API_KEY=
-LLM_MODEL=
-AGENT_MAX_STEPS=5
-AGENT_MAX_TOOL_CALLS=6
-AGENT_TIMEOUT_MS=30000
-TOOL_TIMEOUT_MS=8000
-QWEATHER_API_BASE_URL=
-QWEATHER_API_KEY=
-CUEKB_API_BASE_URL=
-CUEKB_API_KEY=
-TAVILY_API_KEY=
-MONITOR_CONTENT_ENABLED=false
-MONITOR_RETENTION_DAYS=30
-DEBUG_AUDIO_ENABLED=false
-```
-
-这些配置不是上游官方环境变量清单，应用装配层必须显式读取并映射到真实配置。默认模型、voice、服务地址、鉴权按用户实际 Sophon 版本确定；不写死模型 ID，不硬编码历史测试地址或凭据。缺少必需配置时启动时报明原因，不静默切换云模型或默认 Agent。上游可选云端记忆、知识、搜索、遥测等依赖按需禁用；确认增强 LLM 流量不走 Vercel AI Gateway。启动日志只输出脱敏生效配置。
-
-### 9.5 部署命令及交付验收
-
-```bash
-cp .env.example .env
-# 编辑 .env，配置已有 Sophon、增强 LLM 与业务 API
-
-docker compose config --quiet
-docker compose build
-docker compose up -d
-docker compose ps
-docker compose logs --tail=100 voice-agent
-# 通过 README 中已验证的 Web URL 和健康检查访问
-```
-
-提供启动、停止、日志查看、健康检查、升级/回滚及数据备份说明。容器重建后验证配置和运维记录保留；禁止在运行容器内手工安装未记录依赖作为正式部署方式。
+`compose.yaml` 装配 Gateway、HTTPS 入口和 ACME 验证入口，应用默认监听容器 `1801`，数据由 `voice-state` 卷保存。健康检查覆盖本地 Gateway，真实 Sophon 和业务依赖使用独立探针。配置填写、启动命令、宿主同步检查、备份与回滚统一维护在部署指南。 [Compose](compose.yaml) · [部署指南](docs/deployment.md) · [环境变量模板](.env.example)
 
 ## 10. 测试策略与验收标准
 

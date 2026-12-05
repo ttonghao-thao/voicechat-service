@@ -1685,3 +1685,510 @@ index bb3126c..16137a9 100644
 +    }
    }
  }
+diff --git a/server/src/conversation/conversation-sync.mjs b/server/src/conversation/conversation-sync.mjs
+index 2ca1d5a..512acac 100644
+--- a/server/src/conversation/conversation-sync.mjs
++++ b/server/src/conversation/conversation-sync.mjs
+@@ -134,4 +134,6 @@ export class ConversationSync {
+     createdAt = null,
+     historyPosition = null,
++    voiceStatus,
++    followupOf,
+     final = true,
+   }, { notify = true } = {}) {
+@@ -154,4 +156,6 @@ export class ConversationSync {
+         taskIds: [...new Set((taskIds || []).filter(Boolean))],
+         inputs: (inputs || []).map(input => ({ ...input })),
++        ...(voiceStatus ? { voiceStatus } : {}),
++        ...(followupOf ? { followupOf } : {}),
+       })
+       if (citations?.length) {
+@@ -175,4 +179,6 @@ export class ConversationSync {
+       taskIds: [...new Set((taskIds || []).filter(Boolean))],
+       inputs: (inputs || []).map(input => ({ ...input })),
++      ...(voiceStatus ? { voiceStatus } : {}),
++      ...(followupOf ? { followupOf } : {}),
+       ...(citations?.length
+         ? { citations: citations.map(citation => ({ ...citation })) }
+diff --git a/server/src/voice/realtime-presentation-runtime.mjs b/server/src/voice/realtime-presentation-runtime.mjs
+index 6b334f4..6f0af2c 100644
+--- a/server/src/voice/realtime-presentation-runtime.mjs
++++ b/server/src/voice/realtime-presentation-runtime.mjs
+@@ -287,4 +287,5 @@ export class RealtimePresentationRuntime {
+       responseId: id,
+       turnId: responseTurnId,
++      ...this.#playbackGeneration(id),
+     })
+   }
+@@ -294,4 +295,10 @@ export class RealtimePresentationRuntime {
+   }
+
++  #playbackGeneration(id) {
++    const frontend = this.getFrontend()
++    return frontend?.provider?.key === 'sophon-live' && id?.startsWith('sophon_')
++      ? { connectionGeneration: frontend.connectionId } : {}
++  }
++
+   #audioTranscriptDelta(event) {
+     const id = realtimeResponseId(event)
+@@ -395,4 +402,5 @@ export class RealtimePresentationRuntime {
+         responseId: id,
+         turnId: responseTurnId,
++        ...this.#playbackGeneration(id),
+       })
+       if ((!context?.hasAudio || !awaitsPlayback) && !toolFollowUpPending) {
+@@ -528,5 +536,6 @@ export class RealtimePresentationRuntime {
+       && containsReservedProtocolEnvelope(content),
+     )
+-    if (final && !invalidModelProtocol) {
++    const liveSegment = this.getFrontend()?.provider?.key === 'sophon-live' && id.startsWith('sophon_')
++    if (final && !invalidModelProtocol && !liveSegment) {
+       this.conversationSync.record({
+         ownerId: this.ownerId,
+@@ -549,4 +558,5 @@ export class RealtimePresentationRuntime {
+       content: content || '',
+       responseId: id,
++      ...(liveSegment ? { logicalMessage: true } : {}),
+       ...(citations.length ? { citations } : {}),
+       ...this.publicContext(context),
+diff --git a/server/src/voice/realtime-session-runtime.mjs b/server/src/voice/realtime-session-runtime.mjs
+index 170d98d..9ad1d6b 100644
+--- a/server/src/voice/realtime-session-runtime.mjs
++++ b/server/src/voice/realtime-session-runtime.mjs
+@@ -156,4 +156,10 @@ export function createRealtimeSessionRuntime({
+     isActive: () => voiceAccess.isActive(),
+     getFrontend: () => realtimeSession?.frontend,
++    recordMessage: message => conversationSync.record({
++      ownerId, sessionId, id: message.messageId, role: message.role, content: message.content,
++      turnId: message.turnId, taskId: message.taskId, createdAt: message.createdAt,
++      source: message.role === 'user' ? 'voice-user' : 'realtime-direct',
++      voiceStatus: message.status, followupOf: message.followupOf,
++    }),
+   })
+   let visualInput
+@@ -281,4 +287,5 @@ export function createRealtimeSessionRuntime({
+         providerLabel: createdFrontend.provider.label,
+         assistantName: voiceExtension?.assistantName?.(),
++        connectionGeneration: voiceExtension?.messageGeneration?.(),
+         ...(createdFrontend.capabilities?.interruptionPlaysOut ? { interruptionPlaysOut: true } : {}),
+         ...(createdFrontend.capabilities?.pacedOutputAudio ? { pacedOutputAudio: true } : {}),
+@@ -1223,4 +1230,5 @@ export function createRealtimeSessionRuntime({
+     } else if (event.type === GatewayClientEvent.INTERRUPT) {
+       sleepController.recordActivity()
++      if (voiceExtension?.onInterrupt?.()) return
+       turns.advanceBoundary()
+       announcementWindow.interrupt()
+@@ -1231,4 +1239,9 @@ export function createRealtimeSessionRuntime({
+         emit({ type: GatewayServerEvent.PLAYBACK_CLEAR, reason: 'user_interruption' })
+       }
++    } else if ([GatewayClientEvent.PLAYBACK_RECEIVED, GatewayClientEvent.PLAYBACK_QUEUED].includes(event.type)) {
++      const id = String(event.responseId || '')
++      if (outputEnabled && voiceAccess.isActive() && presentationRuntime.has(id)) {
++        voiceExtension?.onPlayback?.(id, event.type === GatewayClientEvent.PLAYBACK_RECEIVED ? 'received' : 'queued', event)
++      }
+     } else if (event.type === GatewayClientEvent.PLAYBACK_STARTED) {
+       const id = String(event.responseId || '')
+@@ -1244,5 +1257,5 @@ export function createRealtimeSessionRuntime({
+           origin: playbackContext?.origin || 'model',
+         })
+-        voiceExtension?.onPlayback?.(id, 'started')
++        if (voiceExtension?.onPlayback?.(id, 'started', event) === false) return
+         presentationRuntime.startPlayback(id)
+       }
+@@ -1256,19 +1269,19 @@ export function createRealtimeSessionRuntime({
+       connectionLogger.info('realtime.playback.ended', { responseId: id, accepted })
+       if (accepted) {
+-        voiceExtension?.onPlayback?.(id, 'completed')
++        if (voiceExtension?.onPlayback?.(id, 'completed', event) === false) return
+         presentationRuntime.finishPlayback(id)
+       }
+     } else if (event.type === GatewayClientEvent.PLAYBACK_CANCELLED) {
+       const id = String(event.responseId || '')
+-      const accepted = acceptsPlaybackReceipt({
++      let accepted = acceptsPlaybackReceipt({
+         outputEnabled,
+         active: voiceAccess.isActive(),
+-        responseKnown: presentationRuntime.has(id),
++        responseKnown: presentationRuntime.has(id) || voiceExtension?.ownsPlayback?.(id),
+       })
++      if (accepted && voiceExtension?.onPlayback?.(id, 'interrupted', event) === false) accepted = false
+       connectionLogger.info('realtime.playback.cancelled', {
+         responseId: id, accepted, reason: String(event.reason || ''),
+       })
+       if (accepted) {
+-        voiceExtension?.onPlayback?.(id, 'interrupted')
+         presentationRuntime.cancelPlayback(id, {
+           reason: String(event.reason || ''),
+diff --git a/shared/protocol/realtime-events.mjs b/shared/protocol/realtime-events.mjs
+index 2ecd4e1..2d7c0ba 100644
+--- a/shared/protocol/realtime-events.mjs
++++ b/shared/protocol/realtime-events.mjs
+@@ -13,4 +13,6 @@ export const GatewayClientEvent = Object.freeze({
+   SLEEP: 'sleep',
+   WAKE: 'wake',
++  PLAYBACK_RECEIVED: 'playback.received',
++  PLAYBACK_QUEUED: 'playback.queued',
+   PLAYBACK_STARTED: 'playback.started',
+   PLAYBACK_ENDED: 'playback.ended',
+diff --git a/web/src/App.jsx b/web/src/App.jsx
+index 2bd1410..6666cb9 100644
+--- a/web/src/App.jsx
++++ b/web/src/App.jsx
+@@ -14,4 +14,5 @@ import {
+   upsertAssistantTranscript,
+   upsertUserTranscript,
++  upsertVoiceSnapshot,
+ } from './message-order.js'
+ import MessageContent from './MessageContent.jsx'
+@@ -284,4 +285,5 @@ export default function App() {
+   const gatewayCommandsRef = useRef(null)
+   const sessionIdRef = useRef(sessionId)
++  const liveGeneration = useRef(null)
+   sessionIdRef.current = sessionId
+   const spriteAnimationCue = spriteAnimationCues[0] || null
+@@ -522,4 +524,11 @@ export default function App() {
+   const onRealtimeEvent = useCallback(event => {
+     if (explicitWebSession && sessionIdRef.current !== sessionId) return
++    if (event.type === 'voice.ready') liveGeneration.current = event.connectionGeneration || null
++    if (event.type === 'voice.message') {
++      const generation = liveGeneration.current
++      setMessages(items => upsertVoiceSnapshot(items, event, sessionId, generation))
++      return
++    }
++    if (event.type.startsWith('transcript.') && (event.logicalMessage || event.messageId)) return
+     if (event.type === 'voice.ready' && typeof event.assistantName === 'string') {
+       setAssistantName(event.assistantName)
+@@ -536,4 +545,5 @@ export default function App() {
+     }
+     if (event.type === 'gateway.disconnected') {
++      liveGeneration.current = null
+       if (explicitWebSession && event.terminal) {
+         stopDisplacedWebVoice()
+@@ -1148,4 +1158,5 @@ export default function App() {
+     const next = crypto.randomUUID()
+     sessionIdRef.current = next
++    liveGeneration.current = null
+     localStorage.setItem('qwen-audio-agent.session', next)
+     setSession({ id: next, restored: false })
+@@ -1270,6 +1281,7 @@ export default function App() {
+   }
+
++  const canStopPlayback = voice.livePlaying || voice.state === 'speaking'
+   const handleVoiceOrbClick = () => {
+-    if (voice.state === 'speaking') {
++    if (canStopPlayback) {
+       voice.interrupt()
+       return
+@@ -1473,4 +1485,6 @@ export default function App() {
+     key={message.id}
+     className={`${message.role}${message.companion ? ' companion' : ''}`}
++    data-message-id={message.id}
++    data-message-status={message.voiceStatus}
+   >
+     <label>{message.role === 'user'
+@@ -1483,5 +1497,5 @@ export default function App() {
+       citations={message.citations}
+     />
+-    {message.interrupted && <small className="interrupted">{t('已打断')}</small>}
++    {message.interrupted && <small className="interrupted">{t(message.voiceStatus ? '已打断，文字可能未全部播出' : '已打断')}</small>}
+   </article>
+
+@@ -1576,5 +1590,6 @@ export default function App() {
+           className={`orb ${orbVisualState}`}
+           onClick={handleVoiceOrbClick}
+-          aria-label={t('语音交互')}
++          aria-label={t(canStopPlayback ? '停止播报' : '语音交互')}
++          title={canStopPlayback ? t('停止播报') : undefined}
+         >
+           <span />
+diff --git a/web/src/i18n.js b/web/src/i18n.js
+index 4b8102b..27462d5 100644
+--- a/web/src/i18n.js
++++ b/web/src/i18n.js
+@@ -79,4 +79,6 @@ const translations = {
+   '你': 'You',
+   '已打断': 'Interrupted',
++  '已打断，文字可能未全部播出': 'Interrupted before all text could be heard',
++  '停止播报': 'Stop playback',
+   '来源': 'Sources',
+   '打开 {label}': 'Open {label}',
+diff --git a/web/src/message-order.js b/web/src/message-order.js
+index 5a11623..c78a4a4 100644
+--- a/web/src/message-order.js
++++ b/web/src/message-order.js
+@@ -4,4 +4,6 @@ import {
+ } from '../../shared/conversation-history.mjs'
+
++const terminalVoiceStatus = new Set(['completed', 'interrupted', 'failed'])
++
+ export function normalizeTranscript(content) {
+   return String(content || '').replace(/\s+/g, ' ').trim()
+@@ -57,4 +59,12 @@ export function insertByTurn(items, message) {
+ export function mergeConversationHistory(items, history = []) {
+   const currentIds = new Set(items.map(message => message.id))
++  const authoritative = new Map(history.filter(message => terminalVoiceStatus.has(message.voiceStatus)).map(message => [message.id, message]))
++  const reconciled = items.map(message => {
++    const final = authoritative.get(message.id)
++    if (!final || !message.voiceStatus || terminalVoiceStatus.has(message.voiceStatus)
++      || final.role !== message.role || final.turnId !== message.turnId || !String(final.content || '').trim()) return message
++    return { ...message, content: final.content, voiceStatus: final.voiceStatus, live: false, final: true,
++      interrupted: final.voiceStatus === 'interrupted' }
++  })
+   const restored = history.flatMap(message => {
+     const restoredId = String(message.id || message.messageId || '')
+@@ -79,4 +89,6 @@ export function mergeConversationHistory(items, history = []) {
+       createdAt: Number(message.createdAt) || 0,
+       voice: message.source === 'voice-user',
++      ...(message.voiceStatus ? { voiceStatus: message.voiceStatus, interrupted: message.voiceStatus === 'interrupted' } : {}),
++      ...(message.followupOf ? { followupOf: message.followupOf } : {}),
+       final: true,
+       live: false,
+@@ -84,9 +96,34 @@ export function mergeConversationHistory(items, history = []) {
+   })
+   return recentConversationMessages(
+-    [...restored, ...items],
++    [...restored, ...reconciled],
+     RECENT_CONVERSATION_MESSAGE_LIMIT,
+   )
+ }
+
++export function upsertVoiceSnapshot(items, event, sessionId, connectionGeneration) {
++  if (!connectionGeneration || event.sessionId !== sessionId || event.connectionGeneration !== connectionGeneration
++    || !event.messageId || !event.turnId || !['user', 'assistant'].includes(event.role)
++    || !Number.isSafeInteger(event.revision) || event.revision < 1 || typeof event.content !== 'string' || !event.content.trim()) return items
++  const index = items.findIndex(item => item.id === event.messageId)
++  const existing = items[index]
++  if (existing && (existing.role !== event.role || existing.turnId !== event.turnId
++    || existing.revision >= event.revision || terminalVoiceStatus.has(existing.voiceStatus))) return items
++  const message = {
++    id: event.messageId, role: event.role, content: event.content, turnId: event.turnId,
++    taskId: event.taskId, followupOf: event.followupOf, createdAt: event.createdAt,
++    revision: event.revision, connectionGeneration, voice: true, voiceStatus: event.status,
++    live: Boolean(event.pending), interrupted: event.status === 'interrupted', final: terminalVoiceStatus.has(event.status),
++  }
++  if (existing) {
++    const next = [...items]
++    next[index] = message
++    return next
++  }
++  const next = [...items]
++  const later = next.findIndex(item => item.createdAt && item.createdAt > message.createdAt)
++  next.splice(later < 0 ? next.length : later, 0, message)
++  return recentConversationMessages(next)
++}
++
+ export function upsertUserTranscript(items, {
+   id,
+@@ -213,5 +250,5 @@ export function buildConversationTurns(messages, tasks) {
+   messages.forEach(message => {
+     const resolvedTurnId = message.turnId || ''
+-    const standalone = !resolvedTurnId
++    const standalone = !resolvedTurnId || Boolean(message.followupOf)
+     const id = standalone ? `message:${message.id}` : resolvedTurnId
+     const turn = standalone
+diff --git a/web/src/realtime/useRealtimeVoice.js b/web/src/realtime/useRealtimeVoice.js
+index da14458..af16194 100644
+--- a/web/src/realtime/useRealtimeVoice.js
++++ b/web/src/realtime/useRealtimeVoice.js
+@@ -257,4 +257,5 @@ export default function useRealtimeVoice({
+   const [inputReady, setInputReady] = useState(false)
+   const [streamingConnection, setStreamingConnection] = useState(null)
++  const [livePlaying, setLivePlaying] = useState(false)
+   const [imageBufferAvailable, setImageBufferAvailable] = useState(false)
+   const additionalCapabilitiesSignature = JSON.stringify(additionalCapabilities)
+@@ -302,4 +303,5 @@ export default function useRealtimeVoice({
+   const outputMutedRef = useRef(outputMuted)
+   const mutedPlaybackResponses = useRef(new Set())
++  const livePlaybackScope = useRef({ generation: null, retired: new Set(), received: new Set(), queued: new Set(), playing: new Set() })
+   const manualInputPendingRef = useRef(false)
+   const manualInputTurnRef = useRef('')
+@@ -311,4 +313,5 @@ export default function useRealtimeVoice({
+     endTimers: new Map(),
+     responseEnds: new Map(),
++    responseSpans: new Map(),
+     startedResponses: new Set(),
+     sourceCounts: new Map(),
+@@ -415,15 +418,31 @@ export default function useRealtimeVoice({
+   }, [holdManualInputGuard, sendSocketEvent])
+
+-  const sendPlaybackEvent = useCallback((type, responseId, reason = '') => {
++  const sendPlaybackEvent = useCallback((type, responseId, reason = '', details = {}) => {
+     if (responseId) {
++      const scope = livePlaybackScope.current
++      if (scope.generation && type === GatewayClientEvent.PLAYBACK_STARTED) scope.playing.add(responseId)
++      if (scope.generation && [GatewayClientEvent.PLAYBACK_ENDED, GatewayClientEvent.PLAYBACK_CANCELLED].includes(type)) {
++        scope.playing.delete(responseId)
++      }
++      if (scope.generation) setLivePlaying(scope.playing.size > 0)
+       sendSocketEvent({
+         type,
+         responseId,
+         ...(reason ? { reason } : {}),
++        ...(livePlaybackScope.current.generation ? { connectionGeneration: livePlaybackScope.current.generation } : {}),
++        ...details,
+       })
+     }
+   }, [sendSocketEvent])
+
+-  const stopPlayback = useCallback((reason = '') => {
++  const renderedPcmMs = (playback, id) => {
++    const spans = playback.responseSpans.get(id)
++    const cursor = audioRef.current?.currentTime
++    if (!spans?.length || !Number.isFinite(cursor)) return undefined
++    return Math.round(spans.reduce((total, { start, end }) => total + Math.max(0, Math.min(end, cursor) - start), 0) * 1000)
++  }
++
++  const stopPlayback = useCallback((reason = '', interruption) => {
++    const confirmedAt = interruption ? performance.now() : null
+     const playback = playbackRef.current
+     const activeResponseIds = new Set([
+@@ -434,4 +453,16 @@ export default function useRealtimeVoice({
+       ...(playback.queue?.responseIds?.() || []),
+     ])
++    const scope = livePlaybackScope.current
++    if (scope.generation) {
++      for (const id of interruption?.responseIds || []) activeResponseIds.add(id)
++      // A delayed clear for a response that has already been retired must
++      // never stop a later response in the same socket session.
++      if (interruption?.responseIds?.length && interruption.responseIds.every(id => scope.retired.has(id))) return new Set()
++      for (const id of activeResponseIds) {
++        scope.retired.add(id)
++        mutedPlaybackResponses.current.delete(id)
++      }
++      while (scope.retired.size > 256) scope.retired.delete(scope.retired.values().next().value)
++    }
+     for (const timer of playback.startTimers.values()) {
+       clearTimeout(timer)
+@@ -440,7 +471,5 @@ export default function useRealtimeVoice({
+       clearTimeout(timer)
+     }
+-    for (const responseId of activeResponseIds) {
+-      sendPlaybackEvent(GatewayClientEvent.PLAYBACK_CANCELLED, responseId, reason)
+-    }
++    const rendered = new Map([...activeResponseIds].map(id => [id, renderedPcmMs(playback, id)]))
+     playbackRef.current.sources.forEach(source => {
+       try {
+@@ -457,4 +486,5 @@ export default function useRealtimeVoice({
+       endTimers: new Map(),
+       responseEnds: new Map(),
++      responseSpans: new Map(),
+       startedResponses: new Set(),
+       sourceCounts: new Map(),
+@@ -463,4 +493,9 @@ export default function useRealtimeVoice({
+       queue: null,
+     }
++    const stopMs = confirmedAt === null ? undefined : performance.now() - confirmedAt
++    for (const responseId of activeResponseIds) {
++      sendPlaybackEvent(GatewayClientEvent.PLAYBACK_CANCELLED, responseId, reason,
++        { renderedPcmMs: rendered.get(responseId), ...(interruption?.interruptId ? { interruptId: interruption.interruptId, stopMs } : {}) })
++    }
+     return activeResponseIds
+   }, [sendPlaybackEvent])
+@@ -492,12 +527,20 @@ export default function useRealtimeVoice({
+       || (playback.sourceCounts.get(responseId) || 0) > 0
+     ) return
+-    sendPlaybackEvent(GatewayClientEvent.PLAYBACK_ENDED, responseId)
++    sendPlaybackEvent(GatewayClientEvent.PLAYBACK_ENDED, responseId, '', { renderedPcmMs: renderedPcmMs(playback, responseId) })
+     const endTimer = playback.endTimers.get(responseId)
+     if (endTimer !== undefined) clearTimeout(endTimer)
+     playback.endTimers.delete(responseId)
+     playback.responseEnds.delete(responseId)
++    playback.responseSpans.delete(responseId)
+     playback.startedResponses.delete(responseId)
+     playback.sourceCounts.delete(responseId)
+     playback.doneResponses.delete(responseId)
++    const scope = livePlaybackScope.current
++    scope.received.delete(responseId)
++    scope.queued.delete(responseId)
++    if (scope.generation) {
++      scope.retired.add(responseId)
++      if (scope.retired.size > 256) scope.retired.delete(scope.retired.values().next().value)
++    }
+   }, [sendPlaybackEvent])
+
+@@ -668,4 +711,11 @@ export default function useRealtimeVoice({
+     try {
+       source.start(start)
++      if (responseId && livePlaybackScope.current.generation) {
++        const spans = playback.responseSpans.get(responseId) || []
++        const last = spans.at(-1)
++        if (last && Math.abs(last.end - start) < 0.0001) last.end = playback.cursor
++        else spans.push({ start, end: playback.cursor })
++        playback.responseSpans.set(responseId, spans)
++      }
+     } catch (reason) {
+       playback.sources = playback.sources.filter(item => item !== source)
+@@ -703,5 +753,10 @@ export default function useRealtimeVoice({
+       timelineAheadSeconds: Math.max(0, playback.cursor - context.currentTime),
+     })
+-  }, [failPlayback, scheduleAudioItem])
++    const scope = livePlaybackScope.current
++    if (scope.generation && responseId && !scope.queued.has(responseId)) {
++      scope.queued.add(responseId)
++      sendPlaybackEvent(GatewayClientEvent.PLAYBACK_QUEUED, responseId)
++    }
++  }, [failPlayback, scheduleAudioItem, sendPlaybackEvent])
+
+   useEffect(() => {
+@@ -720,4 +775,15 @@ export default function useRealtimeVoice({
+     const handleEvent = event => {
+       if (socketRef.current !== client) return
++      if (event.type === GatewayServerEvent.VOICE_READY) {
++        const generation = event.connectionGeneration || null
++        if (generation !== livePlaybackScope.current.generation) {
++          stopPlayback('connection_changed')
++          livePlaybackScope.current = { generation, retired: new Set(), received: new Set(), queued: new Set(), playing: new Set() }
++        }
++      }
++      const scope = livePlaybackScope.current
++      if (event.connectionGeneration && event.connectionGeneration !== scope.generation) return
++      if ([GatewayServerEvent.AUDIO_DELTA, GatewayServerEvent.AUDIO_DONE].includes(event.type)
++        && scope.retired.has(event.responseId)) return
+       dispatchClientState(event)
+       if (event.type === GatewayServerEvent.VOICE_READY) environmentState.setReady(true)
+@@ -769,8 +835,14 @@ export default function useRealtimeVoice({
+       }
+       if (event.type === GatewayServerEvent.PLAYBACK_CLEAR) {
+-        stopPlayback(event.reason || '')
++        stopPlayback(event.reason || '', event.interruptId ? event : undefined)
+       }
+       if (event.type === GatewayServerEvent.AUDIO_DELTA) {
+-        if (outputMutedRef.current || !audioRef.current) {
++        if (scope.generation && event.responseId && !scope.received.has(event.responseId)) {
++          scope.received.add(event.responseId)
++          sendPlaybackEvent(GatewayClientEvent.PLAYBACK_RECEIVED, event.responseId)
++        }
++        if (scope.generation && (outputMutedRef.current || !audioRef.current)) {
++          // Muted output was received without entering the playback timeline.
++        } else if (outputMutedRef.current || !audioRef.current) {
+           consumeMutedAudio(event.responseId)
+         } else {
+@@ -779,5 +851,8 @@ export default function useRealtimeVoice({
+       }
+       if (event.type === GatewayServerEvent.AUDIO_DONE) {
+-        if (mutedPlaybackResponses.current.has(event.responseId)) {
++        if (scope.generation && (outputMutedRef.current || !audioRef.current)) {
++          scope.received.delete(event.responseId)
++          scope.queued.delete(event.responseId)
++        } else if (mutedPlaybackResponses.current.has(event.responseId)) {
+           finishMutedAudio(event.responseId)
+         } else {
+@@ -929,4 +1004,5 @@ export default function useRealtimeVoice({
+     explicitWebSession,
+     consumeMutedAudio,
++    sendPlaybackEvent,
+     finishMutedAudio,
+     inputOnlyMute,
+@@ -1215,5 +1291,5 @@ export default function useRealtimeVoice({
+   // A frontend whose model finishes the speech it already generated plays it out, then stops.
+   const interrupt = () => {
+-    if (!interruptionPlaysOutRef.current) stopPlayback('user_interruption')
++    if (!livePlaybackScope.current.generation && !interruptionPlaysOutRef.current) stopPlayback('user_interruption')
+     sendSocketEvent({ type: 'interrupt' })
+   }
+@@ -1301,4 +1377,5 @@ export default function useRealtimeVoice({
+   return {
+     state,
++    livePlaying,
+     visualState: visualVoiceState(state),
+     inputReady,

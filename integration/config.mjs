@@ -1,5 +1,7 @@
 import { resolve } from 'node:path'
 import { z } from 'zod'
+import { validTimeZone } from './time.mjs'
+export { validTimeZone } from './time.mjs'
 
 export const modes = ['live', 'realtime']
 export const providerKey = mode => `sophon-${mode}`
@@ -45,15 +47,6 @@ function readJson(env, name, schema, fallback) {
     return schema.parse(JSON.parse(value))
   } catch {
     throw new Error(`${name} has an invalid JSON value`)
-  }
-}
-
-export function validTimeZone(value) {
-  if (typeof value !== 'string' || !value.trim() || value.length > 80) return null
-  try {
-    return new Intl.DateTimeFormat('en', { timeZone: value.trim() }).resolvedOptions().timeZone
-  } catch {
-    return null
   }
 }
 
@@ -141,6 +134,10 @@ export function loadConfig(env = process.env) {
     gatewaySecret: secret,
     accessKeys: access,
     sophon: loadSophonConfig(env),
+    live: {
+      captionMergeMs: integer(env, 'SOPHON_LIVE_CAPTION_MERGE_MS', 800, 120, 1500),
+      deliveryTtlMs: integer(env, 'SOPHON_LIVE_RESULT_TTL_MS', 30000, 1000, 120000),
+    },
     agent: loadAgentConfig(env),
     tools,
     monitor: {

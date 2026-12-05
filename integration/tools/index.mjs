@@ -3,11 +3,19 @@ import { getWeather } from './weather.mjs'
 import { searchKnowledge } from './cuekb.mjs'
 import { searchWeb } from './tavily.mjs'
 import { ToolError } from './http.mjs'
+import { systemClock, timeContext } from '../time.mjs'
+import { getCurrentDateTime } from './datetime.mjs'
 
 export const toolDefinitions = {
+  get_current_datetime: {
+    description: '读取可信服务端时钟。当前日期、时间、星期必用。timezone 仅在用户指定时区时传合法 IANA 名称。',
+    schema: z.strictObject({ timezone: z.string().trim().min(1).max(80).optional() }),
+    invoke: getCurrentDateTime, service: 'clock',
+  },
   get_weather: {
-    description: '查询已确认的城市当前天气或指定日期的预报。缺少城市时向用户澄清。',
-    schema: z.strictObject({ city: z.string().trim().min(1).max(120), date: z.string().trim().min(1).max(32) }),
+    description: '查询已确认城市的天气，date 保留 today、tomorrow、day after tomorrow 或 YYYY-MM-DD。预报日按城市当地；用户明确要求按自己的日期时设 dateBasis=user。',
+    schema: z.strictObject({ city: z.string().trim().min(1).max(120), date: z.string().trim().min(1).max(32),
+      dateBasis: z.enum(['city', 'user']).optional(), kind: z.enum(['current', 'forecast']).optional() }),
     invoke: getWeather, service: 'weather',
   },
   search_product_knowledge: {
@@ -16,11 +24,16 @@ export const toolDefinitions = {
     invoke: searchKnowledge, service: 'cuekb',
   },
   web_search: {
-    description: '查询公开互联网资料。逐字复制本轮公开搜索主题作为 query。实时新闻选择 news，按用户要求设置 freshness。',
+    description: '查询公开互联网资料。逐字复制本轮公开搜索主题作为 query。实时新闻选择 news。publication 表达用户指定的发布日期或滚动时长。',
     schema: z.strictObject({
       query: z.string().trim().min(3).max(400),
       topic: z.enum(['general', 'news']).optional(),
       freshness: z.enum(['day', 'week', 'month', 'year']).optional().describe('发布日期范围。今天或最新为 day，这周为 week。'),
+      publication: z.discriminatedUnion('kind', [
+        z.strictObject({ kind: z.enum(['today', 'yesterday']) }),
+        z.strictObject({ kind: z.enum(['last_hours', 'last_calendar_days']), count: z.int().min(1).max(365) }),
+        z.strictObject({ kind: z.literal('absolute'), start: z.iso.date(), through: z.iso.date().optional() }),
+      ]).optional(),
     }),
     invoke: searchWeb, service: 'tavily',
   },
@@ -32,6 +45,7 @@ export const realtimeTools = Object.entries(toolDefinitions).map(([name, spec]) 
 
 export function configuredServices(config, ownerId) {
   return {
+    clock: true,
     weather: Boolean(config.weather.baseUrl && (config.weather.key || config.weather.token)),
     cuekb: Boolean(config.cuekb.baseUrl && config.cuekb.key && config.cuekb.kbScopes.get(ownerId)?.length),
     tavily: Boolean(config.tavily.key),
@@ -48,6 +62,7 @@ export function queryInstructions(names, { delegate = false } = {}) {
   const use = name => delegate ? '使用原生委派查询' : `使用 ${name}`
   return [
     '普通知识、原理解释和一般分析可以直接推理，无须联网。需要查询但当前没有对应能力时，说明限制，勿猜测或声称已查证。',
+    names.includes('get_current_datetime') && `当前时间、日期和星期${use('get_current_datetime')}。原样保留指定时区或地点，不能自行猜测用户时区。`,
     names.includes('get_weather') && `实况天气和预报${use('get_weather')}，地点或日期无法从对话确定时先澄清。`,
     names.includes('search_product_knowledge')
       ? `企业内部产品、手册和流程${use('search_product_knowledge')}，缺少证据时如实说明。`
@@ -61,7 +76,7 @@ export function toolFailure(errorCode, message, retryable = false) {
   return { ok: false, status: 'error', errorCode, message, retryable, sources: [] }
 }
 
-export function createBusinessTools(config, { fetchImpl = globalThis.fetch } = {}) {
+export function createBusinessTools(config, { fetchImpl = globalThis.fetch, clock = systemClock } = {}) {
   async function execute(name, args, context) {
     const spec = Object.hasOwn(toolDefinitions, name) ? toolDefinitions[name] : null
     if (!spec) return toolFailure('TOOL_UNKNOWN', '当前服务没有此工具。')
@@ -70,8 +85,16 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch } = {
     if (!context?.ownerId || !context.signal) return toolFailure('TOOL_FORBIDDEN', '缺少可信执行身份。')
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(config.timeoutMs)])
     try {
-      const data = await spec.invoke(input.data, { ...context, signal }, config[spec.service], fetchImpl)
       signal.throwIfAborted()
+      const now = context.now || clock.now()
+      const toolContext = { ...context, clock, now, signal }
+      if (spec.service !== 'cuekb') context.record?.('backend.tool.time', { tool: name, ...timeContext(toolContext) })
+      const data = await spec.invoke(input.data, toolContext, config[spec.service], fetchImpl)
+      signal.throwIfAborted()
+      if (spec.service !== 'cuekb') context.record?.('backend.tool.source_time', {
+        tool: name, fetchedAt: data.fetchedAt || data.sampled_at || null, observedAt: data.observedAt || null,
+        forecastDate: data.date, forecastStartAt: data.forecastStartAt, timeZone: data.timezone,
+      })
       const { sources = [], status, ...fields } = data
       const result = { ok: true, status, data: fields, sources, errorCode: null, retryable: false }
       if (Buffer.byteLength(JSON.stringify(result)) > 8192) {
