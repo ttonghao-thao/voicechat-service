@@ -36,6 +36,7 @@ npm start
 
 使用 Node `22.22.2`、Git 和 npm。浏览器冒烟需要本机安装 Google Chrome。开发启动读取 `.env`，不依赖容器。Docker 健康检查验证本地 Gateway 和配置，真实依赖使用独立探针。
 
-- [实施规格](sophon_qwen_audio_agent_codex_design.md)
-- [实施计划、实机探针与验收记录](docs/acceptance.md)
+- [当前架构与总体方案](sophon_qwen_audio_agent_codex_design.md)
+- [逐项 Live 复验报告](docs/live-retest-2026-12-05.md)
+- [当前验收与待验清单](docs/acceptance.md)
 - [固定上游与补丁清单](docs/upstream.md)

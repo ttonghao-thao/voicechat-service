@@ -403,6 +403,8 @@ Live ASR 与 Realtime 内置 back office 的开关由 Sophon 服务端管理。R
 
 两项新增配置均可省略，现有 `.env`、SQLite 和数据卷可原样升级。升级前保存旧镜像标签和数据备份，先在隔离入口验证 Live、Realtime、麦克风、停止播报和真实工具。生产切换及镜像回滚使用[后续版本升级](#后续版本升级)的既有命令。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [专项验收记录](realtime-interaction-remediation.md)
 
+`a596d62` 的真实 Live 证据来自隔离 Gateway。现有线上门户的 Web 指纹已记录，目标后端镜像与 Sophon 构建仍待核实。升级验收按待验清单记录镜像摘要、实际语音与回滚结果。 [待验收与顺序](acceptance.md#待验收与顺序)
+
 ### 增强模型与工具
 
 | 字段 | 默认值 | 用途与可配置值 |

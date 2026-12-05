@@ -1,13 +1,29 @@
-# Sophon 全双工语音 Agent：总体架构、详细设计与 Codex 编码任务
+# Sophon 全双工语音 Agent 总体方案
 
-- 版本：V1.0（2026-11-28）
-- 基线：qwen-audio-agent + Sophon-Realtime + Vercel AI SDK
-- 交付对象：Codex / 开发人员
-- 设计原则：复用开源能力、容器化、私有模型优先、最小自研、可验证，不做过度设计。
+## 当前架构与实施状态
 
-> 本文是实施规格，不是已通过实测的集成报告。公开资料确认了各组件的扩展接口，但尚未验证 Sophon Client Delegation 与 qwen-audio-agent BackendPort 的完整组合，也未审查旧项目最新代码。Codex 必须先固定上游版本、阅读实际代码并执行协议测试；本文中的内部接口、路径、配置名、超时及指标为拟议设计，不得当作上游现成 API。
+2026-12-05，源码基线 `a596d62`。应用容器装配固定版 qwen-audio-agent Gateway 和同进程 Vercel AI SDK。Sophon 语音服务、OpenAI-compatible 增强 LLM 和业务 API 通过配置接入。Web 使用 Gateway 提供的登录、会话、麦克风和播放链路。注册的 Provider 有默认 Live 和对照 Realtime 两种模式，切换在新会话生效。 [装配入口](integration/service.mjs) · [Provider 注册](integration/providers/index.mjs) · [部署方式](docs/deployment.md)
 
-## 1. 范围与关键决策
+| 路径 | 当前行为 | 验收范围 |
+| --- | --- | --- |
+| Live | Sophon 发出 `session.delegation.created` 后，Gateway 将任务提交给复用的 TaskManager。BackendPort 运行 `ToolLoopAgent`，纯时间委派走服务端时钟直达分支。Gateway 核对 owner、连接代次与结果有效期后通过 `session.commentary.append` 回传。完整原生 task 可在没有 ASR 文字时执行。 | 真实短会话已验证委派、时钟和 ACK。可听工具事实、真实 ASR 关闭及长会话待验。 |
+| Realtime | Sophon 原生选择已注册工具。Gateway 校验并执行工具，发送 `function_call_output` 后请求续答。时钟、QWeather、Tavily 和可选 CueKB 的适配器与 Live 共用。 | 原生调用、结果续答和 Chrome 模式切换受控通过。真实工具播报和双模式 A/B 待验。 |
+| 问答与播放 | Gateway 为 Live 发布带代次与 revision 的 `voice.message`。ASR 批次回退和显式停播后的新输入在 Gateway 判定。浏览器按消息 ID 渲染，按播放 ID 清理 Web Audio。 | 连问顺序和停播后新问分轮已有实测证据。完整答复仍受 Sophon 抢答、漏答和新 ID 重说旧主题影响。 |
+| 状态与观测 | qwen TaskStore 持久化任务元数据，Gateway 的 SQLite 记录轮次、配置和验收标注。对齐 `turnId`、委派 ID、任务 ID、ACK 与播放 ID，按账户限制运维访问。 | 受控回归通过。Live ACK 表示服务端收到回传，最终可听性由独立接收轨和播放轨核对。 |
+
+受控 Node 46/46、固定 qwen 上游 171/171、Chrome 5/5 和 Web 构建已通过。真实 Live 已跑通普通闲聊、600 ms 停顿和部分打断场景。上线验收尚未通过。 [逐项复验报告](docs/live-retest-2026-12-05.md)
+
+## 后续验收顺序
+
+1. 固定隔离与目标环境的 Gateway 镜像、Sophon 构建和实际模型，先用原 WAV 闭环时钟可听结果、两问对应完整回答、停播和切题。
+2. 在有授权工具的同版本隔离环境补测天气、检索、增强分析与旧任务取消、续答。短时钟用例达到可听门槛后测 `TIME-30MIN`。
+3. 补齐真实 ASR 开关、Realtime 同源 A/B、iPhone Safari 与外放声学。目标云主机按部署指南执行镜像构建、来源核对、升级和回滚验收。 [待验收清单与通过条件](docs/acceptance.md#待验收与顺序)
+
+## V1.0 历史实施规格
+
+以下是 2026-11-28 的原始方案与交付门槛。路径示意及阶段任务保留供追溯，现行入口和证据见上方状态与验收记录。
+
+### 1. 范围与关键决策
 
 | 决策 | 本次要求 |
 |---|---|
@@ -24,7 +40,7 @@
 
 Tavily 为首版默认搜索 API，Brave 可作为后续替换项，不同时实现双搜索路由。天气、CueKB 和 Web Search 的实际 API 合同从现有项目/服务文档获得，不猜测内部路径。Sophon 4B 的工具/委派支持受上游限制，不作为本次验证基线。
 
-### 1.1 必须做到
+#### 1.1 必须做到
 
 - 自然闲聊、多轮语音、全双工及打断；复杂知识由增强 LLM 直接推理或调用工具。
 - Live 模式不注册具体业务工具给 Sophon；Sophon 判断是否委派并表达任务；后台 LLM 自主决定直接回答、调用工具或询问缺失信息。
@@ -33,11 +49,11 @@ Tavily 为首版默认搜索 API，Brave 可作为后续替换项，不同时实
 - Web 门户可选择模式、配置角色和语言风格，查看会话及工具链路；保留上游现有交互。
 - 端到端监控覆盖未产生委派/工具调用的语音轮次，支持回归对比。
 
-### 1.2 明确不做
+#### 1.2 明确不做
 
 不新增通用 Agent Harness、多 Agent、独立 Intent Router、GENERAL_QA 服务、Planner、通用 DAG/Workflow、MCP 管理平台、动态插件市场、额外语音模型、ASR/TTS/VAD 自研、模型训练、LiveKit Agents、Redis/Kafka/Kubernetes、全量日志平台或大规模前端重写。不要提前为设备控制、长期记忆、跨设备任务、分布式高可用开发通用抽象。首版只读查询，禁止 shell、代码执行、文件访问、设备控制等无关工具默认暴露给模型。
 
-## 2. 总体架构
+### 2. 总体架构
 
 ```mermaid
 flowchart TD
@@ -64,7 +80,7 @@ flowchart TD
   M --> V[(持久化数据卷)]
 ```
 
-### 2.1 职责和复用边界
+#### 2.1 职责和复用边界
 
 | 模块 | 责任 | 实现 |
 |---|---|---|
@@ -79,7 +95,7 @@ flowchart TD
 
 Vercel AI SDK 是 npm 库，不是独立服务器。首版打包在 Gateway 容器内，不额外增加 HTTP 服务、RPC、双任务调度。若上游宿主版本无法同进程装配，先记录证据，再评估独立容器适配；不得直接扩大部署架构。GTCRN 和 DPDFNet 留待端到端功能验收后评估。增强模型不通过 Vercel AI Gateway，不要求 Vercel 云账号。
 
-## 3. 工程组织与版本策略
+### 3. 工程组织与版本策略
 
 推荐独立集成仓库或 qwen-audio-agent fork，保留上游 remote。先尝试使用公开扩展入口组装宿主；只有公开接口不能满足 Client Delegation 或 UI 时，才在 fork 中做最小补丁。
 
@@ -110,9 +126,9 @@ integration/
 
 实际使用 JS/TS/ESM、Node 版本、包管理器及构建方式以固定上游版本为准。不为语言风格统一而改写大量上游代码。固定 qwen-audio-agent commit/tag、AI SDK 及兼容 provider 版本、Node 镜像版本和 lockfile；记录 Sophon 服务版本、模型及增强模型配置。禁止运行时自动拉取其他 Agent 或下载模型。记录许可证及上游补丁清单。
 
-## 4. Sophon 协议集成
+### 4. Sophon 协议集成
 
-### 4.1 Live 默认模式
+#### 4.1 Live 默认模式
 
 官方 Live Gateway 支持 `session.start`、双向音频、`session.delegation.created`、`session.commentary.append` 等事件，并增加 `task` 扩展字段（见参考资料）。Client Delegation 与 qwen 现有 GPT-Live Responses Delegation 不可混用。
 
@@ -153,7 +169,7 @@ sequenceDiagram
 
 官方事件字段的实际嵌套路径、音频格式、会话鉴权、回传 correlation、ACK、关闭语义必须按固定 Sophon 源码和真实录制的协议 fixture 核对。不得把示意数据直接发给 Sophon。`session.thinking.append` 只用于可选背景信息，首版不回传隐藏推理，不作为最终回答替代。最终结果通过 commentary 回传一次；只有验证明确支持分段注入，才考虑流式结果。
 
-#### Provider 扩展要求
+##### Provider 扩展要求
 
 使用 `qwen-audio-agent/realtime-provider` 的公开 registry 与 `createGatewayApplication` 装配入口。按上游完整 Provider contract 实现模型/音色、URL、鉴权、会话构造、错误分类、结果及权限注入等方法。核查 `inputSampleRate`、`outputSampleRate`、能力声明和事件归一化。
 
@@ -165,7 +181,7 @@ sequenceDiagram
 - 区分结果已发出、协议已确认、播放已开始、播放已完成；ACK 不代表用户已经听到。
 - ASR 关闭时，若 task 完整，直接执行。若 task 缺失且无可用文本，返回简短澄清或明确错误，不凭空构造意图，不把 ASR 设成强制路由前置条件。
 
-### 4.2 Realtime 注册工具模式
+#### 4.2 Realtime 注册工具模式
 
 优先复用 qwen 已有 OpenAI GA Realtime 兼容 Provider，测试自定义 URL、model、PCM 格式、工具注册与事件顺序。必要时只增加 `sophon-realtime` 配置/适配，不复制完整 Provider。
 
@@ -173,7 +189,7 @@ sequenceDiagram
 
 该模式默认禁用后台 `spawn_thinking`、自动搜索、通用编码工具等额外能力，避免混入第二条工具决策链。工具选择/参数由 Sophon 完成，不经增强 LLM。记录原始 call ID 与 tool call ID，统一使用同一工具实现，不重复写 API 调用逻辑。
 
-### 4.3 音频、打断与连接
+#### 4.3 音频、打断与连接
 
 复用上游音频采集、缓冲、播放及传输协议，按 Sophon 实际输入输出采样率做必要转换。Sophon Live 存在持续输出（包括静音），不能把每个音频帧当作一次回答，不能用普通串行 ASR/LLM/TTS 的轮次假设截断全双工音频。
 
@@ -187,9 +203,9 @@ Live 输入转写的会话偏移与客户端已确认的播放区间重合时，
 
 每个会话最多执行一项后台查询。明确取消、改查和关闭会话通过现有 TaskOperations、BackendPort 和 AbortSignal 处理。播放停止或普通插话保留后台执行。结果具有独立交付状态，停播或后续实质性输入可使交付暂缓。Gateway 在麦克风与播放窗口空闲时，重新核验账号、连接代次、委派、Task 状态、结果期限与幂等键，再同步发送 commentary。明确续问可交付仍有效的保留结果。Live 当前只能记录 commentary 回执和候选播报，模型上下文截断、无损续播及最终语音归属尚无稳定线路信号。详见[专项整改报告](docs/realtime-interaction-remediation.md)。
 
-## 5. 后台增强 Agent：Vercel AI SDK
+### 5. 后台增强 Agent：Vercel AI SDK
 
-### 5.1 单 Agent，三种正常分支
+#### 5.1 单 Agent，三种正常分支
 
 后台接收委派后由同一个增强模型判断：
 
@@ -203,7 +219,7 @@ GENERAL_QA 和 CLARIFY 是业务/评估标签，不是必须注册的工具，�
 
 工具调用完成后由增强 LLM 综合查询结果，并输出适于播报的答案。工具执行器不负责复杂知识推理。普通闲聊没有 Sophon 委派时，不调用增强模型。
 
-### 5.2 SDK 选型与核心示例
+#### 5.2 SDK 选型与核心示例
 
 依赖：`ai`（支持 ToolLoopAgent 的固定版本）、`@ai-sdk/openai-compatible`、上游现有 schema 库或 `zod`。以下是全部工具均已授权时的 AI SDK 6 API 意图示例；以实际安装版本类型检查为准。
 
@@ -257,7 +273,7 @@ async function runTask(task: NormalizedTask, ctx: TaskContext) {
 
 `TaskContext`、`NormalizedTask`、`normalizeFinalResult` 等为本项目拟议内部代码，不是 SDK 已有方法。SDK 自带工具循环，不再编写 `while(tool_calls)`；不得把 `toolChoice` 设置成 `required`。当 SDK 步数用尽、模型输出为空或只有未处理的 tool call 时，不能标记成功。达到上限时返回可核验的部分结果或明确未完成，不再无限调用。通过工具 wrapper 和 SDK 步骤回调记录工具、结果摘要和耗时（按版本确定回调签名）。不保存隐藏推理文本。
 
-### 5.3 后台模型提示词
+#### 5.3 后台模型提示词
 
 下列示例对应全部工具都已启用的账号。实际代码在每个模型步骤根据可用工具生成查询指令，同时传入该会话的称呼与语言风格。CueKB 需要服务端配置和账号授权范围。配置 Tavily Key 后公网检索默认开启，已保存的账号偏好优先。进入企业知识查询后，当前连接后续的后台模型步骤移除公开搜索。Realtime 的工具清单在建连时确定，执行时继续检查当前连接的公开搜索限制。
 
@@ -277,7 +293,7 @@ async function runTask(task: NormalizedTask, ctx: TaskContext) {
 
 用户角色设定不能覆盖上述业务、安全与工具数据规则。Prompt 中不得注入 API key 或全量内部会话。对公网搜索实施程序级隐私保护；尤其是 CueKB 结果不得自动拼接进入 Web Search。首版如果无法可靠区分混合敏感查询，禁止同一任务在 CueKB 后继续公开搜索，返回可解释限制；以后有业务需要再扩展。
 
-### 5.4 BackendPort 接入
+#### 5.4 BackendPort 接入
 
 使用上游 `qwen-audio-agent/backend-adapter-sdk` 的 `defineBackendAdapter`、`createBackendAgentHost` 和实际版本的 conformance 工具。确认 `submit`、`cancel`、`status`、`subscribe` 及其余必需方法与返回值；不支持的交互/授权方法按上游契约明确拒绝，不伪造支持。
 
@@ -318,7 +334,7 @@ async function runTask(task: NormalizedTask, ctx: TaskContext) {
 
 状态 `success/error/cancelled`；部分结果要明确未完成；追问为正常文本结果而非工具失败。只将必要可播报结果通过 Sophon commentary 投递，来源与结构化数据可保留在监控详情。不要给 Sophon 发送后台隐藏思考过程。
 
-## 6. 共用时间和业务工具
+### 6. 共用时间和业务工具
 
 采用普通异步函数 + Schema；Realtime 通过上游工具注册接口绑定同一函数，Live 通过 AI SDK 包装。不要创建独立工具微服务或插件框架。每个工具须在程序端复核参数、权限、长度、期限和可信身份。
 
@@ -335,7 +351,7 @@ Gateway 保存逻辑请求的 UTC 锚点，BackendPort 执行时构造新时间�
 
 统一工具结果建议包含 `ok`、`data`、`sources`、`errorCode`、`retryable`；避免在错误中暴露凭据。外部查询默认 8 秒超时，可配置；后台整任务默认 30 秒，最大 5 个 SDK step（试验值，不是性能承诺）；全部调用在总期限内执行，限制单任务工具调用总数（建议 6 次，防止并行调用越过 step 限制）。只读请求允许明确可恢复的网络错误至多一次重试，不对模型/任务无限重试。任务取消后不得返回迟到成功。
 
-## 7. Web 门户与角色配置
+### 7. Web 门户与角色配置
 
 优先复用上游 Web 客户端和已有配置页面。只补充必要能力：
 
@@ -357,15 +373,15 @@ Realtime 模式采用对应的工具使用提示而非 Client Delegation 提示�
 
 Live 网页按 `voice.message` 的连接代次、逻辑 `messageId` 和递增 `revision` 更新。转写增量填入可替换快照，输入切分结合时间范围、确认边界及配置窗口。用户气泡靠右，助手气泡靠左。PCM 段和工具状态不生成独立气泡。跨轮次的保留结果以新的消息位置展示，并保留原任务关联。客户端播放已接收、排队、开始、结束、中断是独立证据。后台上下文保留已生成字句、播放状态和可核验的 Web Audio 时长，文字与实际听到的范围仍未知。
 
-## 8. 运维与质量监控
+### 8. 运维与质量监控
 
-### 8.1 监控目标
+#### 8.1 监控目标
 
 回答以下问题：每次可观察的用户发言是什么？Sophon 是否产生委派或工具调用？委派 task 是否准确？增强 LLM 是直接回答还是调用工具？哪些工具被执行、是否成功、何时产生语音结果？有无漏委派、误委派、错工具、打断后旧结果、超时或无响应？
 
 复用 qwen-audio-agent 现有结构化日志、轮次事件、Task 及 backend.activity 机制。先审查日志和 Journal 的真实覆盖与保留策略，不能把会话恢复数据当作永久审计记录。若现有持久化查询不能满足需求，使用单机 SQLite 文件（放在持久化卷）存储轮次和事件摘要；不新增数据库容器，不同时维护两套完整原始日志。
 
-### 8.2 最小数据模型
+#### 8.2 最小数据模型
 
 以下是逻辑字段，实际可复用现有数据结构：
 
@@ -378,7 +394,7 @@ Live 网页按 `voice.message` 的连接代次、逻辑 `messageId` 和递增 `r
 
 每个轮次可对应多个事件及工具调用；不得重复累计相同协议事件。仅用于审计的轮次与实时执行的 Task 独立，监控写入失败不得导致音频阻塞；必须记录丢失情况，监控降级不能悄悄输出完整统计。使用有界缓冲或现有异步日志，不增加独立队列组件。
 
-### 8.3 事件捕获
+#### 8.3 事件捕获
 
 建议统一内部事件名（不是上游已有事件）：
 
@@ -400,14 +416,14 @@ session.disconnected / error
 
 对可观察且已结束的有效语音轮次，行为可为 direct_response、delegation、function_call、no_response、interrupted、unknown；只有存在回答证据才标记 direct_response，未观察到工具或委派不等于已直接回答。对增强 LLM 单独记录 direct_text、tool_calls、failed 等；是否 CLARIFY 由可靠标签或评估确认。
 
-### 8.4 运维页面
+#### 8.4 运维页面
 
 - 轮次列表：时间、模式、转写（缺失显示“不可用”）、实际模型行为、工具、状态、首语音延迟和总耗时。
 - 详情：原始 task 脱敏文本、关联 ID、增强 LLM 调用次数、工具步骤及耗时、结果回传/播放证据、异常、评估标签。
 - 汇总：可观察轮次、观测不完整轮次、委派/工具调用数量、后台直接回答比例、工具成功率、错误率、延迟 P50/P95。
 - 查询仅需按时间、模式、工具、状态分页；默认最近 24 小时，导出脱敏 JSONL/CSV 供离线分析（可复用现有导出能力）。不开发图表平台。
 
-### 8.5 指标口径
+#### 8.5 指标口径
 
 | 指标 | 定义 |
 |---|---|
@@ -427,13 +443,13 @@ session.disconnected / error
 
 没有可靠时间锚点的样本不进入相关延迟指标，单列缺失比例。时间戳使用 UTC 持久化，展示按会话时区，单进程耗时使用单调时钟；跨进程不直接比较不同时钟。准确率来自有真值的测试集或人工标注，不允许从成功 HTTP 状态推断语义正确。
 
-### 8.6 隐私与保留
+#### 8.6 隐私与保留
 
 默认不保存原始音频；调试录音需明确授权、开关、期限和访问控制。用户转写、任务与回答的正文记录应有受控开关；建议开发/回归环境启用脱敏正文，正式部署默认最小化内容并按授权启用。监控禁止记录密钥、认证 Header、隐藏推理和全量内部文档。建议诊断数据保留 30 天，可配置并定期清理；音频采用更短保留期（建议不超过 7 天）。不同 owner 的查询和数据隔离必须测试。运维接口不能默认公开。
 
-## 9. 容器化部署设计
+### 9. 容器化部署设计
 
-### 9.1 组件部署
+#### 9.1 组件部署
 
 | 组件 | 部署方式 | 网络/资源 |
 |---|---|---|
@@ -446,17 +462,17 @@ session.disconnected / error
 
 不要求为 SDK 单独容器化，因为它在应用容器内运行，已满足容器部署要求。若实际要求各自独立进程/容器，需要另行明确，此时只加薄 HTTP/A2A 适配，不重做任务系统。默认不引入 LiveKit、代理容器或额外中间件；公网必须有 HTTPS/WSS（浏览器麦克风需要安全上下文），可复用现有反向代理/TLS 终止，不增加新的代理服务作为强制依赖。不要将裸 Gateway 直接暴露互联网。
 
-### 9.2 Dockerfile 交付要求
+#### 9.2 Dockerfile 交付要求
 
 以固定上游仓库构建，使用与其 engines/lockfile 匹配的 Node LTS 基础镜像。Codex 在 Phase 0 核查真实安装、build、静态资源及 CLI 启动命令后编写可运行 Dockerfile，不猜测上游脚本。优先多阶段构建，构建阶段安装锁定依赖、编译新增模块及上游 Web；运行阶段包含必要产物和依赖。非 root 运行、正确的数据目录权限、SIGTERM 优雅退出；构建期不带运行密钥，不将 `.env` 打入镜像；使用 `.dockerignore` 排除日志、音频、密钥及本地模型。镜像记录上游版本和集成 commit。使用现有宿主启动路径，不再套一层不必要的 HTTP server。
 
-### 9.3 部署入口
+#### 9.3 部署入口
 
 `compose.yaml` 装配 Gateway、HTTPS 入口和 ACME 验证入口，应用默认监听容器 `1801`，数据由 `voice-state` 卷保存。健康检查覆盖本地 Gateway，真实 Sophon 和业务依赖使用独立探针。配置填写、启动命令、宿主同步检查、备份与回滚统一维护在部署指南。 [Compose](compose.yaml) · [部署指南](docs/deployment.md) · [环境变量模板](.env.example)
 
-## 10. 测试策略与验收标准
+### 10. 测试策略与验收标准
 
-### 10.1 Phase 0 兼容性必须先验证
+#### 10.1 Phase 0 兼容性必须先验证
 
 - 固定上游版本，查真实 Provider contract、Task 创建与结果投递、BackendPort contract、前端设置入口、音频和轮次事件、容器构建脚本。
 - 先直连真实 Sophon 两种接口，保存脱敏事件 fixture，记录模型版本、ASR 状态、音频采样率、工具结果及 ACK。
@@ -465,7 +481,7 @@ session.disconnected / error
 - 验证增强文本 LLM 的 Chat Completions tool_calls、工具结果多轮协议、直接文本回答及 AI SDK 取消。若模型兼容层不支持标准 tool_calls，应先修复/更换模型配置，不自行重建工具调用解析器。
 - 若公开扩展无法实现，记录阻塞点、代码位置、最小补丁范围及替代方案；不得未经验证宣称即插即用。
 
-### 10.2 功能用例
+#### 10.2 功能用例
 
 | ID | 用户输入或条件 | 期望 |
 |---|---|---|
@@ -502,7 +518,7 @@ session.disconnected / error
 
 真实模型语音测试与协议/工具 mock 自动化测试必须区分，不能用模拟替代实机验收。对有多种合理行为的开放问题，记录可接受行为集合；对专门测试复杂委派的样本，事先明确期望委派，不能事后修改标签来提高指标。
 
-### 10.3 双模式 A/B
+#### 10.3 双模式 A/B
 
 使用同一 Sophon 权重/量化配置、音频样本、业务工具、日期与时区；尽量控制推理参数、网络及缓存条件。Realtime 和 Live 分别使用其真实模式提示，记录差异，不能声称控制了所有变量。
 
@@ -510,7 +526,7 @@ session.disconnected / error
 
 建议初期验收目标：有真值的单工具选择准确率 ≥90%，委派任务召回率 ≥90%，闲聊误委派率 ≤10%；这些是小规模工程验证目标而非生产级 SLA，实际数值应以测试报告记录。协议回传、取消隔离、工具授权、无密钥泄露等关键工程用例必须全部通过。没有实际基线前不规定未经验证的绝对首包 SLA；先测直接 Sophon 和集成系统的附加耗时，分析 P95 及可优化项。
 
-## 11. Codex 编码任务与执行顺序
+### 11. Codex 编码任务与执行顺序
 
 下列 Phase 为执行顺序，而非功能优先级。按顺序完成，前置协议验收未通过时先修复，不直接跳过。不要同时推进架构替换和无关功能。
 
@@ -535,7 +551,7 @@ session.disconnected / error
 
 容器应从 P0/P1 的 PoC 开始就能构建运行，P4 是完成正式部署验证，不是首次容器化。每个 Phase 结束更新 `docs/acceptance.md`：完成项、实际命令、测试结果、未完成原因、版本。未通过的任务不标记完成。
 
-## 12. 最终交付清单与 Definition of Done
+### 12. 最终交付清单与 Definition of Done
 
 1. 基于固定 qwen-audio-agent 的可构建项目及最小补丁。
 2. Sophon Live Client Delegation 与 Realtime 注册工具两个可选择模式，仅接入 Sophon。
@@ -548,7 +564,7 @@ session.disconnected / error
 
 通过标准：从干净环境构建容器、连接真实模型/工具、完成两种模式的语音交互；后台可不调用工具直接推理、可执行三种工具并完成播报；ASR 开关不阻断完整 task 的委派执行；能够关联每个可观察语音轮次、任务和结果；取消、超时及权限隔离正确；所有实际失败和未验证能力均如实记录。旧项目不自动删除，替换须在实测通过后明确执行。
 
-## 13. 官方资料与实现边界
+### 13. 官方资料与实现边界
 
 - Qwen Audio Agent GitHub：https://github.com/QwenAudio/qwen-audio-agent
 - 架构：https://qwenaudio.github.io/qwen-audio-agent/architecture/overview
@@ -563,6 +579,6 @@ session.disconnected / error
 
 已从上述公开资料核查组件能力，尚未核查用户部署版本、旧项目最新代码或运行真实模型与工具。本方案不保证 qwen 现有 Provider 能不经补丁直接接入 Sophon Client Delegation；不得将示例方法、配置或 compose 骨架当作上游官方接口。Codex 应记录固定 commit 的源码引用与真实测试结果。
 
-## 14. 可直接提交给 Codex 的执行指令
+### 14. V1.0 原始执行指令
 
 请以本文作为唯一实施规格，基于 qwen-audio-agent 固定上游版本构建 Sophon 专用语音 Agent，不继续扩张 voicechat-service-agent 的自研框架。采用容器化部署；Vercel AI SDK 嵌入 qwen Gateway 容器，Sophon 与增强文本 LLM 保持独立服务。先完成 P0 源码和协议验证，再执行后续 Phase。只接入 Sophon，Live Client Delegation 为默认，Realtime 注册工具为对照，两者共用三个真实工具。Live 委派任务交给 AI SDK ToolLoopAgent，增强 LLM 自主决定直接回答、澄清或工具调用；不得另建意图分类服务、Router、通用问答服务或自行实现 Function Calling Loop。ASR 可选，不能成为完整 task 执行前置条件。复用 qwen 已有会话、任务、权限、日志与交付机制，补齐必要事件和轻量监控。每项任务必须有源码、运行命令和可验证证据。未验证的能力明确标注，不编造接口，不静默切换模型或协议。不进行无关重构，不为未来不确定需求提前设计组件。若发现本文示意与真实上游 contract 冲突，以可复现的源码和协议证据为准，实施最小兼容修改并更新验收记录。最终提交可运行容器及测试报告，未达验收之前不得删除旧工程或宣称已完成替换。
