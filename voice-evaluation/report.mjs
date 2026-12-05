@@ -40,13 +40,14 @@ function percentiles(numbers) {
 const voice = cases.filter(row => Array.isArray(row.inputs))
 const latency = voice.flatMap(row => (row.latency || []).flatMap((metrics, i) => {
   const input = row.inputs[i]
-  return input?.start ? [{ ...metrics, id: row.id, turn: i + 1, hasToolIntent: Boolean(row.service || /^(TOOL|REG-WEATHER)-/.test(row.scenario)) }] : []
+  return input?.start ? [{ ...metrics, id: row.id, turn: i + 1, hasToolIntent: Boolean(row.service || /^(TOOL|REG-WEATHER|TIME)-/.test(row.scenario)) }] : []
 }))
 const metric = (rows, key) => ({
   ...percentiles(rows.map(row => row[key]).filter(value => Number.isFinite(value) && value >= 0)),
   attempts: rows.length, early: rows.filter(row => Number.isFinite(row[key]) && row[key] < 0).length,
   missing: rows.filter(row => !Number.isFinite(row[key])).length,
 })
+const stops = voice.flatMap(row => row.interruptionReceipts || [])
 const summary = {
   counts: counts(cases),
   sessionReadyMs: { ...percentiles(voice.map(row => row.readyMs).filter(value => Number.isFinite(value))),
@@ -54,6 +55,9 @@ const summary = {
   playbackNonToolMs: metric(latency.filter(row => !row.hasToolIntent && !row.id.startsWith('DUPLEX-001')), 'playbackMs'),
   playbackToolIntentMs: metric(latency.filter(row => row.hasToolIntent), 'playbackMs'),
   receiveNonToolMs: metric(latency.filter(row => !row.hasToolIntent && !row.id.startsWith('DUPLEX-001')), 'clientReceiveMs'),
+  playbackStopUpperMs: metric(stops.filter(stop => stop.trigger === 'client_stop'), 'browserStopUpperMs'),
+  playbackStopDispatchMs: metric(stops, 'jsStopMs'),
+  inputToInferredStopMs: metric(stops.filter(stop => stop.trigger === 'native_silence_after_overlap'), 'receivedAfterInputMs'),
 }
 const older = previous ? read(previous, 'report.json', {}) : {}
 const compare = older.cases ? Object.fromEntries([...new Set([...cases, ...older.cases].map(row => row.scenario))].map(id => [
