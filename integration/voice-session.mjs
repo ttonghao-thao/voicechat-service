@@ -7,10 +7,45 @@ import { calendarDate } from './tools/weather.mjs'
 import { enabledToolNames, toolFailure, toolNames } from './tools/index.mjs'
 
 const turnIdleMs = 12_000
+const playbackStartToleranceMs = 150
+const playbackEchoTailMs = 300
 const maxNativeIds = 4096
 const validId = value => typeof value === 'string' && /^[\w.:-]{1,180}$/.test(value)
 const clip = (value, limit) => typeof value === 'string' ? [...value.trim()].slice(0, limit).join('') : ''
 const terminal = new Set(['completed', 'failed', 'cancelled'])
+const captionKey = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
+function matchesPlaybackPrefix(prefix, anchor, played) {
+  for (let start = played.indexOf(anchor); start >= 0; start = played.indexOf(anchor, start + 1)) {
+    let cursor = start + anchor.length
+    let skipped = 0
+    for (const letter of prefix.slice(anchor.length)) {
+      const next = played.indexOf(letter, cursor)
+      skipped = next < 0 ? Infinity : skipped + next - cursor
+      if (skipped > 2) break
+      cursor = next + letter.length
+    }
+    if (skipped <= 2) return true
+  }
+  return false
+}
+
+function removePlaybackPrefix(text, reference) {
+  const played = captionKey(reference)
+  if (!played) return text
+  let prefix = ''
+  let end = 0
+  // Keep the user's next clause intact. Require a literal anchor before
+  // allowing ASR to have skipped up to two characters from the playback.
+  for (const clause of text.matchAll(/[^。！？.!?，,、；;：:\n]+[。！？.!?，,、；;：:\n]*/gu)) {
+    prefix += captionKey(clause[0])
+    const han = prefix.match(/^\p{Script=Han}{4}/u)?.[0]
+    if (!han && prefix.length < 8) continue
+    if (!matchesPlaybackPrefix(prefix, han || prefix.slice(0, 8), played)) break
+    end = clause.index + clause[0].length
+  }
+  return end ? text.slice(end).trimStart() : text
+}
 
 function smallSet(map, key, value, max = 128) {
   map.set(key, value)
@@ -37,7 +72,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function record(turn, type, data = {}, key) {
       monitor.record(turn, type, data, key)
-      if (['sophon.delegation.received', 'sophon.delegation.suppressed', 'voice.output.wait_elapsed', 'voice.input.playback_overlap',
+      if (['sophon.delegation.received', 'sophon.delegation.suppressed', 'voice.output.wait_elapsed', 'voice.input.playback_overlap', 'voice.input.playback_echo',
         'sophon.result.no_followup_audio'].includes(type) || (
         ['web_search', 'get_weather'].includes(data.tool)
         && ['backend.tool.restricted', 'backend.tool.completed'].includes(type)
@@ -89,11 +124,30 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       g.timers.set(turn, timer)
     }
 
+    function publishCaption(caption, phase) {
+      if (!caption.text.trim()) return
+      const { turn, text } = caption
+      turn.transcript = text
+      turn.asr = 'observed'
+      emit({ type: `transcript.${phase}`, role: 'user', content: text, turnId: turn.id })
+    }
+
     function finishCaption(g) {
       const caption = g.caption
-      if (!caption?.turn || !caption.text.trim() || caption.final) return
+      if (!caption || caption.final) return
       caption.final = true
-      emit({ type: 'transcript.final', role: 'user', content: caption.text, turnId: caption.turn.id })
+      if (caption.playback) {
+        const { response, id } = caption.playback
+        const cleaned = removePlaybackPrefix(caption.text, response.caption || '')
+        if (cleaned !== caption.text) {
+          record(caption.turn, 'voice.input.playback_echo', {
+            responseId: id, removedChars: caption.text.length - cleaned.length, remainingChars: cleaned.length,
+          })
+          caption.text = cleaned
+        }
+      }
+      publishCaption(caption, 'final')
+      if (caption.text.trim()) record(caption.turn, 'voice.input.transcript')
     }
 
     function observeCaption(g, event) {
@@ -106,20 +160,24 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         finishCaption(g)
         const current = g.turn
         const turn = current && !current.transcript && !current.finishedAt ? current : newTurn(g, 'partial')
-        g.caption = { turn, text: '', start: event.startMs, end: event.endMs, received: performance.now(), final: false }
+        // Sophon offsets are measured from the Live session. Use that estimate
+        // to check when the input was captured, even when ASR arrives later.
+        const received = performance.now()
+        const started = g.readyMono + event.startMs
+        const playback = [...g.playbackWindows.values()].findLast(window =>
+          started >= window.started - playbackStartToleranceMs
+          && started <= (window.ended ?? received) + playbackEchoTailMs)
+        g.caption = { turn, text: '', end: event.endMs, received, final: false, playback }
       }
       const caption = g.caption
       caption.text = (caption.text + text).slice(0, 1600)
       caption.end = event.endMs
       caption.received = performance.now()
-      caption.turn.transcript = caption.text
-      caption.turn.asr = 'observed'
-      emit({ type: 'transcript.delta', role: 'user', content: caption.text, turnId: caption.turn.id })
+      if (!caption.playback) publishCaption(caption, 'delta')
       clearTimeout(g.captionTimer)
       g.captionTimer = setTimeout(() => {
         if (generation !== g) return
         finishCaption(g)
-        record(caption.turn, 'voice.input.transcript')
         scheduleClose(g, caption.turn)
       }, 350)
       g.captionTimer.unref()
@@ -179,6 +237,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       // window is supplemental evidence; another input may never supply its text.
       const aligned = caption && caption.turn === g.turn && !caption.turn.delegationId
         && Math.abs(event.offsetMs - caption.end) <= 5000 && performance.now() - caption.received < 4000
+      if (aligned) finishCaption(g)
       const transcript = aligned ? clip(caption.text, 1600) : ''
       const task = clip(delegation.task, 1600)
       const turn = g.turn && !g.turn.delegationId && !g.turn.finishedAt ? g.turn : newTurn(g, 'unknown')
@@ -194,7 +253,6 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       record(turn, 'sophon.delegation.received', {
         delegationId: id, offsetMs: event.offsetMs, hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript),
       }, `delegation:${id}`)
-      if (aligned) finishCaption(g)
       if (!task && !transcript) {
         turn.status = 'error'
         turn.errorCode = 'SOPHON_TASK_MISSING'
@@ -301,7 +359,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const liveTurn = liveResult?.turn || (recentSpeech ? g.liveTurn : null)
         const turn = continued || liveTurn
           || (g.turn && Date.now() - (g.turn.endedAt || g.turn.startedAt) < turnIdleMs ? g.turn : null)
-        if (turn) {
+        if (turn || g.mode === 'live') {
           smallSet(g.responses, responseId, { turn, liveResult, resultSpeech: Boolean(continued), voiced: false })
           if (liveTurn) event.__voiceLivePresentation = { turnId: turn.id, taskId: liveResult?.taskId || null }
         }
@@ -315,7 +373,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const liveMedia = event[sophonLiveMedia]
       if (liveMedia) {
         logger.info('voice.output.segment_closed', {
-          ownerId, sessionId, turnId: response?.turn.id, responseId: id, status: event.response?.status, ...liveMedia,
+          ownerId, sessionId, turnId: response?.turn?.id, responseId: id, status: event.response?.status, ...liveMedia,
         })
       }
       const isAudio = event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta'
@@ -332,7 +390,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           sinceFirstInputVoiceMs: g.firstInputVoiceMono === undefined ? undefined : Math.round(now - g.firstInputVoiceMono),
         })
       }
-      if (!response) return
+      if (g.mode === 'live' && response && event.type === 'response.output_audio_transcript.delta') {
+        response.caption = ((response.caption || '') + event.delta).slice(-512)
+      }
+      if (!response?.turn) return
       const { turn } = response
       if (isAudio) {
         if (voiced && g.mode === 'live') g.lastLiveOutputMono = performance.now()
@@ -446,7 +507,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           id: frontend.connectionId, mode: frontend.provider.key === providerKey('realtime') ? 'realtime' : 'live',
           readyMono: performance.now(),
           frontend, controller, signal: controller.signal, delegations: new Map(), calls: new Map(), receipts: new Map(),
-          items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(),
+          items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(), playbackWindows: new Map(),
           timers: new Map(), resultTimers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
         }
       },
@@ -545,11 +606,17 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       onPlayback(id, phase) {
         const g = generation
         const response = g?.responses.get(id)
-        if (g?.mode === 'live') {
-          if (response && phase === 'started') g.livePlayback = id
-          else if (g.livePlayback === id) g.livePlayback = null
+        if (g?.mode === 'live' && response) {
+          const window = g.playbackWindows.get(id)
+          if (phase === 'started' && !window) {
+            g.livePlayback = id
+            smallSet(g.playbackWindows, id, { id, response, started: performance.now() }, 8)
+          } else if (phase !== 'started' && window) {
+            window.ended ??= performance.now()
+            if (g.livePlayback === id) g.livePlayback = null
+          }
         }
-        if (!response?.voiced) return
+        if (!response?.voiced || !response.turn) return
         const { turn } = response
         if (phase === 'started') {
           turn.playbackStartedAt ??= Date.now()

@@ -73,6 +73,65 @@ test('Live forwards a low-amplitude speech tail before marking the audio segment
   client.send({ type: 'playback.ended', responseId: start.responseId })
 })
 
+test('Live removes the confirmed playback echo prefix and preserves a spoken city for the delegate', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'voice-caption-echo')
+  const readyAt = performance.now()
+  const native = upstream.connections[0]
+  const input = voiced => client.send({ type: 'audio.append', audio: audio(16000, voiced) })
+  const offsetNow = () => Math.round(performance.now() - readyAt)
+  let sequence = 0
+  const caption = (parts, start) => {
+    parts.forEach((delta, index) => native.send({
+      type: 'session.input_transcript.delta', event_id: `caption-echo-${++sequence}`, delta,
+      start_ms: start + index * 140, end_ms: start + (index + 1) * 140,
+    }))
+  }
+
+  input(true)
+  input(true)
+  for (let i = 0; i < 5; i++) input(false)
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= 7,
+    'weather request reached Live')
+  liveOutput(native)
+  const output = await client.wait('response.started')
+  const reply = '你没说地点，我查不了。'
+  native.send({ type: 'session.output_transcript.delta', delta: reply })
+  client.send({ type: 'playback.started', responseId: output.responseId })
+  await eventually(() => app.monitor.detail(ownerA.owner_id, output.turnId)?.playbackStartedAt, 'assistant playback started')
+  const overlappingStart = offsetNow()
+  input(true)
+  input(true)
+  await delay(160)
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === output.responseId)
+  client.send({ type: 'playback.ended', responseId: output.responseId })
+  await eventually(() => app.monitor.detail(ownerA.owner_id, output.turnId)?.playbackCompletedAt, 'assistant playback ended')
+  assert.equal((await client.wait('transcript.final', event => event.role === 'assistant')).content, reply)
+
+  caption(['没说', '地点', '，', '查了', '。', '南京', '。'], overlappingStart)
+  native.send({ ...delegation('city-followup', '查南京今天的天气'), offset_ms: overlappingStart + 980 })
+  const city = await client.wait('transcript.final', event => event.role === 'user')
+  assert.equal(city.content, '南京。')
+  assert.ok(client.events.filter(event => event.role === 'user').every(event => !event.content.includes('没说地点')))
+  await eventually(() => upstream.all[0], 'delegate received the current user text')
+  const instruction = upstream.all[0].messages.at(-1).content
+  assert.match(instruction, /同一输入的参考转写\n南京。/)
+  assert.doesNotMatch(instruction, /没说地点/)
+
+  caption(['你没', '说地', '点，', '我查', '不了', '。'], overlappingStart)
+  await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows.some(row =>
+    app.monitor.detail(ownerA.owner_id, row.id).events.some(event => event.type === 'voice.input.playback_echo'
+      && event.remainingChars === 0)), 'echo-only ASR accounted for without a user caption')
+  assert.equal(client.events.filter(event => event.type === 'transcript.final' && event.role === 'user').length, 1)
+
+  caption(['南京', '玄武湖', '呢？'], overlappingStart)
+  await client.wait('transcript.final', event => event.role === 'user' && event.content === '南京玄武湖呢？')
+  caption([reply], offsetNow())
+  await client.wait('transcript.final', event => event.role === 'user' && event.content === reply)
+  assert.ok(native.wire.filter(event => event.type === 'session.input_audio.append').length >= 9)
+})
+
 test('Live discards even quiet samples of a cancelled segment until native silence', () => {
   const rate = 24000
   const silent = audio(rate, false)
@@ -310,34 +369,29 @@ test('mode and persona change at the next connection, profiles persist, and ordi
   assert.ok(readFileSync(join(config.stateDir, 'voicechat.sqlite')))
 })
 
-test('greeting is owner-scoped, validated, and preserved when legacy profile clients save', async t => {
-  const { config, origin, request } = await create(t)
+test('stored and cached profiles with a retired greeting still work without returning it', async t => {
+  const { config, origin, request, upstream } = await create(t)
   const defaults = await request('/api/voicechat/profile').then(response => response.json())
-  assert.equal(defaults.greeting, '你好，今天想聊点什么。')
-  const { greeting: defaultGreeting, ...legacy } = defaults
-  const stored = { ...legacy, name: '旧角色' }
+  assert.equal(Object.hasOwn(defaults, 'greeting'), false)
+  const current = { ...defaults, mode: 'realtime', name: '旧角色', timeZone: 'Asia/Shanghai' }
+  const stored = { ...current, greeting: '历史开场白' }
   const db = new DatabaseSync(join(config.stateDir, 'voicechat.sqlite'))
-  try {
-    db.prepare('INSERT INTO profiles (owner, profile) VALUES (?, ?)').run(ownerA.owner_id, JSON.stringify(stored))
-  } finally {
-    db.close()
-  }
-  assert.deepEqual(await request('/api/voicechat/profile').then(response => response.json()), {
-    ...stored, greeting: defaultGreeting,
-  })
+  t.after(() => db.close())
+  db.prepare('INSERT INTO profiles (owner, profile) VALUES (?, ?)').run(ownerA.owner_id, JSON.stringify(stored))
+  assert.deepEqual(await request('/api/voicechat/profile').then(response => response.json()), current)
+  await connectVoice(t, origin, ownerA, 'legacy-profile')
+  const native = upstream.connections[0]
+  assert.equal(native.live, false)
+  assert.match(native.wire.find(event => event.type === 'session.update').session.instructions, /旧角色/)
+
   const save = body => request('/api/voicechat/profile', { method: 'PUT', body })
-  assert.equal((await save(legacy).then(response => response.json())).greeting, defaultGreeting)
-  for (const greeting of ['  ', '好'.repeat(81)]) {
-    assert.equal((await save({ ...legacy, greeting })).status, 400)
-  }
-  assert.equal((await save({ ...legacy, greeting: '好'.repeat(80) })).status, 200)
-  const customGreeting = '小兴来啦。'
-  assert.equal((await save({ ...legacy, greeting: ` ${customGreeting} ` }).then(response => response.json())).greeting, customGreeting)
-  const saved = await save({ ...legacy, name: '小兴' }).then(response => response.json())
-  assert.equal(saved.greeting, customGreeting)
-  assert.equal(saved.name, '小兴')
-  assert.equal((await authRequest(origin, ownerB)('/api/voicechat/profile').then(response => response.json())).greeting, defaultGreeting)
-  assert.equal((await request('/api/voicechat/profile', { method: 'DELETE' }).then(response => response.json())).greeting, defaultGreeting)
+  const updated = { ...current, name: '小兴' }
+  assert.deepEqual(await save({ ...stored, name: updated.name }).then(response => response.json()), updated)
+  const persisted = db.prepare('SELECT profile FROM profiles WHERE owner=?').get(ownerA.owner_id)
+  assert.deepEqual(JSON.parse(persisted.profile), updated)
+  assert.equal((await save({ ...updated, unknownSetting: true })).status, 400)
+  assert.deepEqual(await authRequest(origin, ownerB)('/api/voicechat/profile').then(response => response.json()), defaults)
+  assert.deepEqual(await request('/api/voicechat/profile', { method: 'DELETE' }).then(response => response.json()), defaults)
 })
 
 for (const mode of ['live', 'realtime']) {

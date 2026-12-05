@@ -58,16 +58,16 @@ export function validTimeZone(value) {
 }
 
 const owner = z.string().regex(/^user_[A-Za-z0-9._-]{1,123}$/)
-const defaultGreeting = '你好，今天想聊点什么。'
 export const profileSchema = z.strictObject({
   mode: z.enum(modes),
   name: z.string().trim().min(1).max(50),
-  greeting: z.string().trim().min(1).max(80).default(defaultGreeting),
+  // Existing SQLite profiles and cached forms may still send this property.
+  greeting: z.unknown().optional(),
   instructions: z.string().trim().min(1).max(1600),
   style: z.string().trim().max(160),
   timeZone: z.string().trim().max(80).refine(value => !value || Boolean(validTimeZone(value))),
   publicSearch: z.boolean(),
-})
+}).transform(({ greeting, ...profile }) => profile)
 
 export function loadSophonConfig(env = process.env) {
   return {
@@ -151,7 +151,6 @@ export function loadConfig(env = process.env) {
     defaults: {
       mode,
       name: '闹闹',
-      greeting: defaultGreeting,
       instructions: '你是闹闹，一个开朗、幽默的语音伙伴，说话简短而自信，像朋友之间的聊天。',
       style: '自然口语，简短清晰，使用用户的语言。',
       timeZone: '',

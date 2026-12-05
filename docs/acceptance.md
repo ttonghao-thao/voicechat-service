@@ -1,5 +1,35 @@
 # 实施计划与验收
 
+## Web 开麦就绪与开场白移除（2026-12-05）
+
+1. 核对浏览器本地合成与 Sophon 的实际协议入口，按 IMG_0523 的无音频、无字幕现象验证开麦依赖。
+2. 移除开场白和对应设置入口，兼容已有 SQLite 角色配置。在 Sophon 就绪且首个 PCM 帧成功发送后显示「麦克风已就绪，可以说话」。
+3. 验证 Live 和 Realtime、延迟上游就绪、麦克风权限、静音重开、设备切换及首帧上行。
+
+IMG_0523 等待期间无开场语音和字幕。旧版通过浏览器 `speechSynthesis` 请求设备合成，先设置播报提示，再等待设备回调。Sophon Live 的 `session.started` 确认会话初始化，`session.commentary.append` 需要当前委派 ID。当前接入缺少原生开场白触发，Realtime 的 `response.create` 用于工具结果续答。 [Sophon Live 协议实现](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/gateway.py#L208-L255)
+
+Chrome 设备切换回归中，重绑默认输出后共享的 `AudioContext` 留在 `suspended`，新麦克风已启用，但 AudioWorklet 没有输出。修复在重绑完成后恢复此前运行的上下文。回归确认 PCM 在同一会话恢复，并且提示随首帧上行重新出现。
+
+Node 28/28、Chrome 4/4、WebKit 26.6 注入麦克风专项 1/1 通过。Chrome 覆盖 Live 与 Realtime、浏览器语音合成不可用、上游延迟、发送缓冲限流、权限拒绝、静音重开和设备切换。WebKit 验证了有声 PCM 到达 Gateway 后可进入待命。Web 生产构建、源码归档补丁应用和静态检查通过。云端部署及 iPhone 真机采集和播放待验收。
+
+## Web 开麦卡在开场白（2026-12-04）
+
+1. 用已连接的受控 Sophon 和不回调结束的设备语音复现开麦等待。核对 `voice.ready`、麦克风启用和首个 PCM 的先后顺序。
+2. 让 Sophon 建链与设备播报并行，设备播报完成、失败或超时后启动麦克风。验证开麦上行、拒绝授权、静音和快速重开。
+
+IMG_0523 对应日志中 Sophon 连接耗时 64 ms，之后 Gateway 收到 `input.unmute`，`providerReady=true`。旧 Web 页面同时启动设备播报和采集，在播报结束前拦截上行 PCM，并把播报等待显示成语音前台连接中。设备报告起声却缺少结束回调时，默认开场白也会等待 25 秒。WebKit 有设备语音合成打断音频采集的公开记录。 [WebKit 记录](https://bugs.webkit.org/show_bug.cgi?id=218815)
+
+旧 Chrome 构建复现了就绪后仍显示连接中以及播报未结束已申请麦克风。修复后，前台连接提示与播报进度各自更新。起声时限为 2 秒，默认开场白的总时限约 5.8 秒。Chrome 4/4 通过，覆盖无起声、已起声无结束、读取音色失败、取消合成抛错、拒绝授权和快速重开。自动化 WebKit 26.6 使用注入麦克风和真实 AudioWorklet，验证缺少结束回调时 Sophon 收到有声 PCM。iPhone 真机设备播报、权限及采集仍需复测。
+
+## Live 用户转写混入上一句播报
+
+1. 复现「你没说地点，我查不了。」的播放和混合输入转写「没说地点，查了。南京。」。核对播放回执、Live ASR 偏移和委派上下文。
+2. 保留浏览器回声消除，依据实际播放区间识别转写中可确认的助手话语。验证纯回声、混合输入、用户打断和正常复述。
+
+IMG_0521 的用户气泡来自 Live 输入 ASR。旧 Gateway 会直接发布该转写，受控 Sophon 重放后复现了混合文字。新 Gateway 根据已确认播放的响应和原生转写时间偏移核对重合的前缀。Chrome 页面和后台委派参考文字均保留「南京。」。纯回声未生成用户气泡，重合期间的不同文字及播放结束后的原句复述均通过回归。`voice.input.playback_echo` 记录播放 ID 和字符数供运维关联。真机外放拾音和实际天气补地点委派仍需复测。 [Sophon 原生转写](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/gateway.py#L410-L437)
+
+Node 22.22.2 的 Node 测试 28/28、Web 生产构建、源码归档补丁应用和 `git diff --check` 均通过。
+
 ## Web 静音与开麦问候（2026-12-04）
 
 1. 扩展已认证的个人配置，验证旧配置、空白与超长文案，以及同页保存后重新开麦。

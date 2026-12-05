@@ -968,18 +968,10 @@ index d75ff94..170d98d 100644
          .then(() => {
            taskCoordinator.announcePendingPermissions()
 diff --git a/web/src/App.jsx b/web/src/App.jsx
-index 8053608..de9fad4 100644
+index 8053608..2bd1410 100644
 --- a/web/src/App.jsx
 +++ b/web/src/App.jsx
-@@ -47,6 +47,7 @@ import useRealtimeVoice, {
-   realtimeModelStatus,
-   shouldClaimReleasedVoice,
- } from './realtime/useRealtimeVoice.js'
-+import useWebGreeting from './realtime/useWebGreeting.js'
- import { requestedSessionId } from './session.js'
- import { initialVoiceEnabled } from './voice-defaults.js'
- import {
-@@ -95,6 +96,7 @@ const initialDesktopSurfaceMode = (
+@@ -95,6 +95,7 @@ const initialDesktopSurfaceMode = (
      : 'orb'
  )
  const activeClientType = gatewayClientType(desktopOrbMode ? 'desktop' : 'web')
@@ -987,7 +979,7 @@ index 8053608..de9fad4 100644
  const activeClientInstanceId = gatewayClientInstanceId()
  const compactVoiceControl = desktopOrbMode || activeClientType === 'mobile'
  const composerEnabled = supportsComposerInput(activeClientType)
-@@ -114,17 +116,12 @@ function modelInputModeList(modes = []) {
+@@ -114,17 +115,12 @@ function modelInputModeList(modes = []) {
      .join(' · ')
  }
 
@@ -1009,7 +1001,7 @@ index 8053608..de9fad4 100644
  }
 
  function labelFor(state) {
-@@ -215,7 +212,8 @@ export default function App() {
+@@ -215,7 +211,8 @@ export default function App() {
      window.addEventListener('languagechange', refreshLanguage)
      return () => window.removeEventListener('languagechange', refreshLanguage)
    }, [])
@@ -1019,33 +1011,28 @@ index 8053608..de9fad4 100644
    const [voiceEnabled, setVoiceEnabled] = useState(() => initialVoiceEnabled({
      desktopOrbMode,
      clientType: activeClientType,
-@@ -223,6 +221,13 @@ export default function App() {
+@@ -223,6 +220,9 @@ export default function App() {
    const [waitingForVoice, setWaitingForVoice] = useState(false)
    const [videoCallOpen, setVideoCallOpen] = useState(false)
    const [messages, setMessages] = useState([])
 +  const [archivedTurns, setArchivedTurns] = useState([])
 +  const webSessionUsed = useRef(session.restored)
 +  const [webInputError, setWebInputError] = useState('')
-+  const {
-+    text: greetingText, ready: greetingReady, speaking: greetingSpeaking,
-+    play: playGreeting, stop: stopGreeting,
-+  } = useWebGreeting(explicitWebSession)
    const [assistantName, setAssistantName] = useState('')
    const [activity, setActivity] = useState(t('正在检查后台 Agent'))
    const [frontend, setFrontend] = useState({ label: 'Realtime Agent' })
-@@ -285,6 +290,11 @@ export default function App() {
+@@ -285,6 +285,10 @@ export default function App() {
    const sessionIdRef = useRef(sessionId)
    sessionIdRef.current = sessionId
    const spriteAnimationCue = spriteAnimationCues[0] || null
 +  const stopDisplacedWebVoice = useCallback(() => {
-+    stopGreeting()
 +    gatewayCommandsRef.current?.stopWebVoice()
 +    webSessionUsed.current = true
-+  }, [stopGreeting])
++  }, [])
 
    useEffect(() => {
      if (!desktopOrbMode) return undefined
-@@ -344,6 +354,7 @@ export default function App() {
+@@ -344,6 +348,7 @@ export default function App() {
 
    const respondToPermission = useCallback(async (taskId, permission, decision) => {
      if (!permission?.id || permission.submitting) return
@@ -1053,7 +1040,7 @@ index 8053608..de9fad4 100644
      setAgentTasks(items => upsertTask(
        items,
        taskId,
-@@ -359,6 +370,7 @@ export default function App() {
+@@ -359,6 +364,7 @@ export default function App() {
      try {
        await gatewayCommandsRef.current?.respondPermission(permission.id, decision)
      } catch (error) {
@@ -1061,7 +1048,7 @@ index 8053608..de9fad4 100644
        if (['permission_not_found', 'task_not_found'].includes(error.code)) {
          setAgentTasks(items => upsertTask(
            items,
-@@ -514,6 +526,7 @@ export default function App() {
+@@ -514,6 +520,7 @@ export default function App() {
    }, [])
 
    const onRealtimeEvent = useCallback(event => {
@@ -1069,7 +1056,7 @@ index 8053608..de9fad4 100644
      if (event.type === 'voice.ready' && typeof event.assistantName === 'string') {
        setAssistantName(event.assistantName)
      }
-@@ -528,6 +541,11 @@ export default function App() {
+@@ -528,6 +535,11 @@ export default function App() {
        setActivity(t('正在听你说'))
      }
      if (event.type === 'gateway.disconnected') {
@@ -1081,7 +1068,7 @@ index 8053608..de9fad4 100644
        setActivity(t('qwen-audio-agent Gateway 已断开，正在重连'))
        setAgentTasks(items => items.map(task => (
          [
-@@ -581,6 +599,7 @@ export default function App() {
+@@ -581,6 +593,7 @@ export default function App() {
        })
      }
      if (event.type === 'voice.deactivated') {
@@ -1089,7 +1076,7 @@ index 8053608..de9fad4 100644
        setVoiceEnabled(false)
        setWaitingForVoice(false)
        setActivity(t('{holder}正在使用语音', { holder: frontendLabel(event.holder) }))
-@@ -590,6 +609,7 @@ export default function App() {
+@@ -590,6 +603,7 @@ export default function App() {
        && event.state === 'busy'
        && voiceEnabled
      ) {
@@ -1097,7 +1084,7 @@ index 8053608..de9fad4 100644
        setVoiceEnabled(false)
        setWaitingForVoice(false)
        setActivity(t('{holder}正在使用语音', { holder: frontendLabel(event.holder) }))
-@@ -839,6 +859,7 @@ export default function App() {
+@@ -839,6 +853,7 @@ export default function App() {
      sessionId,
      updateUserTranscript,
      updateVoiceMessage,
@@ -1105,7 +1092,7 @@ index 8053608..de9fad4 100644
      voiceEnabled,
      waitingForVoice,
      triggerSpriteAnimation,
-@@ -859,9 +880,8 @@ export default function App() {
+@@ -859,9 +874,8 @@ export default function App() {
      enabled: voiceEnabled || voiceEnabledForWakeWord,
      suspended: desktopOrbMode && desktopLifecycle === 'hidden' && !wakeWordEnabled,
      outputMuted: false,
@@ -1116,7 +1103,7 @@ index 8053608..de9fad4 100644
      wakeWordOnly: voiceEnabledForWakeWord,
      clientType: activeClientType,
      clientLabel: gatewayClientLabel(desktopOrbMode ? t('桌面端') : 'WebUI'),
-@@ -871,6 +891,11 @@ export default function App() {
+@@ -871,6 +885,11 @@ export default function App() {
      clientPresence: desktopOrbMode ? (desktopLifecycle === 'hidden' ? 'sleeping' : 'active') : undefined,
      onEvent: onRealtimeEvent,
      onInputError: message => {
@@ -1128,12 +1115,12 @@ index 8053608..de9fad4 100644
        setVoiceEnabled(false)
        setWaitingForVoice(false)
        setActivity(message)
-@@ -920,14 +945,15 @@ export default function App() {
+@@ -920,16 +939,20 @@ export default function App() {
      connectionError: !desktopOrbMode && voiceConnectionError,
      connecting: !desktopOrbMode
        && voiceEnabled
 -      && (!voice.inputReady || !voice.voiceReady),
-+      && (greetingSpeaking || !voice.inputReady || !voice.voiceReady),
++      && (!voice.voiceReady || (!explicitWebSession && !voice.inputReady)),
      ownershipBusy: voice.ownership.state === 'busy',
      voiceState: voice.visualState || voice.state,
      tasksWorking: desktopHasWorkingTasks,
@@ -1141,12 +1128,19 @@ index 8053608..de9fad4 100644
    let microphoneStatus = ''
    if (!desktopOrbMode && voiceEnabled) {
 -    if (!voice.inputReady) microphoneStatus = t('正在启动麦克风')
-+    if (greetingSpeaking) microphoneStatus = t('正在播报开场白')
-+    else if (!voice.inputReady) microphoneStatus = t('正在启动麦克风')
-     else if (!voice.voiceReady) microphoneStatus = labelFor('connecting')
-     else if (orbVisualState === 'idle') microphoneStatus = t('麦克风已就绪，可以说话')
+-    else if (!voice.voiceReady) microphoneStatus = labelFor('connecting')
+-    else if (orbVisualState === 'idle') microphoneStatus = t('麦克风已就绪，可以说话')
++    if (!voice.inputReady || (explicitWebSession && voice.voiceReady && !voice.inputStreaming)) {
++      microphoneStatus = t('正在启动麦克风')
++    } else if (!voice.voiceReady) {
++      microphoneStatus = labelFor('connecting')
++    } else if (orbVisualState === 'idle') {
++      microphoneStatus = t('麦克风已就绪，可以说话')
++    }
    }
-@@ -1118,31 +1144,72 @@ export default function App() {
+   const authorizationTask = agentTasks.find(
+     task => task.authorization?.status === 'pending',
+@@ -1118,31 +1141,70 @@ export default function App() {
      .replace(/\s+Realtime\b/gi, '')
      .trim()
 
@@ -1172,7 +1166,6 @@ index 8053608..de9fad4 100644
 +  }
 +
 +  const closeWebSession = (keepHistory = true) => {
-+    stopGreeting()
 +    const interrupted = voice.stopWebVoice()
 +    const finished = keepHistory ? buildConversationTurns(
 +      messages.filter(message => !message.live && !message.interrupted
@@ -1203,7 +1196,7 @@ index 8053608..de9fad4 100644
    }
 
    const enableVoice = () => {
-+    if (explicitWebSession && (voiceEnabled || !greetingReady)) return
++    if (explicitWebSession && voiceEnabled) return
      if (!voice.activateAudio()) return
 -    if (voice.ownership.state === 'busy') {
 +    if (!explicitWebSession && voice.ownership.state === 'busy') {
@@ -1217,12 +1210,11 @@ index 8053608..de9fad4 100644
 +      if (webSessionUsed.current) closeWebSession()
 +      webSessionUsed.current = true
 +      voice.startWebVoice()
-+      playGreeting(voice.allowWebVoiceAudio)
 +    }
      setVoiceEnabled(true)
    }
 
-@@ -1150,6 +1217,10 @@ export default function App() {
+@@ -1150,6 +1212,10 @@ export default function App() {
      : waitingForVoice ? t('取消等待') : t('开启麦克风')
 
    const disableVoice = () => {
@@ -1233,7 +1225,7 @@ index 8053608..de9fad4 100644
      setWaitingForVoice(false)
      setVoiceEnabled(false)
      setActivity(t('待命'))
-@@ -1159,13 +1230,16 @@ export default function App() {
+@@ -1159,13 +1225,16 @@ export default function App() {
      // Sending is a browser user gesture, so it is also the earliest reliable
      // point to unlock audio playback while the microphone remains muted.
      voice.activateAudio()
@@ -1251,7 +1243,7 @@ index 8053608..de9fad4 100644
 
    const beginOrbDrag = event => {
      const bridge = window.qwenAudioAgentDesktop
-@@ -1400,13 +1474,13 @@ export default function App() {
+@@ -1400,13 +1469,13 @@ export default function App() {
      </div>}
    </aside>
 
@@ -1267,26 +1259,18 @@ index 8053608..de9fad4 100644
      <MessageContent
        role={message.role}
        content={message.content}
-@@ -1467,6 +1541,7 @@ export default function App() {
-           waitingForVoice ? 'waiting' : '',
-         ].filter(Boolean).join(' ')}
-         aria-label={voiceControlLabel}
-+        disabled={explicitWebSession && !voiceEnabled && !greetingReady}
-         title={compactVoiceControl ? voiceControlLabel : undefined}
-         onClick={() => {
-           if (voiceEnabled || waitingForVoice) {
-@@ -1511,8 +1586,8 @@ export default function App() {
+@@ -1511,8 +1580,8 @@ export default function App() {
            <span />
          </button>
          <p>VOICE FRONTEND</p>
 -        <h1>{t('你好，今天想聊点什么。')}</h1>
 -        <small>{voice.error || microphoneStatus || activity}</small>
-+        <h1>{explicitWebSession ? greetingText : t('你好，今天想聊点什么。')}</h1>
-+        <small>{webInputError || voice.error || microphoneStatus || activity}</small>
++        {!explicitWebSession && <h1>{t('你好，今天想聊点什么。')}</h1>}
++        <small role={explicitWebSession ? 'status' : undefined}>{webInputError || voice.error || microphoneStatus || activity}</small>
        </div>
 
        <div
-@@ -1527,17 +1602,17 @@ export default function App() {
+@@ -1527,17 +1596,17 @@ export default function App() {
            )
          }}
        >
@@ -1308,45 +1292,8 @@ index 8053608..de9fad4 100644
          </section>)}
        </div>
 
-diff --git a/web/src/i18n.js b/web/src/i18n.js
-index 4b8102b..2660fb0 100644
---- a/web/src/i18n.js
-+++ b/web/src/i18n.js
-@@ -12,6 +12,7 @@ const translations = {
-   '正在启动': 'Starting',
-   '正在连接语音前台': 'Connecting voice frontend',
-   '正在启动麦克风': 'Starting microphone',
-+  '正在播报开场白': 'Playing greeting',
-   '麦克风已就绪，可以说话': 'Microphone ready. You can speak.',
-   '助手': 'Assistant',
-   '其他入口正在使用': 'In use by another client',
-diff --git a/web/src/realtime/microphone-audio-worklet-processor.js b/web/src/realtime/microphone-audio-worklet-processor.js
-index 8998e45..6abaa57 100644
---- a/web/src/realtime/microphone-audio-worklet-processor.js
-+++ b/web/src/realtime/microphone-audio-worklet-processor.js
-@@ -9,6 +9,7 @@ class MicrophoneAudioWorkletProcessor extends AudioWorkletProcessor {
-       this.port.postMessage({
-         type: 'samples',
-         samples: samples.buffer,
-+        captureTime: currentTime,
-       }, [samples.buffer])
-     }
-
-diff --git a/web/src/realtime/microphone-audio-worklet.js b/web/src/realtime/microphone-audio-worklet.js
-index a0023c2..04308e9 100644
---- a/web/src/realtime/microphone-audio-worklet.js
-+++ b/web/src/realtime/microphone-audio-worklet.js
-@@ -53,7 +53,7 @@ export async function createMicrophoneAudioWorkletNode({
-   const handleMessage = event => {
-     if (closed || event?.data?.type !== 'samples') return
-     const samples = toSamples(event.data.samples)
--    if (samples?.length) onSamples(samples)
-+    if (samples?.length) onSamples(samples, event.data.captureTime)
-   }
-   node.port.addEventListener?.('message', handleMessage)
-   if (!node.port.addEventListener) node.port.onmessage = handleMessage
 diff --git a/web/src/realtime/useRealtimeVoice.js b/web/src/realtime/useRealtimeVoice.js
-index 3e4b0b4..9d99301 100644
+index 3e4b0b4..da14458 100644
 --- a/web/src/realtime/useRealtimeVoice.js
 +++ b/web/src/realtime/useRealtimeVoice.js
 @@ -235,6 +235,7 @@ export default function useRealtimeVoice({
@@ -1357,17 +1304,24 @@ index 3e4b0b4..9d99301 100644
    wakeWordOnly = false,
    clientType = 'web',
    clientLabel = 'WebUI',
-@@ -295,6 +296,9 @@ export default function useRealtimeVoice({
+@@ -254,6 +255,7 @@ export default function useRealtimeVoice({
+     createGatewayClientState,
+   )
+   const [inputReady, setInputReady] = useState(false)
++  const [streamingConnection, setStreamingConnection] = useState(null)
+   const [imageBufferAvailable, setImageBufferAvailable] = useState(false)
+   const additionalCapabilitiesSignature = JSON.stringify(additionalCapabilities)
+   const clientToolsSignature = JSON.stringify(clientTools)
+@@ -295,6 +297,8 @@ export default function useRealtimeVoice({
    )].sort().join(',')
    const enabledRef = useRef(enabled)
    const inputReadyRef = useRef(false)
 +  const stopCaptureRef = useRef(null)
 +  const webVoiceRequestedRef = useRef(false)
-+  const webAudioAfterRef = useRef(Infinity)
    const outputMutedRef = useRef(outputMuted)
    const mutedPlaybackResponses = useRef(new Set())
    const manualInputPendingRef = useRef(false)
-@@ -366,6 +370,25 @@ export default function useRealtimeVoice({
+@@ -366,6 +370,18 @@ export default function useRealtimeVoice({
      }
    }, [])
 
@@ -1380,20 +1334,13 @@ index 3e4b0b4..9d99301 100644
 +
 +  const startWebVoice = () => {
 +    webVoiceRequestedRef.current = true
-+    webAudioAfterRef.current = Infinity
 +    startWebConnection()
-+  }
-+
-+  const allowWebVoiceAudio = () => {
-+    if (webVoiceRequestedRef.current) {
-+      webAudioAfterRef.current = audioRef.current?.currentTime ?? 0
-+    }
 +  }
 +
    const publishClientEvent = useCallback((name, data = {}, deliveryHint) => (
      sendSocketEvent({
        type: GatewayClientProtocolEvent.CLIENT_EVENT_PUBLISH,
-@@ -446,8 +469,28 @@ export default function useRealtimeVoice({
+@@ -446,8 +462,27 @@ export default function useRealtimeVoice({
        failedResponses: new Set(),
        queue: null,
      }
@@ -1403,7 +1350,6 @@ index 3e4b0b4..9d99301 100644
 +  const stopWebVoice = () => {
 +    const wasRequested = webVoiceRequestedRef.current
 +    webVoiceRequestedRef.current = false
-+    webAudioAfterRef.current = Infinity
 +    stopCaptureRef.current?.()
 +    pendingManualInputsRef.current = []
 +    releaseManualInputGuard()
@@ -1422,7 +1368,7 @@ index 3e4b0b4..9d99301 100644
    const finishPlaybackIfReady = useCallback(responseId => {
      if (!responseId) return
      const playback = playbackRef.current
-@@ -683,6 +726,7 @@ export default function useRealtimeVoice({
+@@ -683,6 +718,7 @@ export default function useRealtimeVoice({
    useEffect(() => {
      const mutedResponses = mutedPlaybackResponses.current
      const handleEvent = event => {
@@ -1430,17 +1376,7 @@ index 3e4b0b4..9d99301 100644
        dispatchClientState(event)
        if (event.type === GatewayServerEvent.VOICE_READY) environmentState.setReady(true)
        if (event.type === GatewayServerEvent.VOICE_CONNECTION && event.state !== 'connected') {
-@@ -735,7 +779,8 @@ export default function useRealtimeVoice({
-         stopPlayback(event.reason || '')
-       }
-       if (event.type === GatewayServerEvent.AUDIO_DELTA) {
--        if (outputMutedRef.current || !audioRef.current) {
-+        if (outputMutedRef.current || !audioRef.current
-+          || (explicitWebSession && webVoiceRequestedRef.current && webAudioAfterRef.current === Infinity)) {
-           consumeMutedAudio(event.responseId)
-         } else {
-           play(event.audio, event.sampleRate, event.responseId)
-@@ -765,7 +810,9 @@ export default function useRealtimeVoice({
+@@ -765,7 +801,9 @@ export default function useRealtimeVoice({
        locale: navigator.language,
        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
        configure: () => {
@@ -1451,7 +1387,7 @@ index 3e4b0b4..9d99301 100644
            enabled: enabledRef.current,
            inputReady: inputReadyRef.current,
            inputOnlyMute,
-@@ -791,11 +838,11 @@ export default function useRealtimeVoice({
+@@ -791,11 +829,11 @@ export default function useRealtimeVoice({
        },
        onEvent: handleEvent,
        onAction: event => clientActionRef.current?.(event),
@@ -1467,7 +1403,7 @@ index 3e4b0b4..9d99301 100644
          if (!['ready', 'connected'].includes(status.state)) environmentState.setReady(false)
          if (['connected', 'unavailable', 'disconnected', 'occupied', 'replaced', 'revoked'].includes(status.state)) {
            inputConnectionRef.current = null
-@@ -809,6 +856,10 @@ export default function useRealtimeVoice({
+@@ -809,6 +847,10 @@ export default function useRealtimeVoice({
          } else if (status.state === 'ready') {
            takeoverRef.current = false
            publishPresence()
@@ -1478,7 +1414,7 @@ index 3e4b0b4..9d99301 100644
            setImageBufferAvailable(
              status.event?.capabilities?.includes(
                GatewayClientCapability.INPUT_IMAGE_BUFFER,
-@@ -826,10 +877,8 @@ export default function useRealtimeVoice({
+@@ -826,10 +868,8 @@ export default function useRealtimeVoice({
            setImageBufferAvailable(false)
            releaseManualInputGuard()
            stopPlayback()
@@ -1491,7 +1427,7 @@ index 3e4b0b4..9d99301 100644
            setError(t('实时语音连接中断，正在重连'))
            setVisualError(true)
            eventRef.current?.(disconnectedEvent)
-@@ -849,11 +898,10 @@ export default function useRealtimeVoice({
+@@ -849,11 +889,10 @@ export default function useRealtimeVoice({
                  : '当前设备的访问权限已被撤销，请重新配对',
            ))
            setVisualError(true)
@@ -1506,7 +1442,7 @@ index 3e4b0b4..9d99301 100644
              takeoverRef.current = true
              setConnectionAttempt(value => value + 1)
            }
-@@ -887,6 +935,7 @@ export default function useRealtimeVoice({
+@@ -887,6 +926,7 @@ export default function useRealtimeVoice({
      clientStatesSignature,
      clientType,
      environmentState,
@@ -1514,7 +1450,7 @@ index 3e4b0b4..9d99301 100644
      consumeMutedAudio,
      finishMutedAudio,
      inputOnlyMute,
-@@ -895,6 +944,7 @@ export default function useRealtimeVoice({
+@@ -895,6 +935,7 @@ export default function useRealtimeVoice({
      releaseManualInputGuard,
      flushPendingManualInputs,
      sessionId,
@@ -1522,7 +1458,7 @@ index 3e4b0b4..9d99301 100644
      stopPlayback,
    ])
 
-@@ -919,37 +969,32 @@ export default function useRealtimeVoice({
+@@ -919,37 +960,32 @@ export default function useRealtimeVoice({
      if (!enabled || suspended) {
        inputReadyRef.current = false
        setInputReady(false)
@@ -1570,7 +1506,7 @@ index 3e4b0b4..9d99301 100644
        setError(message)
        setVisualError(true)
        inputErrorRef.current?.(message)
-@@ -972,9 +1017,15 @@ export default function useRealtimeVoice({
+@@ -972,9 +1008,15 @@ export default function useRealtimeVoice({
          const context = audioRef.current
          if (!context) throw unsupportedInput(t('无法初始化实时语音播放'))
          if (context.state === 'suspended') await context.resume()
@@ -1586,19 +1522,48 @@ index 3e4b0b4..9d99301 100644
          const wakeWordResampler = createStreamingResampler()
          const inputResampler = createStreamingResampler()
          const pendingSamples = []
-@@ -1020,8 +1071,9 @@ export default function useRealtimeVoice({
-           const worklet = await createMicrophoneAudioWorkletNode({
+@@ -984,11 +1026,16 @@ export default function useRealtimeVoice({
+         let inputResamplerSocket = null
+         let inputResamplerConnection = null
+         let inputAudioSender = null
++        let sentFirstPcm = false
+         let source
+         let processor
+         let closeProcessor = () => {}
+         let captureClosed = false
+         const resetInputSender = () => {
++          if (sentFirstPcm) {
++            sentFirstPcm = false
++            setStreamingConnection(null)
++          }
+           inputResampler.reset()
+           inputResamplerSocket = null
+           inputResamplerConnection = null
+@@ -1000,7 +1047,12 @@ export default function useRealtimeVoice({
+         const sendSamples = (samples, rate) => {
+           const audio = inputResampler.process(samples, context.sampleRate, rate)
+           if (!audio.length) return true
+-          return inputAudioSender.send({ type: GatewayClientEvent.AUDIO_APPEND, audio: pcmBase64(audio) })
++          const sent = inputAudioSender.send({ type: GatewayClientEvent.AUDIO_APPEND, audio: pcmBase64(audio) })
++          if (sent && explicitWebSession && !sentFirstPcm) {
++            sentFirstPcm = true
++            setStreamingConnection(inputResamplerConnection)
++          }
++          return sent
+         }
+         const sendPendingSamples = rate => {
+           const buffered = new Float32Array(pendingSampleCount)
+@@ -1021,7 +1073,8 @@ export default function useRealtimeVoice({
              context,
              moduleUrl: microphoneAudioWorkletProcessorUrl,
--            onSamples: rawSamples => {
+             onSamples: rawSamples => {
 -              if (captureClosed) return
-+            onSamples: (rawSamples, captureTime) => {
 +              if (captureClosed || disposed) return
-+              if (explicitWebSession && (!webVoiceRequestedRef.current || !(captureTime > webAudioAfterRef.current))) return
++              if (explicitWebSession && !webVoiceRequestedRef.current) return
                const samples = microphoneSamplesDuringManualInput(
                  rawSamples,
                  manualInputPendingRef.current,
-@@ -1065,6 +1117,7 @@ export default function useRealtimeVoice({
+@@ -1065,6 +1118,7 @@ export default function useRealtimeVoice({
            })
            processor = worklet.node
            closeProcessor = worklet.close
@@ -1606,7 +1571,7 @@ index 3e4b0b4..9d99301 100644
            source.connect(processor)
            processor.connect(context.destination)
            return {
-@@ -1085,6 +1138,8 @@ export default function useRealtimeVoice({
+@@ -1085,6 +1139,8 @@ export default function useRealtimeVoice({
            closeProcessor()
            source?.disconnect()
            throw error
@@ -1615,7 +1580,7 @@ index 3e4b0b4..9d99301 100644
          }
        },
        onState: captureState => {
-@@ -1112,17 +1167,23 @@ export default function useRealtimeVoice({
+@@ -1112,17 +1168,23 @@ export default function useRealtimeVoice({
      }
      document.addEventListener('visibilitychange', handleVisibilityChange)
 
@@ -1640,7 +1605,7 @@ index 3e4b0b4..9d99301 100644
      inputOnlyMute,
      sendSocketEvent,
      sessionId,
-@@ -1130,13 +1191,13 @@ export default function useRealtimeVoice({
+@@ -1130,13 +1192,13 @@ export default function useRealtimeVoice({
    ])
 
    useEffect(() => {
@@ -1656,7 +1621,7 @@ index 3e4b0b4..9d99301 100644
 
    useEffect(() => {
      if (!suspended) return
-@@ -1197,18 +1258,19 @@ export default function useRealtimeVoice({
+@@ -1197,18 +1259,19 @@ export default function useRealtimeVoice({
        type: GatewayClientEvent.INPUT_MESSAGE,
        parts,
      }
@@ -1679,155 +1644,44 @@ index 3e4b0b4..9d99301 100644
 
    const sendImageFrame = useCallback((image, occurredAt = Date.now()) => {
      const client = socketRef.current
-@@ -1247,6 +1309,9 @@ export default function useRealtimeVoice({
+@@ -1239,6 +1302,7 @@ export default function useRealtimeVoice({
+     state,
+     visualState: visualVoiceState(state),
+     inputReady,
++    inputStreaming: streamingConnection !== null && streamingConnection === inputConnectionRef.current,
+     voiceReady,
+     imageBufferAvailable,
+     error,
+@@ -1247,6 +1311,8 @@ export default function useRealtimeVoice({
      wakeWordActive,
      ownership,
      activateAudio,
 +    startWebVoice,
-+    allowWebVoiceAudio,
 +    stopWebVoice,
      interrupt,
      wake,
      publishClientEvent,
-diff --git a/web/src/realtime/useWebGreeting.js b/web/src/realtime/useWebGreeting.js
-new file mode 100644
-index 0000000..9f51331
---- /dev/null
-+++ b/web/src/realtime/useWebGreeting.js
-@@ -0,0 +1,123 @@
-+import { useCallback, useEffect, useRef, useState } from 'react'
-+import { gatewayFetch } from '../gateway-transport.js'
-+
-+const DEFAULT_GREETING = '你好，今天想聊点什么。'
-+const PROFILE_TIMEOUT_MS = 2000
-+const SPEECH_START_TIMEOUT_MS = 2000
-+const SPEECH_END_TIMEOUT_MS = 25000
-+
-+function greetingValue(value) {
-+  const text = typeof value === 'string' ? value.trim() : ''
-+  return text.length > 0 && text.length <= 80 ? text : null
-+}
-+
-+export default function useWebGreeting(enabled) {
-+  const nextText = useRef(DEFAULT_GREETING)
-+  const activeSpeech = useRef(null)
-+  const [greeting, setGreeting] = useState(DEFAULT_GREETING)
-+  const [ready, setReady] = useState(!enabled)
-+  const [speaking, setSpeaking] = useState(false)
-+
-+  useEffect(() => {
-+    if (!enabled) return undefined
-+    window.speechSynthesis?.getVoices?.()
-+    const controller = new AbortController()
-+    let disposed = false
-+    const timeout = setTimeout(() => {
-+      controller.abort()
-+      if (!disposed) setReady(true)
-+    }, PROFILE_TIMEOUT_MS)
-+    const onProfileSaved = event => {
-+      if (window.parent === window
-+        || event.source !== window.parent
-+        || event.origin !== window.location.origin
-+        || event.data?.type !== 'voicechat.profile.saved') return
-+      const text = greetingValue(event.data.greeting)
-+      if (!text) return
-+      controller.abort()
-+      clearTimeout(timeout)
-+      nextText.current = text
-+      setReady(true)
-+    }
-+    window.addEventListener('message', onProfileSaved)
-+    gatewayFetch('/api/voicechat/profile', { signal: controller.signal, cache: 'no-store' })
-+      .then(response => response.ok ? response.json() : null)
-+      .then(profile => {
-+        const text = greetingValue(profile?.greeting)
-+        if (!text || controller.signal.aborted) return
-+        nextText.current = text
-+        setGreeting(text)
-+      })
-+      .catch(() => {})
-+      .finally(() => {
-+        clearTimeout(timeout)
-+        if (!disposed) setReady(true)
-+      })
-+    return () => {
-+      disposed = true
-+      clearTimeout(timeout)
-+      controller.abort()
-+      window.removeEventListener('message', onProfileSaved)
-+    }
-+  }, [enabled])
-+
-+  const stop = useCallback(() => {
-+    activeSpeech.current?.cancel()
-+    setSpeaking(false)
-+  }, [])
-+
-+  useEffect(() => () => { activeSpeech.current?.cancel() }, [])
-+
-+  const play = useCallback(onFinished => {
-+    const text = nextText.current
-+    setGreeting(text)
-+    const synth = window.speechSynthesis
-+    const Utterance = window.SpeechSynthesisUtterance
-+    const language = /\p{Script=Han}/u.test(text) ? 'zh-CN' : document.documentElement.lang || navigator.language || 'en'
-+    const localVoices = synth?.getVoices?.().filter(voice => voice.localService) || []
-+    const languageCode = language.toLowerCase()
-+    const voice = localVoices.find(item => item.lang.toLowerCase() === languageCode)
-+      || localVoices.find(item => item.lang.toLowerCase().split('-')[0] === languageCode.split('-')[0])
-+    if (!Utterance || !voice) {
-+      onFinished()
-+      return
-+    }
-+
-+    const utterance = new Utterance(text)
-+    utterance.voice = voice
-+    utterance.lang = voice.lang
-+    const speech = { cancel: () => finish(true, false) }
-+    let startTimer
-+    let endTimer
-+    const finish = (cancel, advance = true) => {
-+      if (activeSpeech.current !== speech) return
-+      activeSpeech.current = null
-+      clearTimeout(startTimer)
-+      clearTimeout(endTimer)
-+      utterance.onstart = null
-+      utterance.onend = null
-+      utterance.onerror = null
-+      if (cancel) synth.cancel()
-+      if (advance) {
-+        setSpeaking(false)
-+        onFinished()
-+      }
-+    }
-+    activeSpeech.current = speech
-+    setSpeaking(true)
-+    utterance.onstart = () => {
-+      clearTimeout(startTimer)
-+      endTimer = setTimeout(() => finish(true), SPEECH_END_TIMEOUT_MS)
-+    }
-+    utterance.onend = () => finish(false)
-+    utterance.onerror = () => finish(false)
-+    startTimer = setTimeout(() => finish(true), SPEECH_START_TIMEOUT_MS)
-+    try {
-+      synth.speak(utterance)
-+    } catch {
-+      finish(true)
-+    }
-+  }, [])
-+
-+  return { text: greeting, ready, speaking, play, stop }
-+}
-diff --git a/web/src/styles.css b/web/src/styles.css
-index 700951a..2eb5e50 100644
---- a/web/src/styles.css
-+++ b/web/src/styles.css
-@@ -519,7 +519,7 @@ header .ghost.active { color: white; border-color: #785cf480; background: #785cf
+diff --git a/web/src/realtime/playback-lifecycle.js b/web/src/realtime/playback-lifecycle.js
+index bb3126c..16137a9 100644
+--- a/web/src/realtime/playback-lifecycle.js
++++ b/web/src/realtime/playback-lifecycle.js
+@@ -49,6 +49,7 @@ export async function followDefaultAudioOutput(context) {
+   if (typeof context.setSinkId !== 'function') return false
 
- .hero { flex: 0 0 auto; text-align: center; }
- .hero p { margin: 22px 0 7px; color: #8e7ed0; font-size: 9px; letter-spacing: .23em; }
--.hero h1 { margin: 0; font-size: clamp(28px, 5vw, 42px); letter-spacing: -.045em; }
-+.hero h1 { margin: 0; font-size: clamp(28px, 5vw, 42px); letter-spacing: -.045em; overflow-wrap: anywhere; }
- .hero small { display: block; min-height: 18px; margin-top: 12px; color: #777582; }
-
- .orb {
+   const previous = contextSinkId(context)
++  const wasRunning = context.state === 'running'
+   try {
+     try {
+       await applySinkId(context, { type: 'none' })
+@@ -64,5 +65,11 @@ export async function followDefaultAudioOutput(context) {
+       // Best-effort restore; the caller keeps the existing context.
+     }
+     return false
++  } finally {
++    // Chromium can leave the shared capture and playback graph suspended
++    // after routing through a silent sink.
++    if (wasRunning && context.state === 'suspended') {
++      await context.resume().catch(() => {})
++    }
+   }
+ }
