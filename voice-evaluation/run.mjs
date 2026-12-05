@@ -93,6 +93,7 @@ function wireObserver(page) {
   const events = []
   const received = new Map()
   const errors = []
+  const taskProgress = { active: new Set(), finishedAt: 0 }
   page.on('pageerror', error => errors.push({ at: Date.now(), type: 'pageerror', message: redact(error.message) }))
   page.on('console', message => {
     if (message.type() === 'error') errors.push({ at: Date.now(), type: 'console', message: redact(message.text()) })
@@ -125,6 +126,12 @@ function wireObserver(page) {
         if (value.type.startsWith('task.') && typeof value.task === 'object' && value.task) {
           event.task = Object.fromEntries(['id','phase','status','title','summary','detail','errorCode']
             .filter(k => typeof value.task[k] === 'string').map(k => [k, redact(value.task[k])]))
+          const { id, status } = event.task
+          if (id && ['queued', 'running', 'cancelling'].includes(status)) taskProgress.active.add(id)
+          if (id && ['completed', 'failed', 'cancelled'].includes(status)) {
+            taskProgress.active.delete(id)
+            taskProgress.finishedAt = event.at
+          }
         }
         if (typeof value.audio === 'string') {
           const buffer = Buffer.from(value.audio, 'base64')
@@ -147,7 +154,7 @@ function wireObserver(page) {
       })
     }
   })
-  return { events, received, errors }
+  return { events, received, errors, taskProgress }
 }
 
 async function connect(context) {
@@ -202,11 +209,13 @@ async function taskDetails(page, events) {
   }))
 }
 
-async function waitForReply(frame, spec, anchor) {
+async function waitForReply(frame, spec, anchor, taskProgress) {
   return await waitFor(async () => {
     const state = await frame.evaluate(() => window.voiceEvaluation.stats())
-    if (Date.now() < anchor + (spec.minAfterMs || 0)) return false
-    return state.lastSignalAt >= anchor - 250
+    if (taskProgress.active.size || Date.now() < anchor + (spec.minAfterMs || 0)) return false
+    // Progress audio may go quiet while a delegated answer is still pending.
+    const outputAnchor = Math.max(anchor, taskProgress.finishedAt)
+    return state.lastSignalAt >= outputAnchor - 250
       && Date.now() - state.lastSignalAt > spec.quietMs
       && state
   }, spec.timeoutMs)
@@ -222,18 +231,27 @@ async function voiceCase(context, spec, dir, auth) {
   if (spec.explore && !explorerReady()) {
     return { state: 'BLOCKED', reason: '自主探索需要独立的本机 Ollama、Whisper 模型和 TTS' }
   }
+  const source = process.env.VOICE_EVAL_INPUT_DIR && join(process.env.VOICE_EVAL_INPUT_DIR, spec.id)
+  const recordedCase = source && join(source, 'case.json')
+  const questions = spec.utterances.map(speechText => speechText.replace('|', `（停顿 ${spec.pauseMs ?? 2000}ms）`))
+  if (recordedCase && existsSync(recordedCase)) {
+    const original = JSON.parse(readFileSync(recordedCase, 'utf8'))
+    if (original.scenario !== spec.id || questions.some((question, index) => original.inputs?.[index]?.text !== question)) {
+      return { state: 'BLOCKED', reason: '原录音的场景或问题版本与当前用例不符' }
+    }
+  }
   const inputs = spec.utterances.map((speechText, index) => {
     const file = 'input-' + (index + 1) + '.wav'
-    if (process.env.VOICE_EVAL_INPUT_DIR) {
-      copyFileSync(join(process.env.VOICE_EVAL_INPUT_DIR, spec.id, file), join(dir, file))
+    if (source) {
+      copyFileSync(join(source, file), join(dir, file))
     } else {
       speech(speechText, join(dir, file), spec.noiseDb, spec.pauseMs)
     }
-    return { text: speechText.replace('|', `（停顿 ${spec.pauseMs ?? 2000}ms）`), file }
+    return { text: questions[index], file }
   })
   await context.grantPermissions(['microphone'])
   await context.addInitScript(instrumentBrowserAudio, { inject: true })
-  const { page, frame, events, received, errors } = await connect(context)
+  const { page, frame, events, received, errors, taskProgress } = await connect(context)
   const readyStart = Date.now()
   let ready
   let mute
@@ -276,7 +294,7 @@ async function voiceCase(context, spec, dir, auth) {
           }
         }
       } else {
-        observed = await waitForReply(frame, spec, input.end)
+        observed = await waitForReply(frame, spec, input.end, taskProgress)
       }
       windows.push({ start: input.start, end: Date.now(), observed: Boolean(observed), interrupt })
       snapshots.push(await currentDOM(frame))
@@ -374,6 +392,8 @@ async function voiceCase(context, spec, dir, auth) {
   } else if (!inputs.length) {
     state = silentResponse ? 'FAIL' : rendered.length ? 'PASS' : 'UNCERTAIN'
     reason = silentResponse ? '静音期间出现输出' : rendered.length ? '静音窗口没有播放能量' : '没有可验证的播放采样'
+  } else if (windows.some(window => window.interrupt && !window.observed)) {
+    reason = '观察窗口内未取得可打断的旧播报'
   } else if (inputs.some(input => !input.start) || windows.some(window => !window.observed)) {
     state = 'FAIL'
     reason = '在场景观察窗口内未确认预期语音响应或打断前提'

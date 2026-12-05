@@ -10,6 +10,7 @@ const turnIdleMs = 12_000
 const playbackStartToleranceMs = 150
 const playbackEchoTailMs = 300
 const captionSettleMs = 350
+const captionRestartArrivalMs = 150
 const acousticOverlapMs = 300
 const inputQuietMs = 450
 const deliveryPollMs = 100
@@ -244,6 +245,43 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       g.lastLiveOutputMono = null
     }
 
+    function rejoinCaptionTurn(g, caption, end, gap) {
+      const acousticTurn = g.liveTurn
+      if (!acousticTurn || acousticTurn !== g.turn || acousticTurn === caption.turn
+        || acousticTurn.delegationId || acousticTurn.transcript
+        || g.readyMono + end < acousticTurn.startedMono - playbackStartToleranceMs) return
+      const [match, additional] = [...g.responses].filter(([, item]) => item.turn === acousticTurn)
+      const response = match?.[1]
+      // The provider can start audio just before releasing ASR for its input.
+      // Only move the presentation while no assistant text or task link exists.
+      if (additional || (response && (caption.turn.delegationId || response.message.revision || response.liveResult || response.invalidated
+        || response.outputClosed || response.playbackEnded || response.playbackPhase === 'started'))) return
+      if (response) {
+        const previous = g.assistantMessages.get(caption.turn.id)
+        if (previous && !terminalMessage.has(previous.status)) {
+          response.message = previous
+          response.baseContent = previous.content
+        } else {
+          response.message.turnId = caption.turn.id
+          smallSet(g.assistantMessages, caption.turn.id, response.message)
+        }
+        response.turn = caption.turn
+        if (response.voiced) caption.turn.audioObserved = true
+        g.assistantMessages.delete(acousticTurn.id)
+      }
+      acousticTurn.status = 'observed'
+      acousticTurn.finishedAt = clock.now().valueOf()
+      record(acousticTurn, 'voice.input.caption_merged', { displayTurnId: caption.turn.id, gapMs: gap, responseId: match?.[0] })
+      g.turn = g.liveTurn = caption.turn
+      caption.inputSequence = g.inputSequence
+      if (!caption.turn.delegationId) {
+        caption.turn.endedMono = acousticTurn.endedMono
+        caption.turn.endedAt = acousticTurn.endedAt
+      }
+      clearTimeout(g.timers.get(caption.turn))
+      g.timers.delete(caption.turn)
+    }
+
     function observeCaption(g, event) {
       const text = typeof event.delta === 'string' ? event.delta.slice(0, 96) : ''
       if (!text || !Number.isFinite(event.startMs) || !Number.isFinite(event.endMs)
@@ -257,16 +295,34 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const rangeKey = JSON.stringify([start, end, text])
       if (g.transcriptRanges.has(rangeKey)) return
       smallSet(g.transcriptRanges, rangeKey, true, 512)
-      if (start < g.captionWatermark) {
+      const gap = prev ? start - prev.end : 0
+      const arrivalGap = prev ? now - prev.received : 0
+      const questionEnded = /[？?]\s*$/u.test(prev?.text || '')
+      const newAcousticInput = prev && prev.inputSequence !== g.inputSequence
+      const separated = gap > 120
+      // Native offsets can restart between recognition bursts. Inside one
+      // burst, preserve timestamp ordering and its explicit question breaks.
+      const separateEarlierRange = prev && end <= prev.start && arrivalGap >= captionRestartArrivalMs
+      const restart = prev?.parts.length && start < prev.end
+        && (arrivalGap >= captionSettleMs || separateEarlierRange)
+      const nextInOrder = gap >= 0 && (arrivalGap < captionRestartArrivalMs || separated || newAcousticInput)
+      const nextQuestion = questionEnded && /^[\p{L}\p{N}]/u.test(text)
+        && (nextInOrder || (!prev.sealed && separateEarlierRange))
+      const nextAfterStop = prev && prev.inputSequence <= (g.pausedAtSequence ?? -1)
+        && g.inputSequence > g.pausedAtSequence && arrivalGap >= captionSettleMs
+        && g.readyMono + end >= (g.voiceStart?.mono ?? Infinity) - playbackStartToleranceMs
+      const newAcousticSentence = prev && (prev.sealed || newAcousticInput) && separated
+        && (sentenceEnd.test(prev.text) || prev.turn.audioObserved)
+      const independent = nextQuestion || nextAfterStop || newAcousticSentence
+      const resetWatermark = restart && (nextQuestion || nextAfterStop)
+      if (start < g.captionWatermark && !resetWatermark) {
         if (prev) record(prev.turn, 'voice.input.fragment_ignored', { startMs: start, endMs: end, reason: 'sealed_range' })
         return
       }
-      const gap = prev ? start - prev.end : 0
-      const nextQuestion = gap >= 0 && /[？?]\s*$/u.test(prev?.text || '') && /^[\p{L}\p{N}]/u.test(text)
-      const independent = nextQuestion || (gap > 120 && (sentenceEnd.test(prev?.text || '') || prev?.turn.audioObserved))
       if (!prev || prev.sealed || gap > config.live.captionMergeMs || independent) {
         const reason = !prev ? 'first_caption' : prev.sealed || independent ? 'input_boundary' : 'caption_gap'
         finishCaption(g, { seal: true })
+        if (resetWatermark) g.captionWatermark = start
         const current = g.turn
         const capturedAt = Math.min(clock.now().valueOf(), g.readyAt + start)
         const turn = current && current !== prev?.turn && !current.transcript && !current.finishedAt
@@ -285,7 +341,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       }
       const caption = g.caption
       if (caption.parts.length >= 1600) return
-      if (caption.parts.length && start < caption.end && now - caption.received >= captionSettleMs) {
+      const continuedRange = restart && caption === prev
+      if (continuedRange) {
         // Separate ASR bursts can restart the estimated interval. Preserve
         // the confirmed words and sort ranges only inside the current burst.
         // There is still no proof that a restarted range identifies an input.
@@ -297,19 +354,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         return
       }
       if (start < caption.start && caption.start - end > config.live.captionMergeMs) return
-      const acousticTurn = g.liveTurn
-      if (acousticTurn && acousticTurn === g.turn && acousticTurn !== caption.turn
-        && !acousticTurn.delegationId && !acousticTurn.transcript && !browserPlaying(g, acousticTurn)
-        && ![...g.responses.values()].some(response => response.turn === acousticTurn)
-        && start >= caption.end && g.readyMono + end >= acousticTurn.startedMono - playbackStartToleranceMs) {
-        acousticTurn.status = 'observed'
-        acousticTurn.finishedAt = clock.now().valueOf()
-        record(acousticTurn, 'voice.input.caption_merged', { displayTurnId: caption.turn.id, gapMs: gap })
-        g.turn = g.liveTurn = caption.turn
-        caption.inputSequence = g.inputSequence
-        clearTimeout(g.timers.get(caption.turn))
-        g.timers.delete(caption.turn)
-      }
+      if (continuedRange || start >= caption.end) rejoinCaptionTurn(g, caption, end, gap)
       caption.parts.push({ start, end, text })
       caption.parts.sort((left, right) => left.start - right.start)
       const burst = caption.parts.reduce((content, part, index, all) => {
