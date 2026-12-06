@@ -140,6 +140,19 @@ test('an unambiguous clock task stays grounded when a transcript repeats a conne
   assert.match(result.answer, /伦敦时间.*星期日/u)
 })
 
+test('an incomplete analysis request cannot turn into an unrelated clock result', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(() => planQueries('REASONING', { tool: 'get_current_datetime', args: {} }))
+  const run = createSdkRunner(configFor(fixture), { execute() { assert.fail('unrelated clock call') } })
+  const result = await run({ instruction: '请做一次复杂分析', signal: new AbortController().signal, context: {
+    originalTask: '请做一次复杂分析', transcript: '请分析两个产品的差异',
+    enabledTools: ['get_current_datetime'],
+  } })
+  assert.equal(result.status, 'need_clarification')
+  assert.equal(result.processingRoute, 'clarification')
+  assert.match(result.answer, /分析的对象/u)
+})
+
 test('tool failure bypasses answer generation and clarification preserves the route change', async t => {
   const fixture = await externalFixture(t)
   fixture.setModel(() => planQueries('WEATHER', { tool: 'get_weather', args: { city: '南京', date: '今年' } }))
