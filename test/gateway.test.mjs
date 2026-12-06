@@ -10,7 +10,7 @@ import { createLiveProtocol, sophonLiveMedia } from '../integration/providers/li
 import { voiceSessionFactory } from '../integration/voice-session.mjs'
 import { buildConversationTurns, mergeConversationHistory, upsertAssistantTranscript, upsertVoiceSnapshot } from '../.build/qwen/web/src/message-order.js'
 import { answerKnowledge, audio, authRequest, complete, connectVoice, decide, eventually, externalFixture, fixtureConfig,
-  kbId, ownerA, ownerB, planQueries, routingRequest, silentLogger, toneFrame } from './fixtures.mjs'
+  kbId, nativeCalls, ownerA, ownerB, planQueries, routingRequest, silentLogger, toneFrame } from './fixtures.mjs'
 
 async function create(t, options, fetchImpl, clock) {
   const upstream = await externalFixture(t)
@@ -981,6 +981,91 @@ test('Live retains a running task through a playback stop and delivers the resul
   assert.match(instruction, /"status":"interrupted"/u)
   assert.match(instruction, /"renderedPcmMs":null,"textAlignment":"unknown"/u)
   assert.match(instruction, /尚未播出/u)
+})
+
+test('Live delivers a backend failure after unclassified acoustic activity without needing a resume command', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'delivery-acoustic')
+  const native = upstream.connections[0]
+  const enhanced = Promise.withResolvers()
+  upstream.setModel(() => enhanced.promise)
+  native.send(delegation('acoustic-failure', '请解释 TCP 和 UDP 的区别'))
+  await eventually(() => upstream.all.length === 1, 'backend running before additional audio')
+  for (const voiced of [true, true, false, false, false, false, false]) {
+    client.send({ type: 'audio.append', audio: audio(16000, voiced) })
+  }
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= 7,
+    'additional acoustic activity and quiet period')
+  enhanced.resolve(complete(''))
+  const result = await eventually(() => native.wire.find(event => event.delegation_id === 'acoustic-failure'),
+    'failure commentary without explicit resume')
+  assert.match(result.content, /重新描述/u)
+  const row = app.monitor.list(ownerA.owner_id, {}).rows.find(turn => turn.delegationId === 'acoustic-failure')
+  assert.equal(row.status, 'error')
+  await eventually(() => app.monitor.detail(ownerA.owner_id, row.id).resultAcknowledgedAt, 'matched acknowledgement')
+  assert.equal(native.wire.filter(event => event.delegation_id === 'acoustic-failure').length, 1)
+})
+
+test('Live records failed delivery if commentary has no matching ACK or produces no candidate playback', async t => {
+  for (const ack of [false, true]) {
+    await t.test(ack ? 'ACK without audio' : 'unmatched ACK', async child => {
+      const { upstream, origin, app } = await create(child, { SOPHON_LIVE_RESULT_TTL_MS: '1000' })
+      const client = await connectVoice(child, origin, ownerA, 'delivery-unconfirmed')
+      const native = upstream.connections[0]
+      native.autoCommentaryAck = ack
+      native.send(delegation('missing-playback', '解释 TCP 可靠性'))
+      const commentary = await eventually(() => native.wire.find(event => event.delegation_id === 'missing-playback'),
+        'commentary sent')
+      if (!ack) native.send({ type: 'session.commentary.appended', client_event_id: 'different-commentary' })
+      const row = await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows
+        .find(turn => turn.delegationId === 'missing-playback' && turn.deliveryState === 'delivery_failed'),
+      'unconfirmed delivery observed')
+      assert.equal(row.businessStatus, 'success')
+      assert.equal(row.deliveryFailureReason, ack ? 'no_followup_audio' : 'ack_unconfirmed')
+      const notice = await client.wait('voice.message', event => event.status === 'failed' && event.taskId === row.taskId)
+      assert.match(notice.content, /未能确认播报/u)
+      assert.doesNotMatch(notice.content, /TCP/u)
+      assert.equal(native.wire.filter(event => event.delegation_id === 'missing-playback').length, 1)
+      native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
+      assert.equal(app.monitor.detail(ownerA.owner_id, row.id).deliveryState, 'delivery_failed')
+    })
+  }
+})
+
+test('Live pairs playback before ACK and resumes weather after the heard city clarification', async t => {
+  const { upstream, origin, app } = await create(t, { AGENT_EXECUTION_MODE: 'native' })
+  const client = await connectVoice(t, origin, ownerA, 'clarification-continuation')
+  const native = upstream.connections[0]
+  native.autoCommentaryAck = false
+  upstream.setModel(body => body.messages.at(-1).content.includes('已有天气请求')
+    ? nativeCalls(['get_weather', { city: '北京', date: '今天' }])
+    : nativeCalls(['complete_response', { route: 'clarification', message: '哪座城市？', missing: ['city'] }]))
+  native.send(delegation('missing-city', '查明天的天气'))
+  const commentary = await eventually(() => native.wire.find(event => event.delegation_id === 'missing-city'), 'weather question sent')
+  assert.equal(commentary.content, '请问想查询哪个城市的天气？')
+  liveOutput(native)
+  const response = await client.wait('response.started')
+  native.send({ type: 'session.output_transcript.delta', delta: commentary.content })
+  client.send({ type: 'playback.started', responseId: response.responseId })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === response.responseId)
+  client.send({ type: 'playback.ended', responseId: response.responseId, renderedPcmMs: 100 })
+  await eventually(() => app.monitor.detail(ownerA.owner_id, response.turnId)?.playbackCompletedAt, 'browser playback timestamp')
+  assert.equal(app.monitor.detail(ownerA.owner_id, response.turnId).deliveryState, 'audio_observed')
+  native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
+  native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
+  const completed = await eventually(() => {
+    const row = app.monitor.detail(ownerA.owner_id, response.turnId)
+    return row?.deliveryState === 'playback_completed' && row
+  }, 'matched ACK after already-observed audio')
+  assert.equal(completed.events.filter(event => event.type === 'sophon.result.acknowledged').length, 1)
+  assert.equal(completed.events.find(event => event.type === 'backend.delivery.playback_completed').textAlignment, 'unknown')
+  assert.equal(upstream.counts.geo, 0)
+  native.send(delegation('city-confirmed', '北京'))
+  const forecast = await eventually(() => native.wire.find(event => event.delegation_id === 'city-confirmed'), 'continued forecast sent')
+  assert.match(forecast.content, /北京.*最高16摄氏度/u)
+  assert.equal(upstream.counts.geo, 1)
+  assert.equal(upstream.counts.weather, 1)
 })
 
 test('Live native replacement and cancellation fence late tasks without needing input transcription', async t => {

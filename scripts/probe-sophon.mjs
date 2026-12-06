@@ -20,7 +20,11 @@ const stats = {
 }
 const timeout = AbortSignal.timeout(45_000)
 const tracePath = process.env.SOPHON_PROBE_TRACE_FILE
+const outputPath = process.env.SOPHON_PROBE_PCM_FILE
+const commentaryPath = process.env.SOPHON_PROBE_COMMENTARY_FILE
 const wireTrace = []
+const output = []
+let outputBytes = 0
 const identifiers = new Map()
 const alias = value => {
   if (!value) return undefined
@@ -34,8 +38,9 @@ function capture(direction, event, ms, rate) {
   const row = { direction, ms, type: event.type, fields: Object.keys(event), event_id: alias(event.event_id) }
   for (const key of ['start_ms', 'end_ms', 'offset_ms']) if (Number.isFinite(event[key])) row[key] = event[key]
   if (event.client_event_id) row.client_event_id = alias(event.client_event_id)
-  if (event.type === 'session.output_audio.delta' || event.type === 'session.input_audio.append') {
+  if (['session.output_audio.delta', 'session.input_audio.append', 'response.output_audio.delta', 'response.audio.delta'].includes(event.type)) {
     row.pcm = pcmActivity(event.delta || event.audio, rate)
+    if (direction === 'in' && outputPath) row.pcmByteOffset = outputBytes
   }
   if (['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)) row.delta = event.delta
   if (event.type === 'session.started') {
@@ -55,6 +60,11 @@ try {
   const config = loadSophonConfig()
   const live = mode === 'live'
   const rate = live ? config.liveSampleRate : 24000
+  stats.sampleRate = rate
+  const fixedCommentary = commentaryPath ? (await readFile(commentaryPath, 'utf8')).trim() : null
+  if (commentaryPath && (expected !== 'delegation' || !fixedCommentary || [...fixedCommentary].length > 2600)) {
+    throw new Error('A fixed commentary file requires Live delegation and 1–2600 characters')
+  }
   const input = await readFile(file)
   const barge = bargeFile ? await readFile(bargeFile) : null
   if (input.length < rate / 5 || input.length > rate * 2 * 15 || input.length % 2
@@ -102,11 +112,11 @@ try {
       if (hasTask) stats.completeTasks++
       callIds.set(delegation.id, seq)
       addTrace(type, { seq, target: delegation.target, hasTask })
-      if (expected === 'delegation') {
+      if (expected === 'delegation' && (!fixedCommentary || !sent)) {
         const id = 'probe_' + randomUUID()
         receipts.add(id)
         send({ type: 'session.commentary.append', event_id: id, delegation_id: delegation.id,
-          content: hasTask ? '这是一条协议测试结果，查询结果是晴天。' : '没有收到完整查询任务，请重新说明。' })
+          content: hasTask ? fixedCommentary || '这是一条协议测试结果，查询结果是晴天。' : '没有收到完整查询任务，请重新说明。' })
         addTrace('session.commentary.append', { seq })
         sent = true
       }
@@ -137,6 +147,13 @@ try {
     } else if (type === 'session.input_transcript.delta' || type === 'conversation.item.input_audio_transcription.completed') {
       stats.inputTranscript = true
     } else if (['session.output_audio.delta', 'response.output_audio.delta', 'response.audio.delta'].includes(type)) {
+      if (outputPath && typeof event.delta === 'string') {
+        const pcm = Buffer.from(event.delta, 'base64')
+        if (outputBytes + pcm.length <= rate * 2 * 45) {
+          output.push(pcm)
+          outputBytes += pcm.length
+        }
+      }
       if (pcmActivity(event.delta, rate).voiced) {
         stats.nonSilentFrames++
         if (sent) stats.nonSilentAfterResult++
@@ -194,6 +211,10 @@ try {
   process.exitCode = 1
 } finally {
   socket?.close()
+  if (outputPath) {
+    await writeFile(outputPath, Buffer.concat(output), { mode: 0o600, flag: 'wx' })
+    stats.capturedPcmBytes = outputBytes
+  }
   if (tracePath) await writeFile(tracePath, JSON.stringify({ mode, expected, events: wireTrace }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
   console.log(JSON.stringify(stats, null, 2))
 }

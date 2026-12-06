@@ -101,6 +101,7 @@ export async function externalFixture(t, { autoReady = true } = {}) {
     const live = path === '/v1/live/sessions'
     const info = {
       live, wire: [], socket, authorization: req.headers.authorization,
+      autoCommentaryAck: true,
       outputReceipts: ['conversation.item.done', 'conversation.item.created'],
       send: event => socket.send(JSON.stringify(event)),
     }
@@ -118,7 +119,7 @@ export async function externalFixture(t, { autoReady = true } = {}) {
       } else if (event.type === 'session.close') {
         info.send({ type: 'session.closed' })
         socket.close()
-      } else if (event.type === 'session.commentary.append') {
+      } else if (info.autoCommentaryAck && event.type === 'session.commentary.append') {
         info.send({ type: 'session.commentary.appended', client_event_id: 'unrelated-event' })
         info.send({ type: 'session.commentary.appended', client_event_id: event.event_id, event_id: `native_ack_${info.wire.length}` })
       } else if (event.type === 'response.create') {
