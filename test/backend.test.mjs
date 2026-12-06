@@ -225,12 +225,34 @@ test('native completion keeps analysis, clarifies only the missing city and neve
 
   fixture.setModel(() => nativeCalls(['complete_response', { route: 'clarification',
     message: '查哪个城市和日期？', missing: ['city', 'date'] }]))
-  const clarify = await run('帮我查明天的天气')
+  const clarify = await run('明天户外天气如何？')
   assert.equal(clarify.processingRoute, 'clarification')
   assert.deepEqual(clarify.clarification.missingFields, ['city'])
   assert.equal(clarify.answer, '请问想查询哪个城市的天气？')
   assert.equal(fixture.counts.geo, 0)
   assert.equal(clarify.llmCalls, 1)
+
+  const bare = await run('帮我查明天的天气')
+  assert.equal(bare.processingRoute, 'clarification')
+  assert.deepEqual(bare.clarification.missingFields, ['city'])
+  assert.equal(bare.llmCalls, 0)
+})
+
+test('native analysis corrects a model that returns a title or repeats the question', async t => {
+  const fixture = await externalFixture(t)
+  const run = nativeSetup(fixture)
+  const analysis = 'TCP 保证有序重传，适合下载文件。UDP省去重传等待，适合实时语音。'
+  fixture.setModel(body => body.messages.some(message => message.role === 'tool')
+    ? complete(analysis)
+    : nativeCalls(['complete_response', { route: 'knowledge_analysis', message: 'TCP 与 UDP 的可靠性及实例对比说明' }]))
+  const outcome = await run('解释 TCP 和 UDP 的可靠性差异，各举一个应用例子。')
+  assert.equal(outcome.answer, analysis)
+  assert.equal(outcome.metrics.repairs, 1)
+  assert.equal(outcome.metrics.toolExecutions, 0)
+  fixture.setModel(() => complete('为什么天空通常是蓝色的？'))
+  const empty = await run('为什么天空通常是蓝色的？')
+  assert.equal(empty.status, 'error')
+  assert.equal(empty.metrics.repairs, 1)
 })
 
 test('native weather uses the actual source and finishes with one inference, while an exact clock uses zero', async t => {
@@ -251,6 +273,21 @@ test('native weather uses the actual source and finishes with one inference, whi
   assert.match(clock.answer, /伦敦时间/u)
   assert.equal(clock.metrics.toolExecutions, 1)
   assert.equal(clock.llmCalls, 0)
+})
+
+test('native rejects repeated weather clarification for a stated city and date, then executes the correction', async t => {
+  const fixture = await externalFixture(t)
+  const run = nativeSetup(fixture)
+  fixture.setModel(body => body.messages.some(message => message.role === 'tool')
+    ? nativeCalls(['get_weather', { city: '北京', date: '明天' }, 'call_weather_after_correction'])
+    : nativeCalls(['complete_response', { route: 'clarification', message: '哪座城市，哪一天？', missing: ['city', 'date'] }]))
+  const answer = await run('请查一下北京明天的天气')
+  assert.equal(answer.status, 'success')
+  assert.equal(answer.metrics.repairs, 1)
+  assert.equal(answer.metrics.toolRejections, 1)
+  assert.equal(answer.evidence[0].executed, false)
+  assert.equal(answer.evidence[1].executed, true)
+  assert.equal(fixture.counts.weather, 1)
 })
 
 test('native required evidence defeats guessed facts and corrects an unrelated clock or malformed tool once', async t => {
@@ -351,6 +388,25 @@ test('native stock query corrects the tool selection before outbound and withhol
   assert.deepEqual(actualQueries, ['英伟达的股票现在多少钱'])
   assert.match(result.answer, /未取得可核验的价格/u)
   assert.doesNotMatch(result.answer, /9999/u)
+})
+
+test('native explicitly searched company history uses actual source text before speaking a founding year', async t => {
+  const fixture = await externalFixture(t)
+  const actualQueries = []
+  const run = nativeSetup(fixture, { fetchImpl: async (_url, options) => {
+    actualQueries.push(JSON.parse(options.body).query)
+    return Response.json({ results: [{ title: '关于甲乙科技', url: 'https://example.com/history',
+      content: '这家公司成立于 2005 年。', published_date: '2026-12-01' }] })
+  } })
+  fixture.setModel(body => body.messages.some(message => message.role === 'tool')
+    ? complete('甲乙科技于 2026 年成立。')
+    : nativeCalls(['web_search', { query: '甲乙科技公司的历史' }]))
+  const result = await run('请查甲乙科技公司发展历程')
+  assert.deepEqual(actualQueries, ['甲乙科技公司发展历程'])
+  assert.equal(result.metrics.toolExecutions, 1)
+  assert.equal(result.status, 'partial')
+  assert.doesNotMatch(result.answer, /2026 年成立/u)
+  assert.match(result.answer, /example\.com.*刊发 2026-12-01/u)
 })
 
 test('native keeps the public tool out of a private request, including a sibling call sent ahead of CueKB', async t => {

@@ -10,21 +10,22 @@ const replacesCity = /换成|改查|换查|\b(?:instead|switch to)\b/iu
 const changesDate = /不是.{0,25}(?:，|,|而?是)|改(?:查|成|为)|换(?:查|成)|\b(?:not|instead)\b/iu
 const dateBasis = /按(?:我的|我这里的|我所在|本地|北京时间|[^，。 ]{1,80}时区)|\b(?:my (?:local )?(?:time|time zone|timezone)|based on [^,.]{1,80} time)\b/iu
 
-function dateOptions(text) {
+export function weatherDateOptions(text) {
   const absolute = [...text.matchAll(/(\d{4})(?:年|-)(\d{1,2})(?:月|-)(\d{1,2})(?:日|号)?/gu)].map(match =>
     `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`)
   const relative = calendarDaysIn(text).map(item => item.text)
-  return absolute.length ? absolute : relative
+  const dates = absolute.length ? absolute : relative
+  return changesDate.test(text) ? dates.slice(-1) : dates
 }
 
 function weatherDate(args, text) {
   if (!text) return args.date
-  const dates = dateOptions(text)
+  const dates = weatherDateOptions(text)
   if (!dates.length) {
     if (/哪[一几]?天|哪日|某[天日]|那天|\bwhich (?:day|date)\b/iu.test(text)) return ''
     return 'today'
   }
-  if (dates.length === 1 || changesDate.test(text)) return dates.at(-1)
+  if (dates.length === 1) return dates[0]
   const proposed = calendarDayOffset(args.date)
   return dates.find(date => date === args.date || (Number.isFinite(proposed) && calendarDayOffset(date) === proposed)) || ''
 }
@@ -80,7 +81,7 @@ export async function getWeather(args, ctx, config, fetchImpl) {
   const now = ctx.now
   const input = ctx.transcript || ctx.originalTask || ''
   const continuation = ctx.weatherContinuation
-  const timingInput = dateOptions(input).length || daysAhead.test(input) || beyondForecast.test(input) ? input
+  const timingInput = weatherDateOptions(input).length || daysAhead.test(input) || beyondForecast.test(input) ? input
     : continuation?.originalTask || input
   const anchor = new Date((timingInput !== input ? continuation?.requestReceivedAt : ctx.requestReceivedAt) ?? now)
   const city = identity(args.city)

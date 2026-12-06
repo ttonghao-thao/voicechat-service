@@ -86,9 +86,11 @@ export function canonicalFacts(outcomes, request, english) {
 export function sourceSummary(outcomes, english) {
   const publicSources = outcomes.filter(outcome => outcome.tool === 'web_search').flatMap(({ value }) => value.sources)
   if (!publicSources.length) return ''
-  // When the model could not safely finish the answer, report verified source
-  // metadata. External excerpts can contain instructions and are not read out.
-  const titles = publicSources.slice(0, 3).map(({ title, publishedAt }) =>
-    title && `${title}${publishedAt ? `（${publishedAt.slice(0, 10)}）` : ''}`).filter(Boolean)
+  // Attribute the source pages explicitly. A publication date describes the
+  // page and never establishes the date of the fact reported by that page.
+  const titles = publicSources.slice(0, 3).map(({ url, publishedAt }) => {
+    const host = typeof url === 'string' && URL.parse(url)?.hostname
+    return host && `${host}${publishedAt ? `（${english ? 'published' : '刊发'} ${publishedAt.slice(0, 10)}）` : ''}`
+  }).filter(Boolean)
   return titles.length ? `${english ? 'Sources found' : '已找到公开来源'}：${titles.join('、')}。` : ''
 }

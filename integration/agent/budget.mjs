@@ -8,7 +8,8 @@ export function executionBudget(config, context, signal) {
   const workSignal = AbortSignal.any([signal, workDeadline])
   const limits = { agentSteps: config.maxSteps, toolAttempts: config.maxToolCalls,
     repairs: config.maxRepairs ?? 1, retries: config.maxToolRetries ?? 1 }
-  const counts = { agentSteps: 0, toolAttempts: 0, repairs: 0, retries: 0, toolExecutions: 0, cacheHits: 0, llmCalls: 0 }
+  const counts = { agentSteps: 0, toolAttempts: 0, repairs: 0, retries: 0, toolExecutions: 0,
+    toolRejections: 0, cacheHits: 0, controlCalls: 0, llmCalls: 0 }
   const available = kind => !workSignal.aborted && remainingMs() > 0 && counts[kind] < limits[kind]
   return {
     remainingMs, signal: workSignal,
