@@ -32,6 +32,31 @@ function liveOutput(native, voiced = true) {
   native.send({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
 }
 
+test('Gateway reports authorized passive dependency health separately from adapter readiness', async t => {
+  const { upstream, origin, request } = await create(t, { AGENT_EXECUTION_MODE: 'native' })
+  const route = '/api/voicechat/health'
+  assert.equal((await authRequest(origin, ownerB)(route)).status, 403)
+  const first = await (await request(route)).json()
+  assert.equal(first.ok, true)
+  assert.equal(first.status, 'ready')
+  assert.equal(first.executionMode, 'native')
+  assert.equal(first.dependencies.llm.status, 'unknown')
+  assert.equal(first.dependencies.sophon_live.status, 'unknown')
+  assert.equal(first.dependencies.cuekb.status, 'unconfigured')
+  assert.equal(upstream.counts.llm, 0)
+  upstream.setModel(() => complete('TCP 提供可靠有序的传输。'))
+  await connectVoice(t, origin, ownerA, 'dependency-health')
+  const native = upstream.connections[0]
+  native.send(delegation('health-query', '解释 TCP 的可靠性'))
+  await eventually(() => native.wire.find(event => event.delegation_id === 'health-query'), 'actual enhancement response')
+  const observed = await (await request(route)).json()
+  assert.equal(observed.dependencies.llm.status, 'ready')
+  assert.equal(observed.dependencies.sophon_live.status, 'ready')
+  assert.equal(observed.dependencies.weather.status, 'unknown')
+  assert.equal(upstream.counts.llm, 1)
+  assert.doesNotMatch(JSON.stringify(observed), /fixture|127\.0\.0\.1/u)
+})
+
 test('Gateway INFO and DEBUG log real task, commentary and playback events without content', async t => {
   const previous = Object.fromEntries(['QWEN_AUDIO_LOG_LEVEL', 'QWEN_AUDIO_LOG_CONSOLE', 'QWEN_AUDIO_LOG_FILE', 'QWEN_AUDIO_LOG_DIR']
     .map(key => [key, process.env[key]]))

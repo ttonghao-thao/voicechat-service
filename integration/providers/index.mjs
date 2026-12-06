@@ -36,7 +36,7 @@ function errorClass(message) {
 
 const noInjection = () => null
 
-export function createSophonProviders(config, defaultMode = 'live') {
+export function createSophonProviders(config, defaultMode = 'live', observeSophon) {
   const provider = (mode, inputSampleRate, createProtocol, buildSession, capabilities) => defineRealtimeProvider({
     key: providerKey(mode),
     label: mode === 'live' ? 'Sophon Live' : 'Sophon Realtime',
@@ -66,7 +66,10 @@ export function createSophonProviders(config, defaultMode = 'live') {
     isConfigured: () => Boolean(config.model && (mode === 'live' ? config.liveUrl : config.realtimeUrl)),
     missingConfigurationMessage: '请配置 Sophon 服务地址和模型。',
     connectTimeoutMessage: '连接 Sophon 超时。',
-    classifyError: errorClass,
+    classifyError(message) {
+      observeSophon?.(mode, 'degraded')
+      return errorClass(message)
+    },
     capabilities: { mutableSession: false, restoreConversationContext: false, concurrentVoicePlayback: true, ...capabilities },
     createProtocol,
     buildSession,

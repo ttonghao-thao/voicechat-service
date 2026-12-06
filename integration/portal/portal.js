@@ -150,7 +150,7 @@ async function loadDetail(id) {
     ['LLM 请求数', turn.llmCalls || 0], ['意图', turn.intent], ['后台分支', turn.processingRoute || turn.branch],
     ['业务结果', turn.businessStatus], ['实际进入工具', turn.toolInvoked], ['答复', turn.answer || '不可用'],
     ['结果发送', dateText(turn.resultSentAt, turn.timeZone)], ['协议确认', dateText(turn.resultAcknowledgedAt, turn.timeZone)],
-    ['交付状态', turn.deliveryState], ['交付未确认原因', turn.deliveryFailureReason],
+    ['交付状态', turn.deliveryState], ['结果语音归属', turn.deliveryAttribution], ['交付未确认原因', turn.deliveryFailureReason],
     ['播放开始', dateText(turn.playbackStartedAt, turn.timeZone)], ['播放结束', dateText(turn.playbackCompletedAt, turn.timeZone)],
     ['结果播报延迟', millis(turn.resultVoiceMs)], ['错误码', turn.errorCode],
   ])

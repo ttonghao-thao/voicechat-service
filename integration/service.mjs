@@ -12,6 +12,36 @@ const require = createRequire(import.meta.url)
 const upstream = dirname(require.resolve('qwen-audio-agent/package.json'))
 const upstreamImport = path => import(pathToFileURL(resolve(upstream, path)))
 
+function dependencyObservations(config) {
+  const { agent, sophon, tools } = config
+  const configured = {
+    llm: Boolean(agent.baseUrl && agent.model),
+    sophon_live: Boolean(sophon.liveUrl && sophon.model),
+    sophon_realtime: Boolean(sophon.realtimeUrl && sophon.model),
+    clock: true,
+    weather: Boolean(tools.weather.baseUrl && (tools.weather.key || tools.weather.token)),
+    tavily: Boolean(tools.tavily.key),
+    cuekb: Boolean(tools.cuekb.baseUrl && tools.cuekb.key),
+  }
+  const observations = new Map()
+  const freshnessMs = 5 * 60_000
+  return {
+    configured,
+    observe(name, status) {
+      if (configured[name]) observations.set(name, { status, observedAt: Date.now(), observedMono: performance.now() })
+    },
+    snapshot() {
+      const now = performance.now()
+      return Object.fromEntries(Object.entries(configured).map(([name, present]) => {
+        const observation = observations.get(name)
+        const recent = observation && now - observation.observedMono <= freshnessMs
+        return [name, { status: recent ? observation.status : present ? 'unknown' : 'unconfigured',
+          observedAt: observation ? new Date(observation.observedAt).toISOString() : null }]
+      }))
+    },
+  }
+}
+
 function taskMetadata(task) {
   const {
     id, scope, kind, status, ownerId, sessionId, turnId, createdAt, startedAt, completedAt,
@@ -57,9 +87,12 @@ export async function createService(config, { fetchImpl, clock = systemClock, lo
     warn: (event, fields) => logger.warn(event, fields),
   })
   const executionContexts = new Map()
-  const business = createBusinessTools(config.tools, { fetchImpl, clock })
+  const dependencies = dependencyObservations(config)
+  const observeSophon = (mode, state) => dependencies.observe('sophon_' + mode, state)
+  const business = createBusinessTools(config.tools, { fetchImpl, clock, observeService: dependencies.observe })
   const backend = createAiBackend({
-    run: createSdkRunner(config.agent, business, { fetchImpl }),
+    run: createSdkRunner(config.agent, business, { fetchImpl, observeLlm: state => dependencies.observe('llm', state) }),
+    dependencyHealth: dependencies.snapshot,
     getContext: (id, ownerId) => {
       const context = executionContexts.get(id)
       return context?.ownerId === ownerId ? context : null
@@ -110,13 +143,14 @@ export async function createService(config, { fetchImpl, clock = systemClock, lo
       conversationHistory: {
         messages: ({ ownerId, sessionId }) => conversationSync.frontendContext({ ownerId, sessionId }),
       },
-      realtimeProviderRegistry: createSophonProviders(config.sophon, config.defaults.mode),
+      realtimeProviderRegistry: createSophonProviders(config.sophon, config.defaults.mode, observeSophon),
       realtimeProvider: providerKey(config.defaults.mode),
       webSearchProvider: null, frontendMcp: null, frontendOpenApi: null, memoryProvider: null,
       publicEndpoint: null, webrtc: null,
       frontendToolSources: [realtimeToolSource(business)],
-      createVoiceSessionExtension: voiceSessionFactory({ config, monitor, executionContexts, logger, clock }),
-      registerHostRoutes: voicechatRoutes(config, monitor),
+      createVoiceSessionExtension: voiceSessionFactory({ config, monitor, executionContexts, logger, clock, observeSophon,
+        toolConfigured: service => dependencies.configured[service] }),
+      registerHostRoutes: voicechatRoutes(config, monitor, backend),
     })
     let closing
     return {

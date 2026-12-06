@@ -460,3 +460,5 @@ Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可�
 CueKB 未接入时可省略全部 `CUEKB_*` 字段。角色、语言风格和公网检索偏好在新语音会话生效。
 
 使用目标增强模型的私有环境文件运行 `node --env-file=/path/to/authorized.env scripts/probe-llm.mjs`。L01–L08 和 L12 的核心能力通过后，再用相同模型配置在隔离环境运行 Native Gateway。探针使用合成请求，逐项记录工具调用、回传、结束原因、耗时和使用量。默认保持 `legacy`。复验期间可以通过切回 `legacy` 并重启隔离 Gateway 恢复基线。
+
+运维账号可通过 `GET /api/voicechat/health` 查看 Adapter 状态、当前执行模式及各依赖最近五分钟的观测。配置完成但尚未观测到请求结果的依赖显示 `unknown`，未配置的依赖显示 `unconfigured`。该接口读取内存观测记录。使用 `probe:llm`、`probe:sophon` 和 `probe:tools` 补充实际能力证据。

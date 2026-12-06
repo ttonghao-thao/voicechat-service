@@ -109,7 +109,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     const model = createOpenAICompatible({ ...compatible, supportsStructuredOutputs: true })(config.model)
     const runStep = async (settings, prompt) => {
       const result = await new ToolLoopAgent({
-      model, maxRetries: 0, stopWhen: stepCountIs(1), ...settings,
+        model, maxRetries: 0, stopWhen: stepCountIs(1), ...settings,
       }).generate({ prompt, abortSignal: signal })
       observeLlm?.('ready')
       return result

@@ -5,7 +5,7 @@ import { configuredServices } from './tools/index.mjs'
 
 const asset = name => fileURLToPath(new URL(`./portal/${name}`, import.meta.url))
 
-export function voicechatRoutes(config, monitor) {
+export function voicechatRoutes(config, monitor, backend) {
   return function register(app) {
     const owner = req => req.identity.ownerId
     const wrap = handler => (req, res, next) => {
@@ -41,6 +41,10 @@ export function voicechatRoutes(config, monitor) {
         ...configuredServices(config.tools, owner(req)),
       },
     })))
+    app.get('/api/voicechat/health', ops(async (_req, res) => {
+      const health = await backend.health()
+      return res.json({ ...health, executionMode: config.agent.executionMode })
+    }))
     app.get('/api/voicechat/profile', wrap((req, res) => res.json(monitor.profile(owner(req), config.defaults))))
     app.put('/api/voicechat/profile', wrap((req, res) => {
       const value = profileSchema.parse(req.body)

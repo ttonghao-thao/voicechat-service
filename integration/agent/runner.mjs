@@ -116,8 +116,11 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
       const scopedModel = wrapLanguageModel({ model: provider, middleware: {
         specificationVersion: 'v3',
         async wrapGenerate({ doGenerate }) {
+          const start = performance.now()
           const response = await doGenerate()
           policy.observeCalls(response.content.filter(part => part.type === 'tool-call'))
+          context.record?.('backend.llm.generated', { step: budget.snapshot().agentSteps,
+            finishReason: response.finishReason.unified, durationMs: Math.round(performance.now() - start) })
           return response
         },
       } })

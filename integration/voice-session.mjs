@@ -449,6 +449,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function setDelivery(entry, state) {
       entry.delivery = entry.turn.deliveryState = state
+      if (state === 'audio_observed' || state === 'playback_completed') entry.turn.deliveryAttribution = 'candidate'
     }
 
     function closeDelivery(g, entry) {
