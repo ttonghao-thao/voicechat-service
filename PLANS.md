@@ -4,6 +4,19 @@
 
 启动于 2026-12-06，Asia/Shanghai。整改分支为 `codex/voicechat-production-validation`，发布目标为 `ttonghao-thao/voicechat-service` 已有的 `main`。起点 `c5d36eba812827ae7bedc105a184dadadea54342` 已与 GitHub `main` 比对。目标服务使用已授权门户正常取证。故障注入、候选、构建和回滚在隔离环境执行。
 
+## 原生 Agent Loop 修订续做
+
+续做分支 `codex/voicechat-native-agent-loop`，基线 `a8777e4` 已与实际 GitHub `main` 核对。原 41 项线上基线、`bc82dfe` 的五次真实时钟与 ACK、`16d6e54` 的连问顺序证据仍有效。下方原阶段和 V01–V13 保留历史口径。
+
+| 规范阶段 | 续做位置 |
+| --- | --- |
+| 1 基线与兼容性 | 固定 Node 22.22.2、AI SDK 6.0.339、Provider 2.0.96、Zod 4.6.6。已改用独立原生探针。生产增强 LLM 配置未授权到本机，正在用实际隔离 Ollama API 核对候选行为。 |
+| 2–3 原生循环和业务工具 | 以探针确定控制 Schema。新模式在隔离环境验证，旧配置保留 legacy。按 B 组验证工具与业务终态。 |
+| 4–5 交付和全双工 | 复现声学序号变动导致的结果挂起，验证受控生命周期，再用历史同源录音与实际 Sophon 做闭环取证。 |
+| 6–8 运维、真实复验和准入 | 核对现有版本、工具、健康、构建和真实语音证据。生产镜像、实际模型和工具凭据、双卡容量、真机仍需独立证据。 |
+
+新批次证据目录为 `state/voice-evaluation/2026-12-06-native-agent-loop/`。原始音频、会话凭据和日志留在本地。生产部署维持既有发布控制。
+
 ## 阶段和验收条件
 
 | 阶段 | 验收条件 | 当前状态 |
