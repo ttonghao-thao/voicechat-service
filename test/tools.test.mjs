@@ -334,17 +334,26 @@ test('Tavily normalizes a public stock or history request without adding subject
   })
   assert.equal(close.status, 'partial')
   assert.equal(requests[1].query, '英伟达最近交易日收盘价')
+  const alternate = await tools.execute('web_search', { query: '英伟达最新收盘价' }, {
+    ...scoped, originalTask: '查英伟达最近收盘价', transcript: '请查一下英伟达现在的股票价格，或者最近交易日的收盘价。',
+  })
+  assert.equal(alternate.status, 'partial')
+  assert.equal(requests[2].query, '英伟达 最近交易日的收盘价')
+  assert.equal((await tools.execute('web_search', { query: '英伟达最新收盘价' }, {
+    ...scoped, originalTask: '查英伟达最近收盘价', transcript: '请查英伟达现在的股价，或者甲乙科技最近交易日收盘价。',
+  })).errorCode, 'PUBLIC_SEARCH_RESTRICTED')
   const history = await tools.execute('web_search', { query: '查询甲乙科技公司历史' }, {
-    ...scoped, originalTask: '查询甲乙科技公司的历史', transcript: '帮我查一下甲乙科技发展历程',
+    ...scoped, originalTask: '查询甲乙科技公司的历史与成立时间',
+    transcript: '帮我查一下甲乙科技发展历程，告诉我它是哪一年成立的。',
   })
   assert.equal(history.status, 'ok')
-  assert.equal(requests[2].query, '甲乙科技发展历程')
+  assert.equal(requests[3].query, '甲乙科技发展历程')
   for (const query of ['甲乙公司历史', '甲乙科技公司的最新股价', '乙公司发展历程', '甲乙科技澳门分公司发展历程']) {
     assert.equal((await tools.execute('web_search', { query }, {
       ...scoped, originalTask: '查询甲乙科技发展历程',
     })).errorCode, 'PUBLIC_SEARCH_RESTRICTED')
   }
-  assert.equal(requests.length, 3)
+  assert.equal(requests.length, 4)
 })
 
 test('QWeather keeps the original clock anchor on a city follow-up and ignores an invented weather date', async () => {

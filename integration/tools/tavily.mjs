@@ -11,6 +11,7 @@ const today = /今天|今日|\btoday\b/iu
 const yesterday = /昨天|昨日|昨儿|\byesterday\b/iu
 const latest = /最新|实时|刚刚|\b(?:latest|real-time|breaking)\b/iu
 const priceRequest = /股价|股票.{0,24}(?:价格|报价|多少|收盘|行情)|最近交易日.{0,10}收盘价|\b(?:stock (?:price|quote)|share price|closing price)\b/iu
+const closingAlternative = /(?:或者|或是|也可以(?:查)?)(?:它的)?\s*((?:最近|最新|上一|上一个)(?:一个)?(?:交易日)?(?:的)?收盘(?:价|报价))/u
 const requestPrefix = /^(?:(?:请|麻烦你?|帮我|为我|给我|联网|查询|查找|查一下|查一查|搜索|搜一下|检索|查)\s*)+/u
 const timePrefix = new RegExp(
   `^(?:(?:(?:昨天到今天|昨天至今天|今天上午|今日上午|今天|今日|昨天|昨日|昨儿|最新|实时|近期|刚刚|本周|上周|本月|今年|(?:最近|过去|近)\\s*(?:${spokenCountPattern}|一)\\s*(?:个?小时|个?自然日|天|周|月)|\\d{4}(?:年\\d{1,2}月\\d{1,2}日|-\\d{2}-\\d{2}))\\s*)+(?:的?\\s*(?:发布|刊发|报道|公布))?的?\\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent|(?:past|last) \\d+ (?:hours?|(?:calendar )?days?))\\s+)`, 'iu',
@@ -35,11 +36,11 @@ function newsSubject(topic) {
 }
 
 function requestedPublicFact(text) {
-  const query = normalized(text).split(/[，,。；;]/u, 1)[0].replace(requestPrefix, '')
+  const query = normalized(text).split(/[，,。；;]|(?<=历史|发展历程)(?:与|和|及)(?=(?:公司)?(?:成立|创立))/u, 1)[0].replace(requestPrefix, '')
     .replace(/^(?:please\s+)?(?:look up|search for|check|find|tell me about)\s+/iu, '')
     .replace(/[。！？!?.]+$/u, '')
   const factPatterns = [
-    ['close', /^(.+?)(?:的)?(?:股票)?(?:(?:最近|最新|上一个|上一)(?:一个)?交易日(?:的)?)?收盘(?:价|报价)(?:是(?:多少|多少钱))?$/u],
+    ['close', /^(.+?)(?:的)?(?:股票)?(?:(?:最近|最新|上一个|上一)(?:一个)?(?:交易日)?(?:的)?)?收盘(?:价|报价)(?:是(?:多少|多少钱))?$/u],
     ['close', /^(?:the )?(?:last (?:trading day'?s? )?)?closing (?:price|quote) (?:of|for) (.+)$/iu],
     ['quote', /^(.+?)(?:的)?(?:(?:(?:现在|当前|目前|最新)(?:的)?)?股票(?:(?:现在|当前|目前|最新)(?:的)?)?(?:价格|报价|(?:是)?(?:多少|多少钱))|(?:(?:现在|当前|目前|最新)(?:的)?)?(?:股价|股票价格)(?:是?(?:多少|多少钱))?)(?:一股)?$/u],
     ['quote', /^(?:what is (?:the )?)?(?:latest |current )?(?:stock price|stock quote|share price) (?:of|for) (.+)$/iu],
@@ -85,11 +86,15 @@ export function resolvePublicQuery(args, ctx) {
   })
   if (taskFact) {
     const candidate = requestedPublicFact(args.query)
+    const alternateClose = taskFact.kind === 'quote' ? text.match(closingAlternative)?.[1] : null
     const sameFact = (other, similar) => other?.subject === taskFact.subject
       && (other.kind === taskFact.kind || (similar && other.kind === 'quote' && taskFact.kind === 'close')
+        || (similar && other.kind === 'close' && alternateClose)
         || (similar && other.kind === 'founding' && taskFact.kind === 'history' && /成立|创立|founded/iu.test(text)))
     if (!inputs.every(input => sameFact(requestedPublicFact(input), true)) || !sameFact(candidate, true)) unmatched()
-    return { query: taskFact.query, text, news: false, fact: taskFact.kind,
+    const useAlternateClose = alternateClose && candidate.kind === 'close'
+    return { query: useAlternateClose ? `${taskFact.subject} ${alternateClose}` : taskFact.query, text,
+      news: false, fact: useAlternateClose ? 'close' : taskFact.kind,
       verification: matches(args.query) ? 'literal' : 'normalized' }
   }
 
