@@ -125,6 +125,42 @@ test('Live forwards a low-amplitude speech tail before marking the audio segment
   client.send({ type: 'playback.ended', responseId: start.responseId })
 })
 
+test('Live distinguishes the end of the original input from speech starting during an answer', async t => {
+  const { upstream, origin, app } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'speech-overlap')
+  const native = upstream.connections[0]
+  let expectedInputs = 0
+  const input = async (count, voiced) => {
+    expectedInputs += count
+    for (let i = 0; i < count; i++) client.send({ type: 'audio.append', audio: audio(16000, voiced) })
+    await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= expectedInputs,
+      'input frames forwarded')
+  }
+  const endOutput = () => {
+    for (let i = 0; i < 3; i++) liveOutput(native, false)
+  }
+  await input(2, true)
+  liveOutput(native)
+  const early = await client.wait('response.started')
+  await input(2, true)
+  endOutput()
+  await client.wait('audio.done', event => event.responseId === early.responseId)
+  const earlyDone = app.monitor.detail(ownerA.owner_id, early.turnId).events
+    .find(event => event.type === 'voice.output.generated' && event.responseId === early.responseId)
+  assert.equal(earlyDone.liveMedia.reason, 'pcm_idle')
+  assert.ok(!client.events.some(event => event.type === 'playback.clear'))
+  client.send({ type: 'playback.ended', responseId: early.responseId })
+
+  await input(5, false)
+  liveOutput(native)
+  const speaking = await client.wait('response.started', event => event.responseId !== early.responseId)
+  await input(4, true)
+  endOutput()
+  const interrupted = await client.wait('playback.clear')
+  assert.deepEqual(interrupted.responseIds, [speaking.responseId])
+  assert.equal(interrupted.reason, 'native_silence_after_overlap')
+})
+
 test('Live removes the confirmed playback echo prefix and preserves a spoken city for the delegate', async t => {
   const { upstream, origin, app } = await create(t)
   const client = await connectVoice(t, origin, ownerA, 'voice-caption-echo')

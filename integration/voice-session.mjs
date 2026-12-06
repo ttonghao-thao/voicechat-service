@@ -726,15 +726,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       }
     })
 
-    function clearLivePlayback(g, reason) {
-      const ids = [...g.responses].filter(([, response]) => !response.invalidated && !response.playbackEnded && !response.outputClosed)
+    function clearLivePlayback(g, reason, turn) {
+      const ids = [...g.responses].filter(([, response]) => (!turn || response.turn === turn)
+        && !response.invalidated && !response.playbackEnded && (!response.outputClosed || response.playbackQueued))
         .map(([id]) => id)
-      for (const [id, response] of g.responses) {
-        if (!response.invalidated && !response.playbackEnded && response.playbackQueued && !ids.includes(id)) ids.push(id)
-      }
       if (!ids.length) return
       const interruptId = randomUUID()
-      g.livePlayback = null
+      if (ids.includes(g.livePlayback)) g.livePlayback = null
       for (const id of ids) {
         const response = g.responses.get(id)
         response.invalidated = true
@@ -783,6 +781,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               smallSet(g.assistantMessages, observed.id, message)
             }
             Object.assign(response, { message, baseContent: message.content, text: '' })
+            g.nativeOutput = { id: responseId, startedMono: performance.now() }
             event.__voiceLivePresentation = { turnId: observed.id, taskId: liveResult?.taskId || null }
           }
           smallSet(g.responses, responseId, response)
@@ -856,7 +855,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         record(turn, 'voice.output.transcript', { responseId: id })
       } else if (event.type === 'response.done') {
         if (g.mode === 'live') {
-          if (liveMedia?.reason === 'native_silence_after_overlap') clearLivePlayback(g, liveMedia.reason)
+          if (g.nativeOutput?.id === id) g.nativeOutput = null
+          if (liveMedia?.reason === 'native_silence_after_overlap') clearLivePlayback(g, liveMedia.reason, turn)
           response.outputClosed = true
           const status = event.response?.status === 'cancelled' ? 'interrupted'
             : g.active?.turn === turn ? 'waiting_tool' : 'streaming'
@@ -1008,7 +1008,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             g.frontend.protocol?.resumeAfterInput?.()
           }
           g.voiceMs += durationMs
-          if (g.mode === 'live' && g.voiceMs >= acousticOverlapMs) g.frontend.protocol?.observeOverlap?.()
+          // A reply can start while the original utterance is still arriving.
+          // Only input that began during the output can establish a barge-in.
+          if (g.mode === 'live' && g.voiceMs >= acousticOverlapMs && g.nativeOutput
+            && g.voiceStart.mono >= g.nativeOutput.startedMono) g.frontend.protocol?.observeOverlap?.()
           g.gapMs = 0
           g.lastVoice = { at: clock.now().valueOf(), mono: performance.now() }
           if (g.firstInputVoiceMono === undefined && g.voiceMs >= 120) {
