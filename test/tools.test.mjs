@@ -397,6 +397,12 @@ test('QWeather keeps the original clock anchor on a city follow-up and ignores a
   assert.equal(corrected.data.date, '2026-11-30')
   const unrelated = await tools.execute('get_weather', { city: '伦敦', date: '明天' }, scope)
   assert.equal(unrelated.status, 'clarify')
+  const dateMissing = await tools.execute('get_weather', { city: '北京', date: '今天' }, {
+    ...scope, originalTask: '查北京那天的天气', weatherContinuation: null,
+  })
+  assert.equal(dateMissing.status, 'clarify')
+  assert.deepEqual(dateMissing.data.missingFields, ['date'])
+  assert.deepEqual(dateMissing.data.confirmedInputs, { city: '北京' })
   assert.equal(paths.length, 4)
 })
 

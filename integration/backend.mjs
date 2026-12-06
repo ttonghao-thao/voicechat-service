@@ -195,7 +195,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
         throw runError(outcome.value.errorCode || 'TOOL_RESULT_INVALID', answer, outcome.status)
       }
       return { ...result(outcome.status, answer), ...(outcome.value.data?.missingFields && {
-        clarification: { missingFields: outcome.value.data.missingFields },
+        clarification: { missingFields: outcome.value.data.missingFields, confirmedInputs: outcome.value.data.confirmedInputs },
       }) }
     }
     let answer

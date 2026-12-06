@@ -94,6 +94,10 @@ export async function getWeather(args, ctx, config, fetchImpl) {
   const count = timingInput.match(daysAhead)
   const days = count ? spokenCount(count[1] || count[2]) : !timingInput ? args.days || 1 : 1
   const dateIntent = weatherDate(args, timingInput)
+  if (!dateIntent) {
+    return { status: 'clarify', message: '请问想查哪一天的天气？',
+      missingFields: ['date'], confirmedInputs: { city: args.city } }
+  }
   const offset = calendarDayOffset(dateIntent)
   if (beyondForecast.test(timingInput) || days > 10 || offset > 9) {
     throw new ToolError('WEATHER_DATE_OUT_OF_RANGE', '天气接口只提供当地当天及之后九天的预报。')

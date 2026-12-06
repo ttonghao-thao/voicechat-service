@@ -486,7 +486,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           g.pendingClarification = {
             originalTask: entry.weatherContinuation?.originalTask || entry.transcript || entry.task,
             requestReceivedAt: entry.weatherContinuation?.requestReceivedAt ?? entry.turn.startedAt,
-            city: entry.weatherContinuation?.city, missingFields: entry.clarification.missingFields,
+            city: entry.clarification.confirmedInputs?.city || entry.weatherContinuation?.city,
+            missingFields: entry.clarification.missingFields,
             deadline: performance.now() + config.live.deliveryTtlMs,
           }
           record(entry.turn, 'backend.clarification.played', { taskId: entry.taskId, delegationId: entry.id,

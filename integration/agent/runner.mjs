@@ -229,7 +229,7 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
       }
       return makeResult(status === 'success' ? 'error' : status, status === 'success' ? evidenceMissing : outcomeMessage(value, status),
         { errorCode: value.errorCode, clarification: status === 'need_clarification' && value.data?.missingFields
-          ? { missingFields: value.data.missingFields } : undefined, usedTool })
+          ? { missingFields: value.data.missingFields, confirmedInputs: value.data.confirmedInputs } : undefined, usedTool })
     }
     if (failed) {
       const result = toolFailure('AGENT_UNAVAILABLE', '增强模型暂时不可用，请稍后重试。')
