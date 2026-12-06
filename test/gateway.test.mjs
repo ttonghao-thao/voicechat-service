@@ -747,7 +747,7 @@ test('Live stops failed web searches and new delegation IDs until the user speak
       if (String(url) !== 'https://api.tavily.com/search') return fetch(url, init)
       requests.push(JSON.parse(init.body))
       return Response.json({ results: [{
-        url: 'https://example.com/latest', title: '本轮科技新闻来源', content: '已核验的摘要。', published_date: publishedAt,
+        url: 'https://example.com/latest', title: '本轮比特币新闻来源', content: '已核验的摘要。', published_date: publishedAt,
       }] })
     })
   assert.equal((await request('/api/voicechat/profile', {
@@ -788,19 +788,26 @@ test('Live stops failed web searches and new delegation IDs until the user speak
   assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
 
   upstream.setModel(body => body.messages.at(-1).role === 'tool'
-    ? complete('已经查到可核验的科技新闻。')
+    ? complete('已经查到可核验的比特币新闻。')
     : complete(null, [
-      requestTool('web_search', { query: '科技新闻' }, 'first_allowed'),
-      requestTool('web_search', { query: '科技新闻' }, 'same_query'),
+      requestTool('web_search', { query: '最新比特币新闻' }, 'first_allowed'),
+      requestTool('web_search', { query: '最新比特币新闻' }, 'same_query'),
     ]))
   await sendSpeech()
-  native.send(delegation('user-asked-again', '查询科技新闻'))
-  await eventually(() => native.wire.find(event => event.delegation_id === 'user-asked-again'), 'new input result')
+  native.send({ type: 'session.input_transcript.delta', event_id: 'news-input',
+    start_ms: 100, end_ms: 720, delta: '帮我查一下最新发布的关于比特币的新闻。' })
+  native.send(delegation('user-asked-again', '查询最新发布的报道关于比特币的新闻'))
+  const delivered = await eventually(() => native.wire.find(event => event.delegation_id === 'user-asked-again'), 'new input result')
+  assert.match(delivered.content, /比特币新闻/)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].topic, 'news')
+  assert.equal(requests[0].query, '比特币')
   const successful = app.monitor.list(ownerA.owner_id, {}).rows.find(turn => turn.delegationId === 'user-asked-again')
   assert.equal(successful.sources[0].publishedAt, publishedAt)
   assert.equal(upstream.counts.llm, 3)
+  const successfulEvents = () => app.monitor.detail(ownerA.owner_id, successful.id).events
+  assert.equal(successfulEvents().find(event => event.type === 'sophon.delegation.received').hasAlignedCaption, true)
+  await eventually(() => successfulEvents().find(event => event.type === 'sophon.result.acknowledged'), 'matched commentary receipt')
 })
 
 test('explicit task cancellation is owner-scoped and stale Live work is never delivered on the next connection', async t => {

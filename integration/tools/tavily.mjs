@@ -14,7 +14,18 @@ const timePrefix = /^(?:(?:(?:今天|今日|昨天|昨日|最新|实时|近期|�
 // The model may copy both the subject and the request about how to report it.
 // Keep the topic before the output instruction and verify it against each input.
 const newsOutputInstruction = /[，,。；;]\s*(?:请)?(?:告诉我|给我|列出|简述|总结|说明)(?:[一二两三四五\d]+条)?(?:新闻|报道|(?:其|这些|它的)?(?:内容|来源|标题|要点|摘要))/u
+const newsSubjectPrefix = /^(?:(?:新闻|报道)\s*)?(?:关于|有关)\s*/u
+const newsSubjectSuffix = /(?:(?:的\s*)?相关\s*)?(?:的\s*)?(?:新闻(?:报道)?|要闻|头条|快讯|资讯|报道)(?:\s*[吗呢])?$/u
 const daysByRange = { day: 1, week: 7, month: 30, year: 365 }
+
+function newsTopic(text) {
+  return text.split(newsOutputInstruction, 1)[0]
+    .replace(requestPrefix, '').replace(timePrefix, '').replace(/[。！？!?]+$/u, '').trim()
+}
+
+function newsSubject(topic) {
+  return topic.replace(newsSubjectPrefix, '').replace(newsSubjectSuffix, '').trim()
+}
 
 function refuse(ctx, reason, matches = {}) {
   ctx.record?.('backend.tool.restricted', { tool: 'web_search', reason, ...matches })
@@ -94,27 +105,36 @@ function publishDate(value, now, timeZone, window) {
 
 export async function searchWeb(args, ctx, config, fetchImpl) {
   if (!config.key) throw unavailable('公开搜索尚未配置。')
-  const inputs = [ctx.originalTask, ctx.transcript].filter(Boolean).map(normalized)
+  const task = normalized(ctx.originalTask || '')
+  const transcript = normalized(ctx.transcript || '')
+  const inputs = [task, transcript].filter(Boolean)
   if (ctx.privateKnowledge || !ctx.publicSearch) refuse(ctx, 'search_not_allowed')
   if (!inputs.length) refuse(ctx, 'missing_current_input')
-  if (privateText.test(normalized(args.query)) || inputs.some(input => privateText.test(input))) refuse(ctx, 'sensitive_input')
-  const text = normalized(ctx.transcript || ctx.originalTask)
+  const queryKey = normalized(args.query)
+  if (privateText.test(queryKey) || inputs.some(input => privateText.test(input))) refuse(ctx, 'sensitive_input')
+  const text = transcript || task
   const archive = historical.test(text) && !today.test(text) && !yesterday.test(text)
   const news = !archive && (args.topic === 'news' || newsTerms.test(text))
   const matches = value => inputs.every(input => input.includes(normalized(value)))
   let query = args.query
   if (!matches(query) || (news && newsOutputInstruction.test(query))) {
-    // A temporal prefix can differ between Live's paraphrase and the ASR
-    // text. Search only an exact shared topic and carry time as parameters.
-    const topic = news ? query.split(newsOutputInstruction, 1)[0]
-      .replace(requestPrefix, '').replace(timePrefix, '').replace(/[。！？!?]+$/u, '').trim() : ''
-    if (topic.length < 3 || !matches(topic)) {
-      refuse(ctx, 'query_not_in_current_input', {
-        taskMatches: ctx.originalTask ? normalized(ctx.originalTask).includes(normalized(query)) : null,
-        transcriptMatches: ctx.transcript ? normalized(ctx.transcript).includes(normalized(query)) : null,
-      })
+    const topic = news ? newsTopic(query) : ''
+    if (topic.length >= 3 && matches(topic)) {
+      query = topic
+    } else {
+      // News wording can surround the subject, as in "关于比特币的新闻".
+      // Compare the full subject of each current input, preserving qualifiers.
+      const subject = newsSubject(topic)
+      const subjectKey = normalized(subject)
+      if (subjectKey.length < 3 || !inputs.every(input => newsSubject(newsTopic(input)) === subjectKey)) {
+        refuse(ctx, 'query_not_in_current_input', {
+          taskMatches: task ? task.includes(queryKey) : null,
+          transcriptMatches: transcript ? transcript.includes(queryKey) : null,
+        })
+      }
+      query = subject
     }
-    query = topic
+    if (privateText.test(normalized(query))) refuse(ctx, 'sensitive_input')
   }
   const now = ctx.now
   const zoneMentioned = /时区|\b(?:time\s?zone|UTC|GMT)\b|\w+\/[\w+-]+/iu.test(text)

@@ -230,6 +230,34 @@ test('today news uses a shared verbatim topic and excludes stale, undated and fu
   assert.equal(requests.length, 3)
 })
 
+test('news paraphrases must agree on the complete subject before public search', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: [] })
+  } })
+  const scoped = { ...context(), now: new Date('2026-12-06T03:17:53Z'), publicSearch: true,
+    originalTask: '查询今天发布的报道关于比特币的新闻', transcript: '帮我查一下今天有关比特币的报道吗？' }
+  const args = { query: '今日比特币新闻', topic: 'news', publication: { kind: 'yesterday' } }
+  const result = await tools.execute('web_search', args, scoped)
+  assert.equal(result.status, 'not_found')
+  assert.equal(requests[0].query, '比特币')
+  assert.equal(requests[0].topic, 'news')
+  assert.deepEqual(result.data.publicationRange, {
+    kind: 'today', start: '2026-12-05T16:00:00.000Z', end: '2026-12-06T16:00:00.000Z', timezone: 'Asia/Shanghai',
+  })
+
+  for (const overrides of [
+    { publicSearch: false }, { privateKnowledge: true },
+    { transcript: '请查内部资料里的比特币新闻。' }, { transcript: '帮我查一下今天有关比特币现金的报道。' },
+    { transcript: '帮我查一下今天有关以太坊的报道。' }, { transcript: '帮我解释比特币的原理。' },
+  ]) {
+    const rejected = await tools.execute('web_search', args, { ...scoped, ...overrides })
+    assert.equal(rejected.errorCode, 'PUBLIC_SEARCH_RESTRICTED')
+  }
+  assert.equal(requests.length, 1)
+})
+
 test('latest news defaults to dated recent results and archive searches retain broad retrieval', async () => {
   const requests = []
   const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
