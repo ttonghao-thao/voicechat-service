@@ -49,8 +49,9 @@ export async function createService(config, { fetchImpl, clock = systemClock, lo
     upstreamImport('server/src/session/session-journal-registry.mjs'),
   ])
   const logger = customLogger || createLogger({
-    component: 'voicechat', fileName: 'gateway.log', level: 'info',
+    component: 'voicechat', fileName: 'gateway.log',
   })
+  logger.info('voicechat.logging.configured', { logLevel: logger.level || 'custom' })
   logger.warn('clock.host_sync_unverified', { source: 'server_clock' })
   const monitor = createMonitor(config.stateDir, config.monitor, {
     warn: (event, fields) => logger.warn(event, fields),
@@ -128,6 +129,7 @@ export async function createService(config, { fetchImpl, clock = systemClock, lo
           } finally {
             await backend.close()
             monitor.close()
+            await logger.flush?.()
           }
         })()
         return closing

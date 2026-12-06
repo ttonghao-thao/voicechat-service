@@ -115,7 +115,7 @@ export async function externalFixture(t, { autoReady = true } = {}) {
         socket.close()
       } else if (event.type === 'session.commentary.append') {
         info.send({ type: 'session.commentary.appended', client_event_id: 'unrelated-event' })
-        info.send({ type: 'session.commentary.appended', client_event_id: event.event_id })
+        info.send({ type: 'session.commentary.appended', client_event_id: event.event_id, event_id: `native_ack_${info.wire.length}` })
       } else if (event.type === 'response.create') {
         const id = 'continuation_' + info.wire.length
         info.send({ type: 'response.created', response: { id, metadata: event.response?.metadata } })

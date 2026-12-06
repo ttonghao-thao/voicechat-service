@@ -80,16 +80,42 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch, cloc
   async function execute(name, args, context) {
     const spec = Object.hasOwn(toolDefinitions, name) ? toolDefinitions[name] : null
     if (!spec) return toolFailure('TOOL_UNKNOWN', '当前服务没有此工具。')
+    const record = (type, fields) => context?.record?.(type, { tool: name, ...fields })
     const input = spec.schema.safeParse(args)
-    if (!input.success) return toolFailure('TOOL_INVALID_ARGUMENTS', '工具参数缺失或无效。')
-    if (!context?.ownerId || !context.signal) return toolFailure('TOOL_FORBIDDEN', '缺少可信执行身份。')
+    if (!input.success) {
+      record('backend.tool.validated', { status: 'invalid', errorCode: 'TOOL_INVALID_ARGUMENTS' })
+      return toolFailure('TOOL_INVALID_ARGUMENTS', '工具参数缺失或无效。')
+    }
+    if (!context?.ownerId || !context.signal || (context.enabledTools && !context.enabledTools.includes(name))) {
+      record('backend.tool.validated', { status: 'forbidden', errorCode: 'TOOL_FORBIDDEN' })
+      return toolFailure('TOOL_FORBIDDEN', '当前会话无权执行此工具。')
+    }
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(config.timeoutMs)])
     try {
       signal.throwIfAborted()
       const now = context.now || clock.now()
       const toolContext = { ...context, clock, now, signal }
-      if (spec.service !== 'cuekb') context.record?.('backend.tool.time', { tool: name, ...timeContext(toolContext) })
-      const data = await spec.invoke(input.data, toolContext, config[spec.service], fetchImpl)
+      record('backend.tool.validated', { status: 'valid', parameters: Object.keys(input.data) })
+      if (spec.service !== 'cuekb') record('backend.tool.time', timeContext(toolContext))
+      let request = 0
+      const fetchObserved = async (url, init) => {
+        signal.throwIfAborted()
+        const requestNumber = ++request
+        const start = performance.now()
+        record('backend.tool.request.started', { requestNumber, method: init.method })
+        let httpStatus
+        try {
+          const response = await fetchImpl(url, init)
+          httpStatus = response.status
+          return response
+        } finally {
+          record('backend.tool.request.completed', {
+            requestNumber, httpStatus, durationMs: Math.round(performance.now() - start),
+          })
+        }
+      }
+      record('backend.tool.invoked')
+      const data = await spec.invoke(input.data, toolContext, config[spec.service], fetchObserved)
       signal.throwIfAborted()
       if (spec.service !== 'cuekb') context.record?.('backend.tool.source_time', {
         tool: name, fetchedAt: data.fetchedAt || data.sampled_at || null, observedAt: data.observedAt || null,

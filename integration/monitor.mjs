@@ -36,13 +36,13 @@ const filterSchema = z.object({
 function latency(values) {
   const sorted = values.filter(Number.isFinite).sort((a, b) => a - b)
   const at = fraction => sorted.length ? sorted[Math.ceil(sorted.length * fraction) - 1] : null
-  return { count: sorted.length, p50Ms: at(0.5), p95Ms: at(0.95), missing: values.length - sorted.length }
+  return { count: sorted.length, p50Ms: at(0.5), p95Ms: at(0.95), p99Ms: at(0.99), missing: values.length - sorted.length }
 }
 
 function summarize(turns) {
   const metrics = {
     turns: turns.length, partial: 0, delegations: 0, functionCalls: 0, backendCompleted: 0,
-    backendDirect: 0, toolStarted: 0, toolSucceeded: 0, toolCancelled: 0, errors: 0,
+    backendDirect: 0, toolStarted: 0, toolInvoked: 0, toolSucceeded: 0, toolCancelled: 0, errors: 0,
     evaluatedExpectedDelegation: 0, evaluatedActualDelegation: 0, correctDelegation: 0,
     evaluatedNoDelegation: 0, incorrectDelegation: 0, evaluatedTools: 0, correctTools: 0,
     evaluatedParameters: 0, correctParameters: 0, evaluatedSpeech: 0, correctSpeech: 0,
@@ -56,6 +56,7 @@ function summarize(turns) {
     if (turn.branch === 'direct_text') metrics.backendDirect++
     if (turn.status === 'error') metrics.errors++
     metrics.toolStarted += turn.toolStarted || 0
+    metrics.toolInvoked += turn.toolInvoked || 0
     metrics.toolSucceeded += turn.toolSucceeded || 0
     metrics.toolCancelled += turn.toolCancelled || 0
     const evaluation = turn.evaluation

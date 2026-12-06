@@ -25,6 +25,15 @@ const terminalMessage = new Set(['completed', 'interrupted', 'failed'])
 const playbackPhaseOrder = { received: 1, queued: 2, started: 3, completed: 4, interrupted: 4 }
 const stopSpeech = /^(?:(?:请|先|麻烦你)?(?:停(?:一下|下|止)?|别说了|不要说了|等一下|等一等|等等)|(?:please)?(?:stop|wait|holdon)(?:please)?)$/iu
 const acknowledgement = /^(?:嗯+|哦+|啊|对|对的|是的|好的|好|明白|yeah|yes|okay|ok|mhm)$/iu
+const infoEvents = new Set([
+  'voice.input.playback_overlap', 'voice.input.playback_echo', 'voice.input.ended', 'voice.output.wait_elapsed',
+  'voice.output.non_silent', 'voice.playback.started', 'voice.playback.completed', 'voice.playback.interrupted',
+  'sophon.delegation.received', 'sophon.delegation.suppressed', 'sophon.function.received',
+  'sophon.result.sent', 'sophon.result.acknowledged', 'sophon.result.no_followup_audio', 'sophon.error',
+  'backend.decision', 'backend.result.ready', 'backend.result.failed', 'backend.tool.restricted',
+  'backend.tool.completed', 'backend.tool.rejected', 'backend.task.started', 'backend.task.completed',
+  'backend.task.failed', 'backend.task.cancelled', 'backend.task.rejected', 'backend.delivery.forbidden',
+])
 
 function interactionIntent(text) {
   const key = captionKey(text)
@@ -104,13 +113,15 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function record(turn, type, data = {}, key) {
       monitor.record(turn, type, data, key)
-      if (['sophon.delegation.received', 'sophon.delegation.suppressed', 'voice.output.wait_elapsed', 'voice.input.playback_overlap', 'voice.input.playback_echo',
-        'sophon.result.no_followup_audio'].includes(type) || (
-        ['web_search', 'get_weather'].includes(data.tool)
-        && ['backend.tool.restricted', 'backend.tool.completed'].includes(type)
-      )) {
-        logger.info(type, { ownerId, sessionId, turnId: turn.id, ...data })
-      }
+      if (type === 'voice.message.updated') return
+      // Conversation and evidence bodies are available only through the
+      // existing access-controlled monitor policy, never through log levels.
+      const { task, transcript, answer, sources, ...metadata } = data
+      logger[infoEvents.has(type) ? 'info' : 'debug'](type, {
+        ownerId, sessionId, turnId: turn.id, connectionGeneration: turn.connectionGeneration, ...metadata,
+        ...(typeof answer === 'string' ? { answerChars: answer.length } : {}),
+        ...(Array.isArray(sources) ? { sourceCount: sources.length } : {}),
+      })
     }
 
     function newTurn(g, observation, { at = clock.now().valueOf(), mono = performance.now() } = {}) {
@@ -190,6 +201,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const { turn, text, message } = caption
       turn.transcript = text
       turn.asr = 'observed'
+      if (!g.asrObserved) {
+        g.asrObserved = true
+        logger.debug('sophon.session.asr_observed', { ownerId, sessionId, connectionGeneration: g.id })
+      }
       publishMessage(g, turn, message, { content: text, status: caption.sealed ? 'completed' : 'streaming',
         pending: phase === 'delta', reason: caption.reason })
       if (caption.lastLegacy?.phase !== phase || caption.lastLegacy?.text !== text) {
@@ -397,7 +412,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       entry.turn.resultSentAt = Date.now()
       entry.turn.sentMono = performance.now()
       smallSet(g.receipts, eventId, entry, 512)
-      record(entry.turn, 'sophon.result.sent', { delegationId: entry.id, taskId: entry.taskId, clientEventId: eventId })
+      record(entry.turn, 'sophon.result.sent', { delegationId: entry.id, taskId: entry.taskId, clientEventId: eventId,
+        commentaryChars: clip(answer, 2600).length,
+        sinceInputEndedMs: entry.turn.endedMono === undefined ? undefined : Math.round(entry.turn.sentMono - entry.turn.endedMono) })
       const timer = setTimeout(() => {
         g.resultTimers.delete(entry)
         if (generation === g && g.inputSequence === entry.sentInputSequence && !entry.followupAudioObserved) {
@@ -558,7 +575,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         turn.delegationMs = Math.round(turn.delegatedMono - turn.endedMono)
       }
       record(turn, 'sophon.delegation.received', {
-        delegationId: id, offsetMs: event.offsetMs, hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript),
+        delegationId: id, nativeEventId: validId(event.eventId) ? event.eventId : undefined,
+        offsetMs: Number.isFinite(event.offsetMs) ? event.offsetMs : undefined,
+        hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript), taskChars: task.length,
       }, `delegation:${id}`)
       if (intent === 'cancel' || (intent === 'resume' && handleInteraction(g, 'resume'))) {
         turn.status = 'observed'
@@ -642,6 +661,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               turn.tools.add(details.tool)
               turn.toolStarted = (turn.toolStarted || 0) + 1
             }
+            if (type === 'backend.tool.invoked') turn.toolInvoked = (turn.toolInvoked || 0) + 1
             if (type === 'backend.tool.completed') {
               if (details.status === 'ok') turn.toolSucceeded = (turn.toolSucceeded || 0) + 1
               if (details.status === 'cancelled') turn.toolCancelled = (turn.toolCancelled || 0) + 1
@@ -768,7 +788,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const liveMedia = event[sophonLiveMedia]
       if (liveMedia) {
         logger.info('voice.output.segment_closed', {
-          ownerId, sessionId, turnId: response?.turn?.id, responseId: id, status: event.response?.status, ...liveMedia,
+          ownerId, sessionId, connectionGeneration: g.id, turnId: response?.turn?.id,
+          responseId: id, status: event.response?.status, ...liveMedia,
         })
       }
       const isAudio = event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta'
@@ -883,6 +904,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const g = generation
       generation = null
       if (!g) return
+      logger.info('voicechat.session.disconnected', { ownerId, sessionId, connectionGeneration: g.id, mode: g.mode,
+        durationMs: Math.round(performance.now() - g.readyMono), asr: g.asrObserved ? 'observed' : 'unobserved' })
       clearTimeout(g.captionTimer)
       clearTimeout(g.deliveryTimer)
       if (g.mode === 'live') {
@@ -950,6 +973,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           assistantMessages: new Map(), messageSequence: 0, captionWatermark: 0, deliveries: new Map(),
           timers: new Map(), resultTimers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
         }
+        logger.info('voicechat.session.ready', { ownerId, sessionId, connectionGeneration: generation.id,
+          mode: generation.mode, model: config.sophon.model, inputSampleRate: frontend.provider.inputSampleRate,
+          timeZone: settings.timeZone, timeZoneSource: settings.timeZoneSource, asr: 'unobserved' })
       },
       onDisconnected: disconnected,
       close() { disconnected(); ignoreTaskEvents() },
@@ -1005,7 +1031,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       onProviderEvent(event) {
         const g = generation
         if (!g) return event.type.startsWith('sophon.')
-        if (g.mode === 'live' && event.type === 'sophon.delegation') {
+        if (['session.created', 'session.updated'].includes(event.type) && validId(event.session?.id)) {
+          logger.debug('sophon.session.observed', { ownerId, sessionId, connectionGeneration: g.id,
+            nativeSessionId: event.session.id, type: event.type })
+        } else if (g.mode === 'live' && event.type === 'sophon.delegation') {
           onDelegation(g, event)
         } else if (g.mode === 'live' && event.type === 'sophon.input_transcript') {
           observeCaption(g, event)
@@ -1019,7 +1048,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           if (entry && entry.delivery === 'sent') {
             entry.turn.resultAcknowledgedAt = Date.now()
             if (entry.sentInputSequence === g.inputSequence) g.liveResult = entry
-            record(entry.turn, 'sophon.result.acknowledged', { delegationId: entry.id, taskId: entry.taskId, clientEventId: event.clientEventId })
+            record(entry.turn, 'sophon.result.acknowledged', { delegationId: entry.id, taskId: entry.taskId,
+              clientEventId: event.clientEventId, nativeEventId: validId(event.eventId) ? event.eventId : undefined,
+              sinceSendMs: Math.round(performance.now() - entry.turn.sentMono) })
           } else if (entry) {
             record(entry.turn, 'sophon.result.ack_after_invalidation', { delegationId: entry.id, taskId: entry.taskId })
           }
@@ -1039,14 +1070,16 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           turn.behavior = 'function_call'
           if (toolNames.includes(event.name)) turn.tools.add(event.name)
           if (event.name === 'search_product_knowledge' && enabledTools.includes(event.name)) g.privateKnowledge = true
-          record(turn, 'sophon.function.received', { callId: id, responseId: entry.responseId, tool: event.name })
+          record(turn, 'sophon.function.received', { callId: id, responseId: entry.responseId,
+            tool: toolNames.includes(event.name) ? event.name : undefined })
         } else if (event.type.startsWith('response.')) {
           if (observeResponse(g, event)) return true
         }
         else if (g.mode === 'realtime') observeRealtimeInput(g, event)
         if (event.type === 'error' && g.turn) {
           const turn = g.receipts.get(event.error?.event_id)?.turn || g.turn
-          turn.errorCode = event.error?.code
+          turn.errorCode = /^[A-Za-z][A-Za-z_0-9-]{0,79}$/u.test(event.error?.code || '')
+            ? event.error.code : 'SOPHON_PROTOCOL_ERROR'
           record(turn, 'sophon.error', { errorCode: turn.errorCode })
         }
         return event.type.startsWith('sophon.')
@@ -1139,7 +1172,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           ownerId, signal, clock, requestReceivedAt: turn.startedAt,
           timeZone: turn.timeZone, timeZoneSource: turn.timeZoneSource, locale: settings.locale,
           transcript: turn.transcript, publicSearch: settings.publicSearch, privateKnowledge: g.privateKnowledge,
-          record: (type, details) => record(turn, type, { ...details, callId: entry.id }),
+          record(type, details) {
+            if (type === 'backend.tool.invoked') turn.toolInvoked = (turn.toolInvoked || 0) + 1
+            record(turn, type, { ...details, callId: entry.id })
+          },
         }) : toolFailure('TOOL_CANCELLED', '语音连接已结束。')
         const status = signal.aborted ? 'cancelled' : result.ok ? result.status : 'error'
         if (status === 'ok') turn.toolSucceeded = (turn.toolSucceeded || 0) + 1

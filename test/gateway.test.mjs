@@ -32,6 +32,58 @@ function liveOutput(native, voiced = true) {
   native.send({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
 }
 
+test('Gateway INFO and DEBUG log real task, commentary and playback events without content', async t => {
+  const previous = Object.fromEntries(['QWEN_AUDIO_LOG_LEVEL', 'QWEN_AUDIO_LOG_CONSOLE', 'QWEN_AUDIO_LOG_FILE', 'QWEN_AUDIO_LOG_DIR']
+    .map(key => [key, process.env[key]]))
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  for (const level of ['info', 'debug']) {
+    await t.test(level, async child => {
+      const upstream = await externalFixture(child)
+      const config = fixtureConfig(child, upstream)
+      Object.assign(process.env, { QWEN_AUDIO_LOG_LEVEL: level, QWEN_AUDIO_LOG_CONSOLE: '0', QWEN_AUDIO_LOG_FILE: '1',
+        QWEN_AUDIO_LOG_DIR: join(config.stateDir, 'logs') })
+      const app = await createService(config)
+      const server = app.start()
+      await once(server, 'listening')
+      child.after(() => app.close())
+      const client = await connectVoice(child, `127.0.0.1:${server.address().port}`, ownerA, `logging-${level}`)
+      const native = upstream.connections[0]
+      // Let the ordinary task path see the private text and a synthetic secret.
+      const privateText = '客户留言，禁止写入日志'
+      const secret = 'deadbeef'.repeat(8)
+      native.send(delegation('log_private', `${privateText} https://test.invalid/c#d.${secret}`))
+      const commentary = await eventually(() => native.wire.find(event => event.type === 'session.commentary.append'),
+        'commentary was sent')
+      liveOutput(native)
+      const response = await client.wait('response.started')
+      client.send({ type: 'playback.started', responseId: response.responseId })
+      await eventually(() => app.monitor.detail(ownerA.owner_id, response.turnId)?.playbackStartedAt, 'playback receipt')
+      await app.close()
+
+      const body = readFileSync(join(config.stateDir, 'logs', 'gateway.log'), 'utf8')
+      const rows = body.trim().split('\n').map(line => JSON.parse(line)).filter(row => row.component === 'voicechat')
+      const find = name => rows.find(row => row.event === name)
+      assert.equal(find('voicechat.logging.configured').logLevel, level)
+      const sent = find('sophon.result.sent')
+      const ack = find('sophon.result.acknowledged')
+      const playback = find('voice.playback.started')
+      assert.equal(sent.clientEventId, ack.clientEventId)
+      assert.match(ack.nativeEventId, /^native_ack_\d+$/u)
+      assert.equal(sent.turnId, playback.turnId)
+      assert.equal(sent.connectionGeneration, playback.connectionGeneration)
+      assert.equal(playback.resultLinked, false)
+      assert.equal(Boolean(find('backend.llm.started')), level === 'debug')
+      assert.ok(!body.includes(privateText) && !body.includes(secret) && !body.includes(ownerA.token))
+      assert.ok(!body.includes(commentary.content))
+    })
+  }
+})
+
 test('Live forwards a low-amplitude speech tail before marking the audio segment done', async t => {
   const { upstream, origin, app } = await create(t)
   const client = await connectVoice(t, origin, ownerA, 'voice-tail')
