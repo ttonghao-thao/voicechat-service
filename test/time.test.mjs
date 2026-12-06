@@ -31,5 +31,7 @@ test('native time paraphrases include IANA timezone IDs without swallowing mixed
   assert.ok(currentDateTimeOnly('查询当前准确时刻，时区 Asia/Shanghai'))
   assert.ok(currentDateTimeOnly('查询当前北京时间'))
   assert.ok(currentDateTimeOnly('请查询伦敦现在的日期和星期几。'))
+  assert.ok(currentDateTimeOnly('请查询伦敦现在的日期和。和星期几？'))
   assert.equal(currentDateTimeOnly('现在几点，顺便查北京明天的天气。'), false)
+  assert.equal(currentDateTimeOnly('现在的日期和。和星期几，并查天气？'), false)
 })

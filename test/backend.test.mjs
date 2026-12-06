@@ -122,6 +122,24 @@ test('query compatibility and permission checks prevent incorrect or unlicensed 
   assert.equal(result.llmCalls, 1)
 })
 
+test('an unambiguous clock task stays grounded when a transcript repeats a connective', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(() => answerKnowledge('This output should never be requested.'))
+  const calls = []
+  const run = createSdkRunner(configFor(fixture), { async execute(name, args) {
+    calls.push({ name, args })
+    return { ok: true, status: 'ok', data: { spoken: '按伦敦时间，今天是 2026 年 12 月 6 日星期日。' }, sources: [] }
+  } })
+  const result = await run({ instruction: '当前任务', signal: new AbortController().signal, context: {
+    originalTask: '查询伦敦现在的日期和星期几', transcript: '请查询伦敦现在的日期和。和星期几？',
+    enabledTools: ['get_current_datetime'],
+  } })
+  assert.deepEqual(calls, [{ name: 'get_current_datetime', args: {} }])
+  assert.equal(fixture.counts.llm, 0)
+  assert.equal(result.processingRoute, 'tool_query')
+  assert.match(result.answer, /伦敦时间.*星期日/u)
+})
+
 test('tool failure bypasses answer generation and clarification preserves the route change', async t => {
   const fixture = await externalFixture(t)
   fixture.setModel(() => planQueries('WEATHER', { tool: 'get_weather', args: { city: '南京', date: '今年' } }))

@@ -134,6 +134,8 @@ export function currentDateTimeOnly(text) {
   const chinese = request.replace(/\s+/gu, '')
     .replace(/^(?:请|帮我|告诉我|问一下|查询|查一下|获取|核对|可信时钟|服务器时钟)+/u, '')
     .replace(/^(?:的|当地|时间|时区)+/u, '').replace(/时区$/u, '')
+    // Live ASR can repeat a conjunction on both sides of a fragment boundary.
+    .replace(/([和及])\1+/gu, '$1')
   const namedClock = /北京时间/u.test(text) && /^(?:现在|当前)?$/u.test(chinese)
   return namedClock || /^(?:(?:现在(?:是)?)?几点(?:钟|几分)?|现在是什么时间|(?:日期[和及])?(?:星期几|周几)|(?:当前|现在|实时)(?:的)?(?:准确|精确)?(?:时刻|时间|日期|日期[和及]时间|时间[和及]日期|日期[和及]星期(?:几)?)|(?:今天|今日)(?:是)?(?:几号|几月几[日号]|什么日期|日期|星期几|周几))$/u.test(chinese)
     || /^(?:(?:please\s+)?(?:tell me|check|look up|get)\s+)?(?:what(?: is|'s) (?:the (?:current )?(?:time|date)|today(?:'s date)?)|(?:the )?current (?:time|date|date and time)|what day is it)(?:\s+(?:in|at))?$/iu.test(request.replace(/\s+/gu, ' '))
