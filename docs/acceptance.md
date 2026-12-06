@@ -1,5 +1,63 @@
 # 实施计划与验收
 
+## 原生 Agent Loop 候选与生产准入（2026-12-06）
+
+**生产准入受阻。** 本轮交付原生候选、Gateway 交付整改、隔离容器和脱敏复验记录。当前默认模式为 `legacy`。线上门户仅用于授权的正常语音查询。候选运行、故障注入和回滚均在隔离环境执行。阶段和提交见 [执行记录](../PLANS.md)。
+
+### 增强模型原生兼容性
+
+固定 Node 22.22.2、AI SDK 6.0.339、OpenAI Compatible SDK 2.0.96、Zod 4.6.6。探针使用合成工具与合成任务。可复现的实际模型是本机 Ollama 0.40.11 的 `qwen3.5:2b`，模型 ID 前缀为 `0689d44085e0`。生产增强模型 API、实际模型及推理参数未提供本机授权配置。
+
+| 组别 | 实际结果 |
+| --- | --- |
+| 联合终态 Schema，模型默认思考 | 核心 7/10。L03 无效原生参数、L08 的缺城市和缺日期用例未通过。 |
+| 扁平终态 Schema，关闭思考 | 首版断言 9/10。细化澄清措辞核对后复测为 8/10，L06 参数纠正与 L08 缺城市仍失败。分别观察到有效的 auto 调用、真实消息回传、多步调用、结构化错误回传和请求中止。 |
+| L09–L12 | 隔离样本验证了 `max_tokens` 及 Ollama `reasoning_effort=none`。L12 验证了客户端真实 Chat Completions 请求中止。流式能力待另验，当前候选使用非流式生成。 |
+| 原生 Runner 实际模型复测 | 清晰的缺城市样本由程序在零 LLM 请求、零工具出站下正确澄清 5/5。TCP/UDP 对照仍出现语义错误或多余追问。默认思考的两次对照耗时约 10.7 和 21.9 秒，也未取得可靠的完整事实。 |
+| 隔离替代模型 | `qwen3.5:4b` 下载在 Registry 的制品跳转处失败，目标解析为非公网地址。替代模型尚未加载。 |
+
+证据为 `llm-ollama-0.40.11.jsonl`、`llm-ollama-final.jsonl`、`native-real-model-final.jsonl` 和 `native-real-model-default-thinking.jsonl`。真实模型通过分支语义和业务正确性的门槛仍需单列。 [Ollama Chat Completions 兼容项](https://docs.ollama.com/api/openai-compatibility)
+
+### 线上门户和真实语音
+
+线上 Chrome 158.0.8127.108 取得匿名 401、认证 200、运维 403。测试账号可见天气、时钟和 Tavily 启用。Gateway 镜像、增强模型实际配置、Sophon 加载权重及双卡资源仍待平台核对。
+
+| 批次 | 分母 | 独立判断 |
+| --- | ---: | --- |
+| `production-public-baseline` | 2 | 0 通过，2 失败。N13 后台错误加入当前时间，搜索主题拒绝，实际播放重复查询提示。N14 后台同样拒绝主题，播放只说会查询。两任务耗时约 18.75 和 29.13 秒。 |
+| `production-weather-baseline` | 2 | 0 通过，2 证据不足。W01 播出了北京实况与当日数字。W09 询问地点后播出南京天气。授权账号未取得对应 QWeather 出站、来源及真值证据。 |
+| `candidate-live-clock` | 5 | 0 通过，5 失败。隔离候选的可信时钟执行和原生 ACK 均为 5/5，独立播放和接收分轨均没有日期及星期。 |
+| `sophon-direct` | 1 | 0 通过，1 失败。原生直连完整委派 1、commentary ACK 1。ACK 后的 336000 字节原始 PCM，独立转录只有查询提示。 |
+| `final-live-key` | 7 | 2 通过，3 失败，2 证据不足。MSG-600 的完整一问一答和 INT-STOP 的本地停播及新答复通过。MSG-FAST 漏第一答，REG-ANALYSIS 缺完整比较。TIME-ZONE 播报截断，后台另出现了日历参数问题。MSG-1200 和 INT-ACK 保留语义时机及确认前提的证据限制。 |
+| `clock-fence-live` · `9e61888` | 5 | 0 通过，5 失败。真实委派、正确可信日期及星期、零增强 LLM 请求、已发送结果及匹配 ACK 分别为 5/5。全部实际播放仍缺日期及星期。 |
+| `analysis-fence-live` · `9e61888` | 1 | 原用例 0 通过，1 失败。缺比较对象时程序正确澄清，实际播放完整播出追问。原始 TCP/UDP 比较仍未交付。 |
+| `final-realtime` · `578e393` | 3 | 2 通过，1 失败。当前北京时间的原生时钟调用、ACK 和实际播报相符，自我介绍通过。伦敦仍只播查询提示。 |
+
+修正前的五次伦敦批次从 Gateway 推断的输入结束计时，T1 委派 P50/P95/P99 为 3104/4010/4010 ms，T5 结果就绪为 3110/4016/4016 ms，T6 发送为 5534/6905/6905 ms。修正后独立的五次样本对应 2916/3428/3428、2922/3438/3438、5331/5787/5787 ms。两个批次的 T7 有效事实首声和 T8 完整播放样本均为 0。各时间戳见 `candidate-live-clock/timeline-final.json` 和 `clock-fence-live/evidence-summary.json`。
+
+在 `final-live-key/TIME-ZONE-01` 中，Sophon 委派附加了“地点伦敦”。旧时钟快路径因此漏判，增强模型又补造明日和去年，旧日历参数回退把两项都当作真实用户条件。提交 `9e61888` 让快路径识别已核实地点后缀，并限制 Live 使用本轮可核对的日历条件。同一提交把缺少比较对象的泛指分析委派映射为澄清。完整分析依赖 Sophon 捕获两个比较对象。提交 `659fb47` 增加天气日期不明确时的结构化缺失字段，并在受控测试中确认可保留用户已经提供的城市。
+
+Sophon 官方 v1.6.3 Live Gateway 在查找委派及调用 Bridge 之前发送 ACK。官方默认模型模式通过 `_post_update` 把结果交给 `engine.tool_result`，Adapter 向 Bridge 转交实际 `call_id`。当前实际部署模式尚未经平台核验。需围绕同一原生委派核对 `_flush_deleg`、Bridge `/result` 回执及消费的 `call_id`，随后对照 Thinker 的事实文本和 Talker/Decoder 输出。可在独立 Sophon 环境比较现有规则模式和已验证的原生语音入口。 [Live Gateway](https://github.com/adventists-ai/sophon-realtime/blob/v1.6.3/live/sophon_live/gateway.py#L251-L305) · [Adapter](https://github.com/adventists-ai/sophon-realtime/blob/v1.6.3/live/sophon_live/adapters.py#L77-L95)
+
+### 准入分项
+
+| 范围 | 本轮证据与准入缺口 |
+| --- | --- |
+| T01 时钟与日期 | 固定时钟、跨日、相对日期与输入约束受控通过。真实时钟语音仍不完整。 |
+| T02 天气 | 受控验证城市、日期、跨午夜补地点、天气事实编排和能力边界。候选缺 QWeather 实测配置。 |
+| T03 公开查询 | 受控出站验证主题、合法改述、收盘价限定词、公司历史、权限和发布日期。线上股票和历史业务失败。Tavily 缺可核验报价时只返回来源及限制。 |
+| T04 三分支 | 实际 2B 和受控 OpenAI-compatible 接口均已运行。受控的分支、权限与事实约束通过。实际生产模型和完整知识分析仍未通过门禁。 |
+| T05 异常 | 隔离验证非法 Schema、未知工具、429 重试、权限、异常、空结果、取消和失败交付。线上两次业务失败的准确语音反馈仍缺失。 |
+| T06 全双工 | Chrome 和 WebKit 注入回归通过。真实按钮停止取得 22 ms 浏览器播放停止上界并播出十二。真实连问、完整结果、长回答及外放回音仍有失败或缺少实机证据。 |
+| T07 性能与容量 | Native 受控 1/2/4 并发共 500 轮通过。INFO/DEBUG 各 250 轮，委派到 commentary 的 P95 范围为 126–129 ms，适用于本地夹具。40–180 ms 严格 FIFO 弱网下，受控及真实 Sophon 断连后均恢复新连接和首声，分别为 1976 和 6732 ms，各 1 次。实际双 4090 上限、30 分钟以上会话及 24 小时稳定性待目标环境。 |
+| T08 运维与安全 | Node 81/81、Chrome 5/5、WebKit 26.6 注入 1/1、生产 Web 构建及运行依赖审计 0 项。隔离 Linux ARM64 Docker 29.10.1 / Compose v5.8.1 验证镜像标签、HTTPS、ACME 验证路径、日志切换、健康和同卷回滚。真实设备、目标主机时钟同步、权重指纹及生产运维恢复待平台证据。 |
+
+候选固定 qwen-audio-agent 修订 `e43cf3f`。已查看上游 `5cadefd` 的 `NativeDelegationRuntime`，其结果队列调用 `sendDelegationUpdate`，当前 Sophon 适配用 commentary 提交并等待安全交付窗口。等待独立的 Provider 契约及真实音轨兼容验证后再替换。 [上游候选源码](https://github.com/QwenAudio/qwen-audio-agent/blob/5cadefd1b06ecf24b89bc96d5c2841fdef30722c/server/src/voice/native-delegation-runtime.mjs)
+
+隔离回滚候选修订为 `659fb47`，镜像 ID 为 `sha256:53ba60400fbebb58a2b5749f893d28686c051845356cb835c64a6878736dd70e`。候选启动校验了 `native`、依赖未探测状态、INFO/DEBUG 切换及跨镜像保存的角色数据，回滚到 `a8777e4` 后健康与数据仍通过。SQLite 变更使用已有的 JSON 观测字段。
+
+环境证据以 `state/voice-evaluation/2026-12-06-native-agent-loop/` 为根。历史批次、线上现状实测、受控测试和本轮隔离实际模型各自保留分母。核心真实失败及目标环境缺口仍阻止启用原生生产模式。
+
 ## 生产全流程整改与复验（2026-12-06）
 
 **生产验收未通过。** 线上门户复现了时钟事实缺失、实时天气和检索证据缺失以及语音截断。隔离候选使用真实 Sophon 复现了后台结果已回传、ACK 已收到、上游原始音频仍缺关键信息的问题。阶段、缺陷、提交和恢复位置见 [执行记录](../PLANS.md)。
