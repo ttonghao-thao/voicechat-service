@@ -16,6 +16,12 @@
 
 后续各节保留历史实施、探针和阶段验证记录。环境核验和升级命令见部署指南。 [目标部署与回滚](deployment.md#后续版本升级)
 
+## 容器宿主时钟与时区（2026-12-06）
+
+隔离 Ubuntu 26.04 ARM64 使用 Docker 29.10.1 和 Compose v5.8.1 构建并启动服务。直接挂载时，容器 `date` 显示 `+0800`，Node 从基础镜像的 `/etc/localtime` 符号链接识别到 UTC。将镜像内挂载点改为普通文件后，Node 识别到 `Asia/Shanghai` 和 `GMT+0800`。
+
+`voice-agent`、`https`、`acme` 和 `certbot` 的挂载均为只读，文件哈希与宿主一致。容器 Unix 时间落在宿主调用前后的采样之间，时区偏移均为 `+0800`。显式指定 UTC 文件时显示 `+0000`，源文件缺失时启动报错。Compose v2.39.4 通过旧 `.env`、空值和自定义路径的配置检查。Gateway 健康检查、HTTP 和 HTTPS 页面、ACME 测试文件访问通过。生产云主机的同步和容器重建待核验。 [部署和核对命令](deployment.md#时间同步和专项升级)
+
 ## Live 公开新闻主题校验（2026-12-06）
 
 11:17（Asia/Shanghai）的 `task_57` 收到原生委派及对齐转写。增强模型选择了 `web_search`，Gateway 在发送 Tavily 请求前以 `query_not_in_current_input` 拒绝了查询。同一发言内出现的后续委派被 `no_new_user_input` 拦截。日志只保留匹配标记，截图展示的是助手播报字幕。这两份材料可定位拒绝环节，无法还原当时三份查询文本。

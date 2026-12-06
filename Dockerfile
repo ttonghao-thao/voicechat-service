@@ -16,7 +16,12 @@ LABEL org.opencontainers.image.source="https://github.com/ttonghao-thao/voicecha
       org.opencontainers.image.revision="${VOICECHAT_REVISION}" \
       io.voicechat.qwen-audio-agent.revision="e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5"
 ENV NODE_ENV=production APP_HOST=0.0.0.0 APP_STATE_DIR=/data
-RUN install -d -o node -g node -m 0700 /data
+# Give the timezone bind mount a regular target so Node detects its contents.
+RUN install -d -o node -g node -m 0700 /data \
+    && if [ -L /etc/localtime ]; then \
+        cp -L /etc/localtime /etc/localtime.image \
+        && mv -f /etc/localtime.image /etc/localtime; \
+    fi
 COPY --from=build /app/node_modules/ node_modules/
 COPY --from=build /app/.build/qwen/package.json /app/.build/qwen/LICENSE /app/.build/qwen/NOTICE /app/.build/qwen/THIRD_PARTY_NOTICES.md .build/qwen/
 COPY --from=build /app/.build/qwen/server/src/ .build/qwen/server/src/

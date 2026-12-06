@@ -18,6 +18,13 @@ services:
       - '127.0.0.1:${VOICECHAT_HOST_PORT:-8080}:${APP_PORT:-1801}'
     volumes:
       - voice-state:/data
+      - &host-localtime
+        type: bind
+        source: '${VOICECHAT_HOST_LOCALTIME_FILE:-/etc/localtime}'
+        target: /etc/localtime
+        read_only: true
+        bind:
+          create_host_path: false
     tmpfs:
       - /tmp
     stop_grace_period: 30s
@@ -33,6 +40,7 @@ services:
     ports:
       - '${VOICECHAT_HTTPS_BIND_IP:-127.0.0.1}:${VOICECHAT_ACME_HOST_PORT:-80}:${VOICECHAT_ACME_CONTAINER_PORT:-1803}'
     volumes:
+      - *host-localtime
       - type: bind
         source: ./deploy/acme.conf.template
         target: /etc/nginx/templates/default.conf.template
@@ -65,6 +73,7 @@ services:
     ports:
       - '${VOICECHAT_HTTPS_BIND_IP:-127.0.0.1}:${VOICECHAT_HTTPS_PORT:-8087}:${VOICECHAT_HTTPS_CONTAINER_PORT:-1802}'
     volumes:
+      - *host-localtime
       - type: bind
         source: ./deploy/https.conf.template
         target: /etc/nginx/templates/default.conf.template
@@ -95,6 +104,7 @@ services:
     environment:
       WEB_TLS_CERT_NAME: ${WEB_TLS_CERT_NAME:-voicechat}
     volumes:
+      - *host-localtime
       - type: bind
         source: '${WEB_TLS_CERTBOT_DIR:-/etc/letsencrypt}'
         target: /etc/letsencrypt

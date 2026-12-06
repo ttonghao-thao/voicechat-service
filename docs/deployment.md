@@ -346,6 +346,7 @@ sudo docker compose --env-file .env --profile https --profile acme down
 | 字段 | 默认值 | 用途与可配置值 |
 | --- | --- | --- |
 | `COMPOSE_PROFILES` | 空 | 空值只启动 Gateway。填 `https` 启动 HTTPS/WSS。需要随应用启动独立 HTTP-01 入口时填 `https,acme`。证书脚本按需运行 `certbot`。 |
+| `VOICECHAT_HOST_LOCALTIME_FILE` | `/etc/localtime` | Docker 守护进程所在主机上可读的 TZif 文件绝对路径，供各容器只读挂载。留空或省略时使用默认路径。其他路径需指向宿主实际使用的时区文件。 |
 | `APP_PORT` | `1801` | Gateway 监听端口，也是 Compose 映射目标、HTTPS 上游和健康检查端口。Compose 部署使用 `1800`–`1899`。直接运行 `npm start` 时可用 `1`–`65535`，`0` 由系统分配临时端口。 |
 | `VOICECHAT_HTTPS_CONTAINER_PORT` | `1802` | HTTPS/WSS 容器监听端口，使用 `1800`–`1899`。 |
 | `VOICECHAT_ACME_CONTAINER_PORT` | `1803` | ACME 容器监听端口，使用 `1800`–`1899`。 |
@@ -399,9 +400,21 @@ Live ASR 与 Realtime 内置 back office 的开关由 Sophon 服务端管理。R
 
 ### 时间同步和专项升级
 
-在 Linux 宿主执行 `timedatectl show -p NTPSynchronized --value`，使用 chrony 的主机执行 `chronyc tracking`。确认时钟同步后执行 `date -u`，再用 `docker compose exec -T voice-agent date -u` 比较 UTC。容器启动日志 `clock.host_sync_unverified` 表示 Gateway 未收到宿主同步状态，需要按宿主检查结果判定。会话时区在「角色与模式」保存，未填写时使用浏览器的有效 IANA 时区。
+Compose 启动 `voice-agent`、`https`、`acme` 和 `certbot` 时，分别将宿主时区文件只读挂载到容器的 `/etc/localtime`。标准 Linux 部署直接使用 `/etc/localtime`。原 `.env` 省略 `VOICECHAT_HOST_LOCALTIME_FILE` 时也采用此默认值。宿主更换时区文件后，重新创建运行中的容器以应用新的挂载。 [Docker Compose 挂载配置](https://docs.docker.com/reference/compose-file/services/#volumes) · [Linux 时区文件](https://man7.org/linux/man-pages/man5/localtime.5.html)
 
-两项新增配置均可省略，现有 `.env`、SQLite 和数据卷可原样升级。升级前保存旧镜像标签和数据备份，先在隔离入口验证 Live、Realtime、麦克风、停止播报和真实工具。生产切换及镜像回滚使用[后续版本升级](#后续版本升级)的既有命令。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [专项验收记录](realtime-interaction-remediation.md)
+首次应用时间挂载时，按[后续版本升级](#后续版本升级)重建 Gateway 镜像并重新创建容器。新 Gateway 镜像将 `/etc/localtime` 准备为普通文件，Node 可从挂载内容识别默认时区。
+
+Linux 容器读取宿主内核的实时时钟。宿主通过 NTP 或 chrony 保持时钟准确。`clock.host_sync_unverified` 表示需要在宿主核对同步状态。 [Linux 时间命名空间](https://man7.org/linux/man-pages/man7/time_namespaces.7.html)
+
+```sh
+timedatectl show -p NTPSynchronized --value
+date '+%s %F %T %Z %z'
+sudo docker compose --env-file .env exec -T voice-agent date '+%s %F %T %Z %z'
+```
+
+使用 chrony 的主机可用 `chronyc tracking` 核对同步状态。两条 `date` 输出的 Unix 时间应只相差命令执行耗时，时区和 UTC 偏移应一致。会话时区在「角色与模式」保存，未填写时使用浏览器的有效 IANA 时区。
+
+Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可省略，现有 `.env`、SQLite 和数据卷可原样升级。升级前保存旧镜像标签和数据备份，先在隔离入口验证 Live、Realtime、麦克风、停止播报和真实工具。生产切换及镜像回滚使用[后续版本升级](#后续版本升级)的既有命令。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [专项验收记录](realtime-interaction-remediation.md)
 
 `a596d62` 的真实 Live 证据来自隔离 Gateway。现有线上门户的 Web 指纹已记录，目标后端镜像与 Sophon 构建仍待核实。升级验收按待验清单记录镜像摘要、实际语音与回滚结果。 [待验收与顺序](acceptance.md#待验收与顺序)
 
