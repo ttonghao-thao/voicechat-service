@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { addDays, calendarDate, calendarDaysIn, explicitTimeZone, spokenCount, spokenCountPattern, startOfDay,
+import { addDays, calendarDate, calendarDaysIn, currentDateTimeOnly, explicitTimeZone, spokenCount, spokenCountPattern, startOfDay,
   startOfWeek, timeContext, validDate, validTimeZone } from '../time.mjs'
 import { ToolError } from './http.mjs'
 
@@ -123,7 +123,12 @@ export function getCurrentDateTime(args, ctx) {
   const currentInput = ctx.transcript || ctx.originalTask || ''
   const separateCurrentTime = asksTime && !asksDate && /天气|新闻|预报|\b(?:weather|news|forecast)\b/iu.test(currentInput)
   const fromInput = separateCurrentTime ? [] : requestsFrom(currentInput)
-  const calendar = fromInput.length ? fromInput : args.calendar || []
+  // A native Realtime call without a transcript can carry the requested
+  // range. The Live enhancement has current input text to ground the range.
+  if (currentInput && args.calendar?.length && !fromInput.length && !currentDateTimeOnly(currentInput) && !separateCurrentTime) {
+    throw new ToolError('TIME_DATE_UNCONFIRMED', '请确认要计算的日期或时间范围。')
+  }
+  const calendar = currentInput ? fromInput : args.calendar || []
   const checked = z.array(calendarRequest).max(12).safeParse(calendar)
   if (!checked.success || calendar.some(item => item.kind === 'date' && !validDate(item.date))) {
     throw new ToolError('TIME_DATE_INVALID', '请确认要查询的日期或时间范围。')

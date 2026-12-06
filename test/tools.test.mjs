@@ -119,6 +119,22 @@ test('relative calendar requests use the captured civil date across midnight and
   })).errorCode, 'TIME_DATE_INVALID')
 })
 
+test('time ignores invented calendar arguments for the current date and keeps native no-ASR calendar support', async () => {
+  const tools = createBusinessTools(serviceConfig())
+  const args = { calendar: [{ kind: 'day_offset', count: 1 }, { kind: 'year_offset', count: -1 }] }
+  const london = await tools.execute('get_current_datetime', args, {
+    ...context(), originalTask: '当前日期和星期几，地点伦敦', transcript: '请查询伦敦现在的日期和。和星期几？',
+  })
+  assert.equal(london.status, 'ok')
+  assert.equal(london.data.timezone, 'Europe/London')
+  assert.equal(london.data.calendar, undefined)
+  assert.match(london.data.spoken, /今天是/u)
+  const unresolved = await tools.execute('get_current_datetime', args, { ...context(), originalTask: '这个节日是哪一天？' })
+  assert.equal(unresolved.errorCode, 'TIME_DATE_UNCONFIRMED')
+  const native = await tools.execute('get_current_datetime', args, context())
+  assert.deepEqual(native.data.calendar.map(range => range.kind), ['day_offset', 'year_offset'])
+})
+
 test('QWeather checks confirmed context before lookup and returns the actual partial forecast dates', async () => {
   const requests = []
   const tools = createBusinessTools(serviceConfig(), { fetchImpl: async address => {

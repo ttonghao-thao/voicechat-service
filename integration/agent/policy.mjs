@@ -24,6 +24,8 @@ const nearbyWeather = /^(?:我这里|这里|那边|附近|当地|我家|我这�
 const queryOpening = /^(?:(?:请|帮我|给我|查一下|查询|查|看看|想知道)\s*)+/u
 const mentionedWeatherDate = /(?:今天|今日|明天|明儿|后天|昨(?:天|日|儿)|前天|现在|\d{4}年\d{1,2}月\d{1,2}[日号]?)(?:的)?/gu
 const bareWeather = /^(?:的)?(?:天气(?:预报)?|气温|室外温度)(?:(?:怎么样|如何|预报|是多少|多少度|几度|吗|呢))?$/u
+const genericAnalysis = /^(?:请|帮我)?(?:委派给后台|交给后台|让后台|后台)?(?:做|进行|处理)?(?:一次|一个)?(?:复杂|详细|深入)?(?:分析|比较)[。！？.!?]*$/u
+const analysisScope = /(?:比较|对比|差异|区别|为什么|如何|举例|实例|\b(?:compare|difference|why|how|example)\b)/iu
 const diagnosticIntent = { [clockTool]: 'DATETIME', [weatherTool]: 'WEATHER', [publicTool]: 'WEB_SEARCH',
   [knowledgeTool]: 'PRODUCT_KNOWLEDGE' }
 
@@ -64,6 +66,8 @@ export function requestProfile(context) {
     hasWeatherLocation: Boolean(location && !nearbyWeather.test(location)),
     missingWeatherCity: weather && !context.weatherContinuation?.city && !context.confirmedWeatherInputs?.length
       && inputs.length > 0 && inputs.every(input => bareWeather.test(weatherWording(input))),
+    missingAnalysisSubject: genericAnalysis.test(context.originalTask?.trim() || '')
+      && (!context.transcript || (!analysisScope.test(context.transcript) && context.transcript.length <= 32)),
     intent: required.size === 1 ? diagnosticIntent[[...required][0]] : required.size ? 'REASONING' : 'GENERAL_QA',
   }
 }

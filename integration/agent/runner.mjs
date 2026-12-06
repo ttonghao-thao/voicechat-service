@@ -99,6 +99,11 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
       return makeResult('need_clarification', isEnglish ? 'Which city should I check?' : '请问想查询哪个城市的天气？',
         { clarification: { missingFields: ['city'] } })
     }
+    if (request.missingAnalysisSubject && !request.required.size) {
+      return makeResult('need_clarification', isEnglish ? 'What should I analyze, and what would you like to compare?'
+        : '请告诉我想分析的对象，以及需要比较或说明的方面。',
+      { clarification: { missingFields: ['topic'] } })
+    }
 
     let generation
     let failed

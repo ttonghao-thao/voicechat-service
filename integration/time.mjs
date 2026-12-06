@@ -127,9 +127,12 @@ export function explicitTimeZone(text = '') {
 }
 
 export function currentDateTimeOnly(text) {
+  const requestedZone = explicitTimeZone(text || '')
   let request = (text || '').normalize('NFKC')
     .replace(/\b(?:[a-z][\w+-]*(?:\/[\w+-]+)+|UTC|GMT)\b/giu, ' ')
   for (const [pattern] of namedZones) request = request.replace(pattern, ' ')
+  // A Live delegation may append the resolved place after the actual question.
+  if (requestedZone.zone) request = request.replace(/(?:[,，]\s*)?(?:地点|时区)\s*[:：]?\s*$/u, '')
   request = request.replace(/[，。！？、：；,.?!:;]/gu, ' ').trim()
   const chinese = request.replace(/\s+/gu, '')
     .replace(/^(?:请|帮我|告诉我|问一下|查询|查一下|获取|核对|可信时钟|服务器时钟)+/u, '')

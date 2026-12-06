@@ -273,6 +273,27 @@ test('native weather uses the actual source and finishes with one inference, whi
   assert.match(clock.answer, /伦敦时间/u)
   assert.equal(clock.metrics.toolExecutions, 1)
   assert.equal(clock.llmCalls, 0)
+  const paraphrased = await run('当前日期和星期几，地点伦敦', {
+    transcript: '请查询伦敦现在的日期和。和星期几？',
+  })
+  assert.equal(paraphrased.llmCalls, 0)
+  assert.equal(paraphrased.evidence[0].value.data.calendar, undefined)
+  assert.match(paraphrased.answer, /伦敦时间，今天是/u)
+})
+
+test('native incomplete analysis asks for the missing subject without claiming that analysis was completed', async t => {
+  const fixture = await externalFixture(t)
+  const run = nativeSetup(fixture)
+  const result = await run('请委派给后台做复杂分析', { transcript: '请委派给后台做复杂分析。叫TCP。' })
+  assert.equal(result.status, 'need_clarification')
+  assert.equal(result.processingRoute, 'clarification')
+  assert.equal(result.metrics.llmCalls, 0)
+  assert.match(result.answer, /分析的对象/u)
+  const completeAnalysis = 'TCP 提供有序重传，UDP 适用于实时通信。'
+  fixture.setModel(() => complete(completeAnalysis))
+  const full = await run('请委派给后台做复杂分析', { transcript: '比较 TCP 和 UDP 的可靠性，各举一个使用例子。' })
+  assert.equal(full.answer, completeAnalysis)
+  assert.equal(full.metrics.llmCalls, 1)
 })
 
 test('native rejects repeated weather clarification for a stated city and date, then executes the correction', async t => {
