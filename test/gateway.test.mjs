@@ -12,10 +12,10 @@ import { buildConversationTurns, mergeConversationHistory, upsertAssistantTransc
 import { answerKnowledge, audio, authRequest, complete, connectVoice, decide, eventually, externalFixture, fixtureConfig,
   kbId, ownerA, ownerB, planQueries, routingRequest, silentLogger, toneFrame } from './fixtures.mjs'
 
-async function create(t, options, fetchImpl) {
+async function create(t, options, fetchImpl, clock) {
   const upstream = await externalFixture(t)
   const config = fixtureConfig(t, upstream, options)
-  const app = await createService(config, { logger: silentLogger, fetchImpl })
+  const app = await createService(config, { logger: silentLogger, fetchImpl, clock })
   const server = app.start()
   await once(server, 'listening')
   t.after(() => app.close())
@@ -371,10 +371,12 @@ test('Live uses timed caption ranges for one logical input, rejects duplicates a
 })
 
 test('Live keeps a second question in arrival order across restarted ASR ranges', async t => {
-  const { upstream, origin } = await create(t)
+  let wall = Date.parse('2026-12-06T05:00:00Z')
+  const { upstream, origin } = await create(t, undefined, undefined, { now: () => new Date(wall) })
   const client = await connectVoice(t, origin, ownerA, 'restarted-question')
   const native = upstream.connections[0]
   const caption = (delta, start_ms, end_ms) => native.send({ type: 'session.input_transcript.delta', delta, start_ms, end_ms })
+  wall += 8_000
   caption('八加', 3180, 3570)
   caption('七等', 3570, 3960)
   caption('于多', 3960, 4350)
@@ -390,6 +392,7 @@ test('Live keeps a second question in arrival order across restarted ASR ranges'
   caption('里？', 4145, 4460)
   const second = await client.wait('voice.message', event => event.content === '中国。我的首都在哪里？')
   assert.notEqual(second.turnId, first.turnId)
+  assert.ok(second.createdAt > first.createdAt, 'restarted offsets must not reverse the questions in Web presentation')
   assert.equal(new Set(client.events.filter(event => event.type === 'voice.message' && event.role === 'user')
     .map(event => event.messageId)).size, 2)
 })

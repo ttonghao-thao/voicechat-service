@@ -352,8 +352,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const playback = [...g.playbackWindows.values()].findLast(window =>
           started >= window.started - playbackStartToleranceMs
           && started <= (window.ended ?? received) + playbackEchoTailMs)
+        // Restarted native offsets cannot order two confirmed independent
+        // questions. Use the actual arrival time for presentation in that case.
+        const reordered = independent && turn.startedAt < prev.message.createdAt
+        const displayedAt = reordered ? clock.now().valueOf() : turn.startedAt
         g.caption = { turn, text: '', raw: '', prefix: '', parts: [], start, end, maxEnd: end, received, final: false, playback,
-          inputSequence: g.inputSequence, message: newMessage(turn, 'user', turn.startedAt), reason }
+          inputSequence: g.inputSequence, message: newMessage(turn, 'user', displayedAt), reason }
+        if (reordered) record(turn, 'voice.input.caption_clock_restarted', { previousTurnId: prev.turn.id, nativeStartMs: start })
       }
       const caption = g.caption
       if (caption.parts.length >= 1600) return
