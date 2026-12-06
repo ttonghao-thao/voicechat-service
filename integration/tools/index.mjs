@@ -4,18 +4,19 @@ import { searchKnowledge } from './cuekb.mjs'
 import { searchWeb } from './tavily.mjs'
 import { ToolError } from './http.mjs'
 import { systemClock, timeContext } from '../time.mjs'
-import { getCurrentDateTime } from './datetime.mjs'
+import { datetimeArgs, getCurrentDateTime } from './datetime.mjs'
 
 export const toolDefinitions = {
   get_current_datetime: {
-    description: '读取可信服务端时钟。当前日期、时间、星期必用。timezone 仅在用户指定时区时传合法 IANA 名称。',
-    schema: z.strictObject({ timezone: z.string().trim().min(1).max(80).optional() }),
+    description: '读取可信时钟，计算当前时间、日期、星期、相对日历或滚动时间范围。接收单次查询的 calendar 范围。timezone 仅在用户指定时区时传合法 IANA 名称。',
+    schema: datetimeArgs,
     invoke: getCurrentDateTime, service: 'clock',
   },
   get_weather: {
-    description: '查询已确认城市的天气，date 保留 today、tomorrow、day after tomorrow 或 YYYY-MM-DD。预报日按城市当地；用户明确要求按自己的日期时设 dateBasis=user。',
+    description: '查询已确认城市的天气。date 保留原相对日或 YYYY-MM-DD，连续多日用 days。预报日按城市当地；用户明确要求按自己的日期时设 dateBasis=user。实况用 current，日预报与高低温用 forecast。',
     schema: z.strictObject({ city: z.string().trim().min(1).max(120), date: z.string().trim().min(1).max(32),
-      dateBasis: z.enum(['city', 'user']).optional(), kind: z.enum(['current', 'forecast']).optional() }),
+      dateBasis: z.enum(['city', 'user']).optional(), kind: z.enum(['current', 'forecast']).optional(),
+      days: z.int().min(1).max(10).optional() }),
     invoke: getWeather, service: 'weather',
   },
   search_product_knowledge: {
@@ -26,12 +27,13 @@ export const toolDefinitions = {
   web_search: {
     description: '查询公开互联网资料。逐字复制本轮公开搜索主题作为 query。实时新闻选择 news。publication 表达用户指定的发布日期或滚动时长。',
     schema: z.strictObject({
-      query: z.string().trim().min(3).max(400),
+      query: z.string().trim().min(2).max(400),
       topic: z.enum(['general', 'news']).optional(),
       freshness: z.enum(['day', 'week', 'month', 'year']).optional().describe('发布日期范围。今天或最新为 day，这周为 week。'),
       publication: z.discriminatedUnion('kind', [
-        z.strictObject({ kind: z.enum(['today', 'yesterday']) }),
-        z.strictObject({ kind: z.enum(['last_hours', 'last_calendar_days']), count: z.int().min(1).max(365) }),
+        z.strictObject({ kind: z.enum(['today', 'yesterday', 'today_morning', 'yesterday_through_today', 'this_week', 'last_week']) }),
+        z.strictObject({ kind: z.literal('last_calendar_days'), count: z.int().min(1).max(365) }),
+        z.strictObject({ kind: z.literal('last_hours'), count: z.int().min(1).max(8760) }),
         z.strictObject({ kind: z.literal('absolute'), start: z.iso.date(), through: z.iso.date().optional() }),
       ]).optional(),
     }),

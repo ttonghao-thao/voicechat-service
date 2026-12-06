@@ -95,6 +95,58 @@ test('current time samples at every invocation and identifies a UTC fallback or 
     { ...ctx, originalTask: '查当前本地时间' })).errorCode, 'TIMEZONE_UNCONFIRMED')
 })
 
+test('relative calendar requests use the captured civil date across midnight and leap day', async () => {
+  const tools = createBusinessTools(serviceConfig())
+  const requestReceivedAt = Date.parse('2028-02-29T15:58:00Z')
+  const scope = { ...context(), requestReceivedAt, now: new Date('2028-02-29T16:05:00Z') }
+  const dates = await tools.execute('get_current_datetime', {}, {
+    ...scope, originalTask: '大前天、昨儿、明儿和三天后分别是什么日期？',
+  })
+  assert.equal(dates.status, 'ok')
+  assert.equal(dates.data.local_date, '2028-03-01')
+  assert.deepEqual(dates.data.calendar.map(item => item.first), ['2028-02-26', '2028-02-28', '2028-03-01', '2028-03-03'])
+  const spans = await tools.execute('get_current_datetime', {}, {
+    ...scope, originalTask: '这周、上周、明年、最近三个自然日和过去二十四小时分别什么范围？',
+  })
+  assert.deepEqual(spans.data.calendar.map(item => [item.kind, item.first, item.through]), [
+    ['week_offset', '2028-02-28', '2028-03-05'], ['week_offset', '2028-02-21', '2028-02-27'],
+    ['year_offset', '2029-01-01', '2029-12-31'], ['last_calendar_days', '2028-02-27', '2028-02-29'],
+    ['last_hours', undefined, undefined],
+  ])
+  assert.equal(spans.data.calendar.at(-1).start, '2028-02-28T15:58:00.000Z')
+  assert.equal((await tools.execute('get_current_datetime', {}, {
+    ...scope, originalTask: '2027年2月29日星期几？',
+  })).errorCode, 'TIME_DATE_INVALID')
+})
+
+test('QWeather checks confirmed context before lookup and returns the actual partial forecast dates', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async address => {
+    requests.push(new URL(address))
+    if (new URL(address).pathname.startsWith('/geo/')) return Response.json({ code: '200', location: [
+      { id: '101010100', name: '北京', country: '中国', tz: 'Asia/Shanghai', lat: 39.9, lon: 116.4 },
+    ] })
+    return Response.json({ metadata: { attributions: ['https://www.qweather.com/'] }, days: [28, 30].map(day => ({
+      forecastStartTime: `2026-11-${day}T07:00:00+08:00`,
+      temperatureMin: { value: 1, unit: '°C' }, temperatureMax: { value: 9, unit: '°C' },
+      daytime: { condition: { text: '晴' } }, nighttime: { condition: { text: '阴' } },
+    })) })
+  } })
+  const args = { city: '北京', date: '今天' }
+  const testWeather = extra => tools.execute('get_weather', args, { ...context(), ...extra })
+  assert.equal((await testWeather({ originalTask: '帮我查天气' })).status, 'clarify')
+  assert.equal((await testWeather({ originalTask: '查北京昨儿多少度' })).errorCode, 'WEATHER_HISTORICAL_UNSUPPORTED')
+  assert.equal((await testWeather({ originalTask: '一个月后北京天气怎么样' })).errorCode, 'WEATHER_DATE_OUT_OF_RANGE')
+  assert.equal((await testWeather({ originalTask: '换成南京', confirmedWeatherInputs: ['北京的预报'] })).status, 'clarify')
+  assert.equal(requests.length, 0)
+  const result = await testWeather({ originalTask: '未来三天天气呢？', confirmedWeatherInputs: ['之前查北京天气'] })
+  assert.equal(result.status, 'partial')
+  assert.deepEqual(result.data.forecasts.map(day => day.date), ['2026-11-28', '2026-11-30'])
+  assert.deepEqual(result.data.missingDates, ['2026-11-29'])
+  assert.equal(requests.length, 2)
+  assert.match(requests[1].pathname, /\/daily\//u)
+})
+
 function cueFixture(request, revisionKb = kbId, found = true) {
   const { question, request_id } = request
   const model = { id: 'E1', for: question, text: '量程为 10 V。', conditions: ['测量模式 A'] }
@@ -244,7 +296,7 @@ test('news paraphrases must agree on the complete subject before public search',
   assert.equal(requests[0].query, '比特币')
   assert.equal(requests[0].topic, 'news')
   assert.deepEqual(result.data.publicationRange, {
-    kind: 'today', start: '2026-12-05T16:00:00.000Z', end: '2026-12-06T16:00:00.000Z', timezone: 'Asia/Shanghai',
+    kind: 'today', start: '2026-12-05T16:00:00.000Z', end: '2026-12-06T03:17:53.000Z', timezone: 'Asia/Shanghai',
   })
 
   for (const overrides of [
@@ -287,9 +339,61 @@ test('Tavily distinguishes rolling hours and local calendar days and rejects imp
   assert.deepEqual(hours.sources.map(source => source.title), ['小时范围内'])
   assert.deepEqual(days.sources.map(source => source.title), ['日期不足', '小时范围内', '仅在自然日内'])
   assert.equal(days.data.publicationRange.start, '2026-03-28T00:00:00.000Z')
-  assert.equal(days.data.publicationRange.end, '2026-03-30T23:00:00.000Z')
+  assert.equal(days.data.publicationRange.end, '2026-03-30T11:00:00.000Z')
   assert.equal((await search('今天的科技新闻', { timeZone: null })).errorCode, 'SEARCH_TIMEZONE_REQUIRED')
   assert.equal((await search('2026-02-30的科技新闻')).errorCode, 'SEARCH_RANGE_INVALID')
+})
+
+test('public news uses the full cross-day window, previous civil week and verifiable morning timestamps', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: [
+      { title: '当天有可核对时刻', published_date: '2026-03-30T10:30:00Z' },
+      { title: '时间已经过了上午', published_date: '2026-03-30T11:15:00Z' },
+      { title: '只有日期', published_date: '2026-03-30' },
+      { title: '昨天刊发', published_date: '2026-03-29T07:15:00Z' },
+      { title: '请求以后的报道', published_date: '2026-03-30T11:29:00Z' },
+    ].map((source, i) => ({ ...source, url: `https://example.com/time-${i}`, content: '本轮真值。' })) })
+  } })
+  const now = new Date('2026-03-30T11:45:00Z')
+  const search = originalTask => tools.execute('web_search', { query: '科技新闻' }, {
+    ...context(), originalTask, timeZone: 'Europe/London', now, requestReceivedAt: Date.parse('2026-03-30T11:25:00Z'), publicSearch: true,
+  })
+  const both = await search('查询昨天到今天的科技新闻')
+  assert.equal(both.data.publicationRange.start, '2026-03-29T00:00:00.000Z')
+  assert.equal(both.data.publicationRange.end, '2026-03-30T11:25:00.000Z')
+  assert.ok(!both.sources.some(source => source.title === '请求以后的报道'))
+  const week = await search('上周的科技新闻')
+  assert.equal(week.data.publicationRange.start, '2026-03-23T00:00:00.000Z')
+  assert.equal(week.data.publicationRange.end, '2026-03-29T23:00:00.000Z')
+  assert.deepEqual(week.sources.map(source => source.title), ['昨天刊发'])
+  const morning = await search('今天上午的科技新闻')
+  assert.equal(morning.data.publicationRange.end, '2026-03-30T11:00:00.000Z')
+  assert.deepEqual(morning.sources.map(source => source.title), ['当天有可核对时刻'])
+  assert.equal((await search('明天的科技新闻')).errorCode, 'SEARCH_FUTURE_UNSUPPORTED')
+  assert.equal(requests.length, 3)
+})
+
+test('tool network failures expose bounded feedback and record each actual request without credentials', async () => {
+  for (const [reply, code] of [
+    [() => new Response(null, { status: 401 }), 'TOOL_FORBIDDEN'],
+    [() => new Response(null, { status: 403 }), 'TOOL_FORBIDDEN'],
+    [() => new Response(null, { status: 429 }), 'TOOL_RATE_LIMITED'],
+    [() => new Response(null, { status: 500 }), 'TOOL_HTTP_ERROR'],
+    [() => new Response('invalid JSON'), 'TOOL_BAD_RESPONSE'],
+    [() => { throw new Error('getaddrinfo ENOTFOUND') }, 'TOOL_UNAVAILABLE'],
+  ]) {
+    const events = []
+    const tools = createBusinessTools(serviceConfig(), { fetchImpl: async () => reply() })
+    const result = await tools.execute('get_weather', { city: '北京', date: '今天' }, {
+      ...context(), record(name, meta) { events.push([name, meta]) },
+    })
+    assert.equal(result.errorCode, code)
+    assert.equal(events.filter(([event]) => event === 'backend.tool.request.started').length, 1)
+    assert.equal(events.filter(([event]) => event === 'backend.tool.request.completed').length, 1)
+    assert.doesNotMatch(JSON.stringify(events), /weather-fixture|ENOTFOUND|北京/u)
+  }
 })
 
 test('tool timeout and upstream abort return bounded structured failures', async () => {

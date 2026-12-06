@@ -41,9 +41,10 @@ export function complete(text, toolCalls) {
   }
 }
 
-export const requestTool = (name, args, id = 'sdk_call_1') => ({
-  id, type: 'function', function: { name, arguments: JSON.stringify(args) },
-})
+export const decide = decision => complete(JSON.stringify({ decision }))
+export const answerKnowledge = answer => decide({ route: 'knowledge_analysis', intent: 'GENERAL_QA', answer })
+export const planQueries = (intent, ...calls) => decide({ route: 'tool_query', intent, calls })
+export const routingRequest = body => Boolean(body.response_format)
 
 export async function eventually(get, label, timeout = 2800) {
   const expires = Date.now() + timeout
@@ -57,7 +58,7 @@ export async function eventually(get, label, timeout = 2800) {
 
 export async function externalFixture(t, { autoReady = true } = {}) {
   const counts = { llm: 0, geo: 0, weather: 0 }
-  let model = body => complete(body.messages.at(-1)?.role === 'tool' ? '根据工具，测试天气为晴。' : 'TCP 是可靠传输协议。')
+  let model = body => routingRequest(body) ? answerKnowledge('TCP 是可靠传输协议。') : complete('根据工具，测试天气为晴。')
   const all = []
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')

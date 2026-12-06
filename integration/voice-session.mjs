@@ -30,7 +30,7 @@ const infoEvents = new Set([
   'voice.output.non_silent', 'voice.playback.started', 'voice.playback.completed', 'voice.playback.interrupted',
   'sophon.delegation.received', 'sophon.delegation.suppressed', 'sophon.function.received',
   'sophon.result.sent', 'sophon.result.acknowledged', 'sophon.result.no_followup_audio', 'sophon.error',
-  'backend.decision', 'backend.result.ready', 'backend.result.failed', 'backend.tool.restricted',
+  'backend.decision', 'backend.route.transition', 'backend.result.ready', 'backend.result.failed', 'backend.tool.restricted',
   'backend.tool.completed', 'backend.tool.rejected', 'backend.task.started', 'backend.task.completed',
   'backend.task.failed', 'backend.task.cancelled', 'backend.task.rejected', 'backend.delivery.forbidden',
 ])
@@ -110,6 +110,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
     let settings = { ...config.defaults, locale: 'zh-CN' }
     let enabledTools = []
     let generation = null
+    let readyCount = 0
 
     function record(turn, type, data = {}, key) {
       monitor.record(turn, type, data, key)
@@ -652,11 +653,18 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           ownerId, signal: AbortSignal.any([g.signal, entry.controller.signal]), clock, requestReceivedAt: turn.startedAt,
           timeZone: turn.timeZone, timeZoneSource: turn.timeZoneSource, locale: settings.locale, deadline, instruction,
           originalTask: objective, transcript, publicSearch: settings.publicSearch, enabledTools,
+          confirmedWeatherInputs: g.history.filter(item => item.entry.delivery !== 'forbidden'
+            && item.entry.turn.tools.has('get_weather') && ['success', 'partial'].includes(item.entry.turn.businessStatus))
+            .map(item => item.entry.transcript || item.entry.task),
           role: { name: settings.name, instructions: settings.instructions, style: settings.style },
           markPrivate: () => { g.privateKnowledge = true },
           isPrivate: () => g.privateKnowledge,
           record(type, details) {
             if (type === 'backend.llm.started') turn.llmCalls = (turn.llmCalls || 0) + 1
+            if (type === 'backend.decision' || type === 'backend.route.transition') {
+              turn.intent = details.intent
+              turn.processingRoute = details.processingRoute
+            }
             if (type === 'backend.tool.started') {
               turn.tools.add(details.tool)
               turn.toolStarted = (turn.toolStarted || 0) + 1
@@ -667,7 +675,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               if (details.status === 'cancelled') turn.toolCancelled = (turn.toolCancelled || 0) + 1
               if (details.tool === 'web_search' && ['error', 'not_found'].includes(details.status)) entry.searchStopped = true
             }
-            if (type === 'backend.result.ready') {
+            if (type === 'backend.result.ready' || type === 'backend.result.failed') {
+              turn.businessStatus = details.businessStatus
               turn.branch = details.branch
               turn.answer = details.answer
               turn.sources = details.sources
@@ -975,7 +984,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         }
         logger.info('voicechat.session.ready', { ownerId, sessionId, connectionGeneration: generation.id,
           mode: generation.mode, model: config.sophon.model, inputSampleRate: frontend.provider.inputSampleRate,
-          timeZone: settings.timeZone, timeZoneSource: settings.timeZoneSource, asr: 'unobserved' })
+          timeZone: settings.timeZone, timeZoneSource: settings.timeZoneSource, asr: 'unobserved', reconnect: ++readyCount > 1 })
       },
       onDisconnected: disconnected,
       close() { disconnected(); ignoreTaskEvents() },

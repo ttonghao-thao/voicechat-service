@@ -199,7 +199,7 @@ async function taskDetails(page, events) {
     const response = await page.request.get('/api/tasks/' + encodeURIComponent(id), { timeout: 5000 })
     const body = await response.json()
     const task = body.task || body
-    const detail = Object.fromEntries(['id', 'scope', 'status', 'objective', 'error', 'result', 'message', 'elapsedMs']
+    const detail = Object.fromEntries(['id', 'scope', 'status', 'objective', 'error', 'errorCode', 'result', 'message', 'elapsedMs']
       .filter(key => Object.hasOwn(task, key)).map(key => [key, typeof task[key] === 'string' ? redact(task[key]) : task[key]]))
     detail.activity = Array.isArray(task.activity) ? task.activity.map(item => Object.fromEntries(
       ['id', 'kind', 'label', 'status'].filter(key => typeof item[key] === 'string')
@@ -209,13 +209,15 @@ async function taskDetails(page, events) {
   }))
 }
 
-async function waitForReply(frame, spec, anchor, taskProgress) {
+async function waitForReply(frame, spec, input, taskProgress) {
   return await waitFor(async () => {
     const state = await frame.evaluate(() => window.voiceEvaluation.stats())
-    if (taskProgress.active.size || Date.now() < anchor + (spec.minAfterMs || 0)) return false
+    if (taskProgress.active.size || Date.now() < input.end + (spec.minAfterMs || 0)) return false
     // Progress audio may go quiet while a delegated answer is still pending.
-    const outputAnchor = Math.max(anchor, taskProgress.finishedAt)
-    return state.lastSignalAt >= outputAnchor - 250
+    // Full duplex can start a reply before the input ends. Retain that track
+    // for review, while requiring new audio if a task reached a later terminal.
+    const outputAnchor = Math.max(input.start, taskProgress.finishedAt - 250)
+    return state.lastSignalAt >= outputAnchor
       && Date.now() - state.lastSignalAt > spec.quietMs
       && state
   }, spec.timeoutMs)
@@ -294,7 +296,7 @@ async function voiceCase(context, spec, dir, auth) {
           }
         }
       } else {
-        observed = await waitForReply(frame, spec, input.end, taskProgress)
+        observed = await waitForReply(frame, spec, input, taskProgress)
       }
       windows.push({ start: input.start, end: Date.now(), observed: Boolean(observed), interrupt })
       snapshots.push(await currentDOM(frame))
@@ -386,7 +388,11 @@ async function voiceCase(context, spec, dir, auth) {
   const silentResponse = windows.some(window => window.silence && active.some(at => at >= window.start && at <= window.end))
   let state = 'UNCERTAIN'
   let reason = '待用独立转录和链路证据核对'
-  if (!ready || stopReason) {
+  const occupied = events.some(event => [event.code, event.error?.code].includes('client_occupied'))
+  if (occupied) {
+    state = 'BLOCKED'
+    reason = 'client_occupied，请等测试账号的现有会话自行释放'
+  } else if (!ready || stopReason) {
     state = 'FAIL'
     reason = stopReason || '会话未就绪'
   } else if (!inputs.length) {
@@ -483,7 +489,7 @@ try {
   delete run.finishedAt
   json(runPath, run)
   console.log(JSON.stringify({ chrome: run.chrome, auth: run.auth }))
-  for (const spec of cases) {
+  suite: for (const spec of cases) {
     const count = Number(process.env.VOICE_EVAL_REPEAT || spec.repeat || 1)
     for (let attempt = 1; attempt <= count; attempt++) {
       const id = spec.id + '-' + String(attempt).padStart(2, '0')
@@ -510,6 +516,10 @@ try {
       run.cases.push(id)
       json(runPath, run)
       console.log(id + ' ' + record.state + ' ' + record.reason.split('\n')[0])
+      if (record.state === 'BLOCKED' && record.reason.startsWith('client_occupied')) {
+        run.halted = 'client_occupied'
+        break suite
+      }
     }
   }
   run.finishedAt = new Date().toISOString()

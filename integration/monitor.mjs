@@ -53,7 +53,7 @@ function summarize(turns) {
     if (turn.behavior === 'delegation') metrics.delegations++
     if (turn.behavior === 'function_call') metrics.functionCalls++
     if (turn.branch) metrics.backendCompleted++
-    if (turn.branch === 'direct_text') metrics.backendDirect++
+    if (turn.processingRoute === 'knowledge_analysis' || (!turn.processingRoute && turn.branch === 'direct_text')) metrics.backendDirect++
     if (turn.status === 'error') metrics.errors++
     metrics.toolStarted += turn.toolStarted || 0
     metrics.toolInvoked += turn.toolInvoked || 0

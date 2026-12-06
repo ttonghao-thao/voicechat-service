@@ -6,7 +6,7 @@ import { chromium } from 'playwright'
 import { pcmActivity } from '../integration/providers/audio.mjs'
 import { createService } from '../integration/service.mjs'
 import { instrumentBrowserAudio } from '../voice-evaluation/browser-audio.mjs'
-import { audio, complete, eventually, externalFixture, fixtureConfig, ownerA, requestTool, silentLogger, toneFrame } from './fixtures.mjs'
+import { audio, complete, eventually, externalFixture, fixtureConfig, ownerA, planQueries, routingRequest, silentLogger, toneFrame } from './fixtures.mjs'
 
 test('actual Chrome authenticates, starts browser voice, saves settings and displays owner operations', async t => {
   const upstream = await externalFixture(t)
@@ -441,9 +441,9 @@ test('Chrome waits for the first sent PCM frame and retires stale microphone cap
 
 test('Chrome plays the quiet end of both a direct Live answer and a delegated search result', async t => {
   const upstream = await externalFixture(t)
-  upstream.setModel(body => body.messages.at(-1)?.role === 'tool'
-    ? complete('收到公开检索的受控股市摘要。')
-    : complete(null, [requestTool('web_search', { query: '股市情况' })]))
+  upstream.setModel(body => routingRequest(body) ? planQueries('WEB_SEARCH',
+    { tool: 'web_search', args: { query: '股市情况' } },
+  ) : complete('收到公开检索的受控股市摘要。'))
   const config = fixtureConfig(t, upstream, { TAVILY_API_KEY: 'tavily-fixture' })
   const searches = []
   const app = await createService(config, {

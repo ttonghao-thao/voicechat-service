@@ -9,8 +9,8 @@ import { createService } from '../integration/service.mjs'
 import { createLiveProtocol, sophonLiveMedia } from '../integration/providers/live.mjs'
 import { voiceSessionFactory } from '../integration/voice-session.mjs'
 import { buildConversationTurns, mergeConversationHistory, upsertAssistantTranscript, upsertVoiceSnapshot } from '../.build/qwen/web/src/message-order.js'
-import { audio, authRequest, complete, connectVoice, eventually, externalFixture, fixtureConfig,
-  kbId, ownerA, ownerB, requestTool, silentLogger, toneFrame } from './fixtures.mjs'
+import { answerKnowledge, audio, authRequest, complete, connectVoice, decide, eventually, externalFixture, fixtureConfig,
+  kbId, ownerA, ownerB, planQueries, routingRequest, silentLogger, toneFrame } from './fixtures.mjs'
 
 async function create(t, options, fetchImpl) {
   const upstream = await externalFixture(t)
@@ -515,8 +515,9 @@ test('Live registers client delegation only and binds a complete ASR-off task to
   assert.equal(commentary.delegation_id, 'original-id')
   assert.match(commentary.content, /TCP/)
   assert.equal(upstream.counts.llm, 1)
-  assert.deepEqual(upstream.all[0].tools.map(tool => tool.function.name), ['get_current_datetime', 'get_weather'])
-  assert.doesNotMatch(upstream.all[0].messages[0].content, /search_product_knowledge|web_search/)
+  assert.equal(upstream.all[0].response_format.type, 'json_schema')
+  assert.ok(!upstream.all[0].tools?.length)
+  assert.match(upstream.all[0].messages[0].content, /web_search \(未启用\)/u)
   assert.match(upstream.all[0].messages.at(-1).content, /TCP 和 UDP/)
   assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
   assert.equal(app.services.taskManager.list({ ownerId: ownerB.owner_id }).length, 0)
@@ -524,6 +525,7 @@ test('Live registers client delegation only and binds a complete ASR-off task to
   const turn = app.monitor.list(ownerA.owner_id, {}).rows[0]
   assert.equal(turn.asr, 'unobserved')
   assert.equal(turn.branch, 'direct_text')
+  assert.equal(turn.processingRoute, 'knowledge_analysis')
   assert.equal(turn.llmCalls, 1)
   assert.equal(turn.task, undefined)
   assert.equal(turn.playbackStartedAt, undefined)
@@ -690,9 +692,9 @@ for (const mode of ['live', 'realtime']) {
       }
       return fetch(input, options)
     })
-    upstream.setModel(body => body.messages.at(-1).role === 'tool'
-      ? complete('新会话的北京天气。')
-      : complete(null, [requestTool('get_weather', { city: '北京', date: '明天' })]))
+    upstream.setModel(body => routingRequest(body)
+      ? planQueries('WEATHER', { tool: 'get_weather', args: { city: '北京', date: '明天' } })
+      : complete('新会话的北京天气。'))
     const query = native => {
       if (native.live) {
         native.send(delegation('weather-turn', '北京明天天气'))
@@ -756,15 +758,14 @@ test('Realtime advertises and enforces the tool set for each owner', async t => 
   assert.equal(JSON.parse(output.item.output).errorCode, 'TOOL_FORBIDDEN')
 })
 
-test('Live executes an SDK tool loop, preserves same-connection follow-up context and isolates concurrent owners', async t => {
+test('Live executes the selected tool, preserves same-connection follow-up context and isolates concurrent owners', async t => {
   const { upstream, app, origin } = await create(t, { MONITOR_ADMIN_OWNERS: 'user_alpha,user_beta' })
   upstream.setModel(body => {
-    const message = body.messages.at(-1)
-    if (message.role === 'tool') return complete('根据天气服务，北京明天白天晴。')
-    if (message.content.includes('北京明天天气')) {
-      return complete(null, [requestTool('get_weather', { city: '北京', date: '明天' })])
+    if (!routingRequest(body)) return complete('根据天气服务，北京明天白天晴。')
+    if (body.messages.at(-1).content.includes('北京明天天气')) {
+      return planQueries('WEATHER', { tool: 'get_weather', args: { city: '北京', date: '明天' } })
     }
-    return complete('请确认接下来要查询的日期。')
+    return decide({ route: 'clarification', intent: 'CLARIFICATION', question: '请确认接下来要查询的日期。', missing: 'date' })
   })
   await connectVoice(t, origin, ownerA, 'same-session')
   await connectVoice(t, origin, ownerB, 'same-session')
@@ -777,9 +778,15 @@ test('Live executes an SDK tool loop, preserves same-connection follow-up contex
   assert.match(received[0].content, /北京/)
   assert.doesNotMatch(received[1].content, /北京/)
   assert.equal(upstream.counts.weather, 1)
+  const alphaTurn = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === 'same-native-id')
+  const betaTurn = app.monitor.list(ownerB.owner_id, {}).rows.find(row => row.delegationId === 'same-native-id')
+  assert.equal(alphaTurn.processingRoute, 'tool_query')
+  assert.equal(alphaTurn.toolInvoked, 1)
+  assert.equal(betaTurn.processingRoute, 'clarification')
+  assert.equal(betaTurn.businessStatus, 'need_clarification')
   assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
   assert.equal(app.services.taskManager.list({ ownerId: ownerB.owner_id }).length, 1)
-  upstream.setModel(() => complete('好的，我理解这指的是北京。'))
+  upstream.setModel(() => answerKnowledge('好的，我理解这指的是北京。'))
   alpha.send(delegation('follow-up', '后天呢'))
   await eventually(() => alpha.wire.find(event => event.type === 'session.commentary.append' && event.delegation_id === 'follow-up'), 'follow-up')
   const followup = upstream.all.at(-1).messages.at(-1).content
@@ -816,10 +823,10 @@ test('Live stops failed web searches and new delegation IDs until the user speak
     await eventually(() => count() >= expected, 'voice input and silence')
   }
 
-  upstream.setModel(() => complete(null, [
-    requestTool('web_search', { query: '不同的公开主题' }, 'rejected'),
-    requestTool('web_search', { query: '科技新闻' }, 'queued_after_rejection'),
-  ]))
+  upstream.setModel(() => planQueries('WEB_SEARCH',
+    { tool: 'web_search', args: { query: '不同的公开主题' } },
+    { tool: 'web_search', args: { query: '科技新闻' } },
+  ))
   await sendSpeech()
   native.send(delegation('news-failed', '查询科技新闻'))
   const failed = await eventually(() => native.wire.find(event => event.delegation_id === 'news-failed'), 'failed commentary')
@@ -839,12 +846,10 @@ test('Live stops failed web searches and new delegation IDs until the user speak
   assert.equal(native.wire.filter(event => event.type === 'session.commentary.append').length, 1)
   assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
 
-  upstream.setModel(body => body.messages.at(-1).role === 'tool'
-    ? complete('已经查到可核验的比特币新闻。')
-    : complete(null, [
-      requestTool('web_search', { query: '最新比特币新闻' }, 'first_allowed'),
-      requestTool('web_search', { query: '最新比特币新闻' }, 'same_query'),
-    ]))
+  upstream.setModel(body => routingRequest(body) ? planQueries('WEB_SEARCH',
+    { tool: 'web_search', args: { query: '最新比特币新闻' } },
+    { tool: 'web_search', args: { query: '最新比特币新闻' } },
+  ) : complete('已经查到可核验的比特币新闻。'))
   await sendSpeech()
   native.send({ type: 'session.input_transcript.delta', event_id: 'news-input',
     start_ms: 100, end_ms: 720, delta: '帮我查一下最新发布的关于比特币的新闻。' })
@@ -878,7 +883,7 @@ test('explicit task cancellation is owner-scoped and stale Live work is never de
   assert.equal((await cancelled.json()).status, 'cancelled')
   client.ws.close()
   await once(client.ws, 'close')
-  release(complete('过期结果不应播报。'))
+  release(answerKnowledge('过期结果不应播报。'))
   const nextClient = await connectVoice(t, origin, ownerA, 'reconnect-voice')
   const replacement = upstream.connections[1]
   assert.equal(nextClient.events.some(event => event.type === 'audio.delta'), false)
@@ -886,7 +891,7 @@ test('explicit task cancellation is owner-scoped and stale Live work is never de
   await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows.some(row => row.status === 'cancelled'), 'cancelled row')
   const details = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === 'active-to-cancel')
   assert.doesNotMatch(details.task, /fixture-private-no-persist/)
-  upstream.setModel(() => complete('重新连接后的新答复。'))
+  upstream.setModel(() => answerKnowledge('重新连接后的新答复。'))
   replacement.send(delegation('active-to-cancel', '新的独立问题'))
   const fresh = await eventually(() => replacement.wire.find(event => event.type === 'session.commentary.append'), 'new generation result')
   assert.match(fresh.content, /新答复/)
@@ -914,7 +919,7 @@ test('Live retains a running task through a playback stop and delivers the resul
   client.send({ type: 'interrupt' })
   await client.wait('playback.clear')
   for (let i = 0; i < 3; i++) liveOutput(native, false)
-  waitForAnswer.resolve(complete('原查询的结果已准备好。'))
+  waitForAnswer.resolve(answerKnowledge('原查询的结果已准备好。'))
   const row = await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows
     .find(item => item.delegationId === 'paused-query' && item.status === 'success'), 'retained task completed')
   await eventually(() => app.monitor.detail(ownerA.owner_id, row.id).events.some(event => event.type === 'backend.delivery.held'), 'result held')
@@ -930,7 +935,7 @@ test('Live retains a running task through a playback stop and delivers the resul
   assert.equal(spoken.turnId, progress.turnId)
   assert.equal(spoken.followupOf, row.id)
   assert.equal(upstream.all.length, 1)
-  upstream.setModel(() => complete('补充缺失的内容。'))
+  upstream.setModel(() => answerKnowledge('补充缺失的内容。'))
   native.send(delegation('missing-answer-followup', '请补充我刚才没听到的内容'))
   await eventually(() => upstream.all.length === 2, 'follow-up context sent to enhancement model')
   const instruction = upstream.all[1].messages.at(-1).content
@@ -950,11 +955,11 @@ test('Live native replacement and cancellation fence late tasks without needing 
   await eventually(() => upstream.all.length === 1, 'old execution started')
   native.send(delegation('shanghai-query', '不查北京了，查上海的天气'))
   await eventually(() => upstream.all.length === 2, 'new execution started after the older task was cancelled')
-  first.resolve(complete('北京旧结果'))
+  first.resolve(answerKnowledge('北京旧结果'))
   native.send(delegation('cancel-shanghai', '别查了'))
   await eventually(() => app.services.taskManager.list({ ownerId: ownerA.owner_id })
     .filter(task => task.status === 'cancelled').length === 2, 'both affected tasks cancelled')
-  second.resolve(complete('上海迟到结果'))
+  second.resolve(answerKnowledge('上海迟到结果'))
   for (let i = 0; i < 3; i++) liveOutput(native, false)
   await eventually(() => native.wire.find(event => event.delegation_id === 'cancel-shanghai'), 'cancel-only commentary')
   assert.ok(!native.wire.some(event => ['beijing-query', 'shanghai-query'].includes(event.delegation_id)))

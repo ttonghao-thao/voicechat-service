@@ -1,26 +1,32 @@
 import { compactText, fetchJson, invalidResponse, publicUrl, ToolError, unavailable } from './http.mjs'
-import { addDays, calendarDate, explicitTimeZone, startOfDay, validDate } from '../time.mjs'
+import { addDays, calendarDate, explicitTimeZone, spokenCount, spokenCountPattern, startOfDay, startOfLocalHour,
+  startOfWeek, validDate } from '../time.mjs'
 
 const privateText = /内部|机密|保密|凭据|密钥|令牌|密码|客户资料|身份证|未公开|合同号|工单号|\b(?:internal|confidential|secret|private|password|credential|api[-_ ]?key|access[-_ ]?token|customer data)\b|(?:https?:\/\/|www\.)|\b\S+@\S+\.[\p{L}]{2,}\b|\b[A-Z]{1,4}\d{4,}\b|\b\d{7,}\b|\b[a-f0-9]{24,}\b/iu
 const normalized = value => value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
 
-const newsTerms = /新闻|要闻|头条|快讯|资讯|\b(?:news|headlines)\b/iu
+const newsTerms = /新闻|要闻|头条|快讯|资讯|最新.{0,40}消息|\b(?:news|headlines)\b/iu
 const historical = /去年|前年|往年|历史|\b(?:19|20)\d{2}(?!\d)|\b(?:historical|last year)\b/iu
 const today = /今天|今日|\btoday\b/iu
-const yesterday = /昨天|昨日|\byesterday\b/iu
+const yesterday = /昨天|昨日|昨儿|\byesterday\b/iu
 const latest = /最新|实时|刚刚|\b(?:latest|real-time|breaking)\b/iu
-const requestPrefix = /^(?:(?:请|麻烦你?|帮我|为我|联网|查询|查找|查一下|查一查|搜索|搜一下|检索)\s*)+/u
-const timePrefix = /^(?:(?:(?:今天|今日|昨天|昨日|最新|实时|近期|刚刚|本周|本月|今年|(?:最近|过去|近)[一二两三四五六七八九十\d]+\s*(?:个?小时|个?自然日|天)|\d{4}(?:年\d{1,2}月\d{1,2}日|-\d{2}-\d{2}))\s*)+(?:的?\s*(?:发布|刊发|报道|公布))?的?\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent|(?:past|last) \d+ (?:hours?|(?:calendar )?days?))\s+)/iu
+const requestPrefix = /^(?:(?:请|麻烦你?|帮我|为我|给我|联网|查询|查找|查一下|查一查|搜索|搜一下|检索|查)\s*)+/u
+const timePrefix = new RegExp(
+  `^(?:(?:(?:昨天到今天|昨天至今天|今天上午|今日上午|今天|今日|昨天|昨日|昨儿|最新|实时|近期|刚刚|本周|上周|本月|今年|(?:最近|过去|近)\\s*(?:${spokenCountPattern}|一)\\s*(?:个?小时|个?自然日|天|周|月)|\\d{4}(?:年\\d{1,2}月\\d{1,2}日|-\\d{2}-\\d{2}))\\s*)+(?:的?\\s*(?:发布|刊发|报道|公布))?的?\\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent|(?:past|last) \\d+ (?:hours?|(?:calendar )?days?))\\s+)`, 'iu',
+)
 // The model may copy both the subject and the request about how to report it.
 // Keep the topic before the output instruction and verify it against each input.
-const newsOutputInstruction = /[，,。；;]\s*(?:请)?(?:告诉我|给我|列出|简述|总结|说明)(?:[一二两三四五\d]+条)?(?:新闻|报道|(?:其|这些|它的)?(?:内容|来源|标题|要点|摘要))/u
-const newsSubjectPrefix = /^(?:(?:新闻|报道)\s*)?(?:关于|有关)\s*/u
-const newsSubjectSuffix = /(?:(?:的\s*)?相关\s*)?(?:的\s*)?(?:新闻(?:报道)?|要闻|头条|快讯|资讯|报道)(?:\s*[吗呢])?$/u
+const newsOutputInstruction = /[，,。；;]\s*(?:并|再)?\s*(?:请)?(?:告诉我|给我|说出|列出|简述|总结|说明)(?:[一二两三四五\d]+条)?(?:新闻|报道|(?:其|这些|它的)?(?:内容|来源|标题|要点|摘要))/u
+const newsSubjectPrefix = /^(?:(?:新闻|报道)\s*)?(?:(?:有什么|有哪些|发生了什么|关于|有关)\s*)+/u
+const newsSubjectSuffix = /(?:(?:的\s*)?(?:相关|有关)\s*)?(?:的\s*)?(?:新闻(?:报道)?|要闻|头条|快讯|资讯|报道|消息)(?:\s*[吗呢])?$/u
 const daysByRange = { day: 1, week: 7, month: 30, year: 365 }
+const countedWindow = new RegExp(
+  `(?:最近|过去|近)\\s*(${spokenCountPattern})\\s*(?:个)?(小时|自然日|天)|\\b(?:past|last) (\\d+) (hours?|(?:calendar )?days?)\\b`, 'iu',
+)
 
 function newsTopic(text) {
   return text.split(newsOutputInstruction, 1)[0]
-    .replace(requestPrefix, '').replace(timePrefix, '').replace(/[。！？!?]+$/u, '').trim()
+    .replace(requestPrefix, '').replace(timePrefix, '').replace(/[^\p{L}\p{N})）]+$/u, '').trim()
 }
 
 function newsSubject(topic) {
@@ -35,23 +41,20 @@ function refuse(ctx, reason, matches = {}) {
   throw new ToolError('PUBLIC_SEARCH_RESTRICTED', message)
 }
 
-function countOf(value) {
-  if (/^\d+$/u.test(value)) return Number(value)
-  const digit = char => '零一二三四五六七八九'.indexOf(char === '两' ? '二' : char)
-  if (!value.includes('十')) return digit(value)
-  const [tens, ones] = value.split('十')
-  return (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0)
-}
-
 function publicationIntent(args, text, news) {
-  const counted = text.match(/(?:最近|过去|近)([\d一二两三四五六七八九十]+)\s*(?:个)?(小时|自然日|天)|\b(?:past|last) (\d+) (hours?|(?:calendar )?days?)\b/iu)
-  if (counted) return { kind: /小时|hour/iu.test(counted[2] || counted[4]) ? 'last_hours' : 'last_calendar_days', count: countOf(counted[1] || counted[3]) }
+  const counted = text.match(countedWindow)
+  if (counted) return { kind: /小时|hour/iu.test(counted[2] || counted[4]) ? 'last_hours' : 'last_calendar_days', count: spokenCount(counted[1] || counted[3]) }
   const dates = [...text.matchAll(/(\d{4})(?:年|-)(\d{1,2})(?:月|-)(\d{1,2})(?:日)?/gu)].map(match =>
     `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`)
   if (dates.length) return { kind: 'absolute', start: dates[0], through: dates[1] }
+  if (/(?:昨天|昨日|昨儿)\s*(?:到|至|[-~～—])\s*(?:今天|今日)|\byesterday (?:through|to) today\b/iu.test(text)) {
+    return { kind: 'yesterday_through_today' }
+  }
+  if (/(?:今天|今日)(?:的)?上午|\bthis morning\b/iu.test(text)) return { kind: 'today_morning' }
   if (today.test(text)) return { kind: 'today' }
   if (yesterday.test(text)) return { kind: 'yesterday' }
   if (/本周|这周|\bthis week\b/iu.test(text)) return { kind: 'this_week' }
+  if (/上周|上星期|\blast week\b/iu.test(text)) return { kind: 'last_week' }
   if (/本月|这个月|\bthis month\b/iu.test(text)) return { kind: 'this_month' }
   if (/今年|\bthis year\b/iu.test(text)) return { kind: 'this_year' }
   if (args.publication) return args.publication
@@ -74,25 +77,35 @@ function searchWindow(intent, anchor, timeZone) {
   let first = localDate
   let through = localDate
   if (kind === 'yesterday') first = through = addDays(localDate, -1)
+  if (kind === 'yesterday_through_today') first = addDays(localDate, -1)
   if (kind === 'last_calendar_days') first = addDays(localDate, 1 - count)
-  if (kind === 'this_week') first = addDays(localDate, -((new Date(localDate).getUTCDay() + 6) % 7))
+  if (kind === 'this_week' || kind === 'last_week') first = startOfWeek(localDate)
+  if (kind === 'last_week') {
+    through = addDays(first, -1)
+    first = addDays(first, -7)
+  }
   if (kind === 'this_month') first = `${localDate.slice(0, 7)}-01`
   if (kind === 'this_year') first = `${localDate.slice(0, 4)}-01-01`
   if (kind === 'absolute') {
     first = intent.start
     through = intent.through || first
+    if (validDate(first) && validDate(through) && first >= localDate && through > localDate) {
+      throw new ToolError('SEARCH_FUTURE_UNSUPPORTED', '未来发布的新闻还无法查询。可以查询已经发布的报道。')
+    }
     if (!validDate(first) || !validDate(through) || through < first || through > localDate
       || Date.parse(through) - Date.parse(first) > 366 * 86_400_000) {
       throw new ToolError('SEARCH_RANGE_INVALID', '请确认有效的发布日期范围。')
     }
   }
-  return { first, through, start: startOfDay(first, timeZone), end: startOfDay(addDays(through, 1), timeZone) }
+  const end = kind === 'today_morning' ? startOfLocalHour(through, timeZone, 12) : startOfDay(addDays(through, 1), timeZone)
+  return { first, through, start: startOfDay(first, timeZone), end: Math.min(end, anchor), timeRequired: kind === 'today_morning' }
 }
 
 function publishDate(value, now, timeZone, window) {
   if (validDate(value)) {
     if (value > calendarDate(now, timeZone)) return null
     if (!window) return value
+    if (window.timeRequired) return null
     if (window.first) return value >= window.first && value <= window.through ? value : null
     return startOfDay(value, timeZone) >= window.start && startOfDay(addDays(value, 1), timeZone) <= window.end ? value : null
   }
@@ -115,18 +128,22 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
   const text = transcript || task
   const archive = historical.test(text) && !today.test(text) && !yesterday.test(text)
   const news = !archive && (args.topic === 'news' || newsTerms.test(text))
+  if (news && /(?:明天|明日|明儿|后天|未来\s*新闻|尚未发布|\b(?:tomorrow|day after tomorrow)\b)/iu.test(text)
+    && !today.test(text) && !yesterday.test(text)) {
+    throw new ToolError('SEARCH_FUTURE_UNSUPPORTED', '未来发布的新闻还无法查询。可以查询已经发布的报道。')
+  }
   const matches = value => inputs.every(input => input.includes(normalized(value)))
   let query = args.query
   if (!matches(query) || (news && newsOutputInstruction.test(query))) {
     const topic = news ? newsTopic(query) : ''
-    if (topic.length >= 3 && matches(topic)) {
+    if (topic.length >= 2 && matches(topic)) {
       query = topic
     } else {
       // News wording can surround the subject, as in "关于比特币的新闻".
       // Compare the full subject of each current input, preserving qualifiers.
       const subject = newsSubject(topic)
       const subjectKey = normalized(subject)
-      if (subjectKey.length < 3 || !inputs.every(input => newsSubject(newsTopic(input)) === subjectKey)) {
+      if (subjectKey.length < 2 || !inputs.every(input => normalized(newsSubject(newsTopic(input))) === subjectKey)) {
         refuse(ctx, 'query_not_in_current_input', {
           taskMatches: task ? task.includes(queryKey) : null,
           transcriptMatches: transcript ? transcript.includes(queryKey) : null,
@@ -176,7 +193,8 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
       ? [{ title, url, excerpt, publishedAt }]
       : []
   }).slice(0, 3)
-  const evidence = { fetchedAt: ctx.clock.now().toISOString(), publicationRange: range, timezone: timeZone }
+  const evidence = { fetchedAt: ctx.clock.now().toISOString(), publicationRange: range, timezone: timeZone,
+    dateMeaning: 'source_publication' }
   if (sources.length) return { status: 'ok', ...evidence, sources }
   const message = window ? '没有查到这个时间范围内可核验的公开来源。' : '没有查到可核验的公开来源。'
   return { status: 'not_found', ...evidence, message, sources }
