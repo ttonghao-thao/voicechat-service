@@ -310,6 +310,71 @@ test('news paraphrases must agree on the complete subject before public search',
   assert.equal(requests.length, 1)
 })
 
+test('Tavily normalizes a public stock or history request without adding subjects or treating a quote as verified', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: [{
+      title: 'Unverified price 123456', url: 'https://example.com/stocks', content: 'The listing says USD 123456 without a timestamp.',
+      published_date: '2026-11-28T00:00:00Z',
+    }] })
+  } })
+  const scoped = { ...context(), publicSearch: true }
+  const stock = await tools.execute('web_search', { query: '查询英伟达股价' }, {
+    ...scoped, originalTask: '查询英伟达最新股价', transcript: '英伟达股票现在多少钱？',
+  })
+  assert.equal(stock.status, 'partial')
+  assert.equal(stock.data.quoteUnverified, true)
+  assert.match(stock.data.message, /币种、交易日期及报价时间/u)
+  assert.doesNotMatch(JSON.stringify(stock), /123456/u)
+  assert.equal(requests[0].query, '英伟达股票现在多少钱')
+  assert.equal(requests[0].filter_by_published_date, undefined)
+  const close = await tools.execute('web_search', { query: '英伟达股价' }, {
+    ...scoped, originalTask: '查询英伟达最新股价', transcript: '查询英伟达最近交易日收盘价',
+  })
+  assert.equal(close.status, 'partial')
+  assert.equal(requests[1].query, '英伟达最近交易日收盘价')
+  const history = await tools.execute('web_search', { query: '查询甲乙科技公司历史' }, {
+    ...scoped, originalTask: '查询甲乙科技公司的历史', transcript: '帮我查一下甲乙科技发展历程',
+  })
+  assert.equal(history.status, 'ok')
+  assert.equal(requests[2].query, '甲乙科技发展历程')
+  for (const query of ['甲乙公司历史', '甲乙科技公司的最新股价', '乙公司发展历程', '甲乙科技澳门分公司发展历程']) {
+    assert.equal((await tools.execute('web_search', { query }, {
+      ...scoped, originalTask: '查询甲乙科技发展历程',
+    })).errorCode, 'PUBLIC_SEARCH_RESTRICTED')
+  }
+  assert.equal(requests.length, 3)
+})
+
+test('QWeather keeps the original clock anchor on a city follow-up and ignores an invented weather date', async () => {
+  const paths = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async address => {
+    const url = new URL(address)
+    paths.push(url)
+    if (url.pathname.startsWith('/geo')) return Response.json({ code: '200', location: [{
+      id: '101010100', name: '北京', country: '中国', tz: 'Asia/Shanghai', lat: 39.9, lon: 116.4,
+    }] })
+    return Response.json({ metadata: { attributions: ['https://www.qweather.com/'] }, days: [29, 30].map(day => ({
+      forecastStartTime: `2026-11-${day}T07:00:00+08:00`,
+      temperatureMin: { value: 2, unit: '°C' }, temperatureMax: { value: 12, unit: '°C' },
+      daytime: { condition: { text: '晴' } }, nighttime: { condition: { text: '阴' } },
+    })) })
+  } })
+  const scope = { ...context(), now: new Date('2026-11-28T16:05:00Z'), originalTask: '北京',
+    requestReceivedAt: Date.parse('2026-11-28T16:02:00Z'),
+    weatherContinuation: { originalTask: '查明天的天气', requestReceivedAt: Date.parse('2026-11-28T15:59:00Z') } }
+  const resumed = await tools.execute('get_weather', { city: '北京', date: '2026-11-30', kind: 'forecast' }, scope)
+  assert.equal(resumed.data.date, '2026-11-29')
+  const corrected = await tools.execute('get_weather', { city: '北京', date: '今天', kind: 'forecast' }, {
+    ...scope, originalTask: '不是今天，是明天', weatherContinuation: { ...scope.weatherContinuation, city: '北京' },
+  })
+  assert.equal(corrected.data.date, '2026-11-30')
+  const unrelated = await tools.execute('get_weather', { city: '伦敦', date: '明天' }, scope)
+  assert.equal(unrelated.status, 'clarify')
+  assert.equal(paths.length, 4)
+})
+
 test('latest news defaults to dated recent results and archive searches retain broad retrieval', async () => {
   const requests = []
   const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {

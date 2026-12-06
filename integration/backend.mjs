@@ -41,7 +41,7 @@ export function createSdkRunner(config, business, options = {}) {
     : createLegacyRunner(config, business, options)
 }
 
-function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } = {}) {
+function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, observeLlm } = {}) {
   return async function run({ instruction, context, signal, activity = () => {} }) {
     signal.throwIfAborted()
     const time = timeContext(context)
@@ -58,12 +58,14 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } =
         context.record?.('backend.llm.started', { call })
         try {
           const response = await fetchImpl(input, { ...init, redirect: 'error' })
+          if (!response.ok) observeLlm?.('degraded')
           context.record?.('backend.llm.completed', {
             call, status: response.ok ? 'success' : 'error', httpStatus: response.status,
             durationMs: Math.round(performance.now() - start),
           })
           return response
         } catch (error) {
+          if (!signal.aborted || signal.reason?.name === 'TimeoutError') observeLlm?.('degraded')
           context.record?.('backend.llm.completed', {
             call, status: signal.aborted ? 'cancelled' : 'error', durationMs: Math.round(performance.now() - start),
           })
@@ -105,9 +107,13 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } =
     }
 
     const model = createOpenAICompatible({ ...compatible, supportsStructuredOutputs: true })(config.model)
-    const runStep = (settings, prompt) => new ToolLoopAgent({
+    const runStep = async (settings, prompt) => {
+      const result = await new ToolLoopAgent({
       model, maxRetries: 0, stopWhen: stepCountIs(1), ...settings,
-    }).generate({ prompt, abortSignal: signal })
+      }).generate({ prompt, abortSignal: signal })
+      observeLlm?.('ready')
+      return result
+    }
     const style = context.role && `用户表达偏好只影响称呼、语气和语言。\n${JSON.stringify(context.role)}`
     const clockOnly = [context.originalTask, context.transcript].filter(Boolean)
     let decision
@@ -152,7 +158,8 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } =
       return { intent: intentName, branch, processingRoute: finalRoute, status, answer, sources: resultSources(outcomes), llmCalls }
     }
     if (route === 'knowledge_analysis') return result('success', decision.answer)
-    if (route === 'clarification') return result('need_clarification', decision.question)
+    if (route === 'clarification') return { ...result('need_clarification', decision.question),
+      clarification: { missingFields: [decision.missing === 'location' ? 'city' : decision.missing] } }
     if (route === 'unsupported') return result('unsupported', '当前语音助手不支持这个请求。')
     const mainTool = intentTool[intentName]
     if (mainTool && !decision.calls.some(call => call.tool === mainTool)) {
@@ -175,7 +182,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } =
       if (call.tool === 'web_search' && stoppedSearch) continue
       const value = await executeTool(call, privateKnowledge)
       const status = businessStatus(value)
-      outcomes.push({ tool: call.tool, value, status })
+      outcomes.push({ tool: call.tool, args: call.args, value, status })
       if (call.tool === 'web_search' && status !== 'success') stoppedSearch = true
     }
     const verified = outcomes.filter(({ status }) => status === 'success' || status === 'partial')
@@ -187,10 +194,14 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } =
       if (['error', 'timeout', 'cancelled'].includes(outcome.status)) {
         throw runError(outcome.value.errorCode || 'TOOL_RESULT_INVALID', answer, outcome.status)
       }
-      return result(outcome.status, answer)
+      return { ...result(outcome.status, answer), ...(outcome.value.data?.missingFields && {
+        clarification: { missingFields: outcome.value.data.missingFields },
+      }) }
     }
     let answer
-    if (verified.every(({ tool, value }) => tool === 'get_current_datetime' && value.data.spoken)) {
+    if (verified.some(({ value }) => value.data.quoteUnverified)) {
+      return result('partial', messages.join(' '), verified.map(({ value }) => value))
+    } else if (verified.every(({ tool, value }) => tool === 'get_current_datetime' && value.data.spoken)) {
       answer = verified.map(({ value }) => value.data.spoken).join(' ')
     } else if (verified.every(({ tool, value }) => tool === 'get_weather' && value.data.place
       && (value.data.temperature || value.data.high || value.data.forecasts?.length))) {
@@ -208,11 +219,13 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } =
       if (!answer) throw runError('AGENT_EMPTY_ANSWER', '后台没有生成可用答复。')
     }
     if (missing.length) answer = `已查到部分信息。${answer} ${messages.join(' ')}`
-    return result(missing.length ? 'partial' : 'success', answer, verified.map(({ value }) => value))
+    const confirmedWeather = verified.filter(({ tool, value }) => tool === 'get_weather' && value.sources.length)
+    return { ...result(missing.length ? 'partial' : 'success', answer, verified.map(({ value }) => value)),
+      ...(confirmedWeather.length === 1 && { confirmedWeather: { city: confirmedWeather[0].args.city } }) }
   }
 }
 
-export function createAiBackend({ run, getContext, timeoutMs }) {
+export function createAiBackend({ run, getContext, timeoutMs, dependencyHealth }) {
   const running = new Map()
   const listeners = new Set()
   let closed = false
@@ -226,7 +239,8 @@ export function createAiBackend({ run, getContext, timeoutMs }) {
       return { ok: true }
     },
     async health() {
-      return { ok: !closed, status: closed ? 'closed' : 'ready' }
+      return { ok: started && !closed, status: closed ? 'closed' : started ? 'ready' : 'starting',
+        ...(dependencyHealth && { dependencies: dependencyHealth() }) }
     },
     status(taskId, { ownerId } = {}) {
       if (!taskId) return { state: closed ? 'closed' : started ? 'ready' : 'starting', active: running.size }

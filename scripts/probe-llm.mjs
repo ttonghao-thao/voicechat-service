@@ -97,7 +97,7 @@ async function runCase(config, entry) {
     name: 'llm-compatibility-probe',
     baseURL: config.baseUrl,
     apiKey: config.key || undefined,
-    ...(disableThinking && { transformRequestBody: body => ({ ...body, reasoning_effort: 'none' }) }),
+    ...(config.reasoningEffort && { transformRequestBody: body => ({ ...body, reasoning_effort: config.reasoningEffort }) }),
     fetch: async (url, init) => {
       const body = JSON.parse(init.body)
       const record = { advertisedTools: body.tools?.map(item => item.function.name) || [],
@@ -155,8 +155,9 @@ try {
   const hostname = new URL(config.baseUrl).hostname
   const scope = ['localhost', '127.0.0.1', '[::1]'].includes(hostname) ? 'loopback' : 'external'
   if (disableThinking && scope !== 'loopback') throw Object.assign(new Error(), { code: 'OLLAMA_PROBE_REQUIRES_LOOPBACK' })
+  if (disableThinking) config.reasoningEffort = 'none'
   console.log(JSON.stringify({ model: config.model, scope, node: process.version,
-    completion: unionCompletion ? 'union' : 'flat', thinking: disableThinking ? 'none' : 'provider_default',
+    completion: unionCompletion ? 'union' : 'flat', thinking: config.reasoningEffort || 'provider_default',
     recordedAt: new Date().toISOString() }))
   let failedCore = 0
   let totalCore = 0

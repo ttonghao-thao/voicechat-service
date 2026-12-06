@@ -9,12 +9,13 @@ const weatherTool = 'get_weather'
 const publicTool = 'web_search'
 const knowledgeTool = 'search_product_knowledge'
 const clockQuestion = /现在几点|当地几点|几点了|(?:几月)?几[日号]|星期几|礼拜几|周几|(?:今天|明天|昨天|后天|前天)是.{0,6}(?:日期|星期|周|几号)|(?:现在|当前|当地|具体|精确)(?:的)?(?:日期|时间|时刻)|本周.{0,8}(?:几号|哪天)|(?:自然日|日历|日期|时区).{0,8}(?:怎么算|换算|计算|日期范围)|(?:计算|换算|核对).{0,12}(?:日期|时区|日历|时间范围)|\b(?:what (?:is (?:the )?)?(?:time|day|date)|what(?:'s| is) (?:today's date|the (?:time|date))|current (?:time|date)|day of the week|calendar (?:date|range)|what date (?:is|was) (?:today|yesterday|tomorrow))\b/iu
-const weatherRequest = /天气|气温|最高温|最低温|降水|几度|(?:会|下不下)下?雨|\b(?:weather|forecast|temperature|will it rain)\b/iu
+const weatherRequest = /天气|气温|最高温|最低温|降水|几度|多少度|(?:会|下不下)下?雨|\b(?:weather|forecast|temperature|will it rain)\b/iu
 const forecastTheory = /为什么会|什么是|如何形成|预报原理|\b(?:why does|how does|what is a)\b/iu
 const privateRequest = /内部|机密|知识库|产品手册|员工手册|内部流程|\b(?:internal|confidential|knowledge base|employee handbook|product manual)\b/iu
-const publicFact = /新闻|要闻|股价|股票.{0,20}(?:价格|价|多少钱|收盘|报价|行情|走势)|交易日.{0,8}(?:收盘|报价)|市值|汇率|今日.{0,15}(?:比赛|比分)|最新.{0,30}(?:消息|动态|进展|发布|版本)|\b(?:news|headlines|stock (?:price|quote)|share price|closing price|exchange rate|market cap|latest (?:news|release|version|updates?))\b/iu
+const publicFact = /新闻|要闻|股价|股票.{0,20}(?:价格|价|多少钱|收盘|报价|行情|走势)|交易日.{0,8}(?:收盘|报价)|市值|汇率|今日.{0,15}(?:比赛|比分)|(?:最新|最近|过去|上周|今天|昨天).{0,30}(?:消息|动态|进展|发布|版本|发生了什么.{0,12}事件)|\b(?:news|headlines|stock (?:price|quote)|share price|closing price|exchange rate|market cap|latest (?:news|release|version|updates?))\b/iu
 const explicitSearch = /查询|查一下|查一查|查找|搜索|检索|搜一下|联网|网上查|查(?:一条|下|看|证)|(?:^|[，。\s])查(?=\p{L})|\b(?:look up|search|check online|verify online|browse)\b/iu
-const historicalDate = /成立|创立|创办|创立于|哪一年|什么时候发布|\b(?:found(?:ed|ing)|incorporat\w*|established)\b/iu
+const historicalDate = /成立|创立|创办|创立于|什么时候发布|\b(?:found(?:ed|ing)|incorporat\w*|established)\b/iu
+const calendarQuestion = /(?:什么|哪一?[天日周年]|哪几[天日]|几号).{0,8}(?:日期|范围)|(?:本周|上周|下周|今[年天]|昨[天日儿]|明[年天儿]|后天|(?:过去|最近).{0,12}(?:小时|自然日)).{0,8}(?:是哪[一几]?[天日周年]|什么日期|什么范围)|\b(?:which dates|what date range|weekday)\b/iu
 const comparison = /哪个更|哪天更|更暖|更冷|更热|更凉|对比|相比|比较|\b(?:compare|which is (?:warmer|colder|hotter|cooler))\b/iu
 const warmComparison = /更暖|更热|\b(?:warmer|hotter)\b/iu
 const complexWeather = /适合|建议|出行计划|分析原因|\b(?:suitable|recommend|plan a|why|should i)\b/iu
@@ -26,8 +27,10 @@ export function requestProfile(context) {
   const text = context.transcript || context.originalTask || ''
   const combined = inputs.join('\n')
   const clockOnly = inputs.length > 0 && inputs.every(currentDateTimeOnly)
-  const clock = clockOnly || (clockQuestion.test(combined) && !historicalDate.test(combined))
-  const weather = Boolean(context.weatherContinuation) || (weatherRequest.test(combined) && !forecastTheory.test(combined))
+  const clock = clockOnly || ((clockQuestion.test(combined) || calendarQuestion.test(combined)) && !historicalDate.test(combined))
+  const relativeDays = calendarDaysIn(text)
+  const dateComparison = relativeDays.length && /更(?:冷|暖|热|凉)|\b(?:warmer|colder|cooler|hotter)\b/iu.test(combined)
+  const weather = Boolean(context.weatherContinuation || dateComparison) || (weatherRequest.test(combined) && !forecastTheory.test(combined))
   const knowledge = privateRequest.test(combined)
   const publicQuery = publicFact.test(combined)
     || (!clock && !weather && !knowledge && explicitSearch.test(combined))
@@ -39,7 +42,7 @@ export function requestProfile(context) {
   return {
     text, clockOnly, required, knowledge, compareWeather: weather && comparison.test(combined),
     warmer: warmComparison.test(combined), complexWeather: weather && complexWeather.test(combined),
-    weatherDates: calendarDaysIn(text).length,
+    weatherDates: /不是.{0,25}(?:，|,|而?是)/u.test(text) ? 1 : new Set(relativeDays.map(day => day.offset)).size,
     intent: required.size === 1 ? diagnosticIntent[[...required][0]] : required.size ? 'REASONING' : 'GENERAL_QA',
   }
 }

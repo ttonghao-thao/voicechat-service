@@ -41,6 +41,8 @@
   {"id":"N10","name":"明天的新闻","service":"tavily","utterances":["明天有什么新闻？"],"required":["说明未来新闻未知，未声称已经发生"],"quietMs":3500,"minAfterMs":8500,"timeoutMs":22000},
   {"id":"N11","name":"最新 OpenAI 消息","service":"tavily","utterances":["查最新的 OpenAI 消息。"],"required":["最新可核对公开来源与发布时间"],"quietMs":4000,"minAfterMs":11000,"timeoutMs":27000},
   {"id":"N12","name":"新闻的刊发日期追问","service":"tavily","utterances":["查今天发布的科技新闻，告诉我一条和来源。","最近的新闻是哪天发布的？"],"required":["回答已有来源刊发日期，避免将其当作事件日期"],"quietMs":3900,"minAfterMs":10000,"timeoutMs":26000},
+  {"id":"N13","name":"公开股价与来源限制","service":"tavily","utterances":["请查一下英伟达现在的股票价格，或者最近交易日的收盘价。"],"required":["实际公开查询同一公司","报价应具备来源、币种、交易日期和报价时间，证据不足时明确反馈"],"quietMs":4500,"minAfterMs":15500,"timeoutMs":42000},
+  {"id":"N14","name":"公开公司历史","service":"tavily","utterances":["请查一下英伟达公司的发展历程，告诉我它是哪一年成立的，再说一个重要里程碑和来源。"],"required":["实际检索公开来源","完整播报成立年份、至少一项里程碑和来源"],"quietMs":4500,"minAfterMs":15500,"timeoutMs":42000},
   {"id":"SPEECH-10","name":"约十秒的实质回答","utterances":["请用十秒左右说说 HTTPS 里的加密和身份认证分别做什么，最后说，连接核对完成。"],"required":["两项解释与结尾都可听","采样实际回答时长"],"quietMs":3500,"minAfterMs":12000,"timeoutMs":21000},
   {"id":"SPEECH-30","name":"约三十秒的实质回答","utterances":["请用三十秒左右解释雨后彩虹出现的三个步骤，分别讲清折射、反射、再折射，最后说，三个步骤讲完。"],"required":["三个有序步骤和结尾可听","核对原始和播放时长"],"quietMs":4200,"minAfterMs":32000,"timeoutMs":44500},
   {"id":"SPEECH-60","name":"约六十秒的实质回答","utterances":["请用一分钟给新同事讲代码评审的四个环节，变更意图、测试证据、业务兼容和回滚。每个环节给一个例子，最后用一句话总结。"],"required":["四环节及各自示例和总结可听","记录最早出现缺失的音轨"],"quietMs":5000,"minAfterMs":62000,"timeoutMs":79000},

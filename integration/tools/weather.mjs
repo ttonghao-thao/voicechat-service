@@ -5,6 +5,29 @@ import { addDays, calendarDate, calendarDayOffset, calendarDaysIn, explicitTimeZ
 const daysAhead = new RegExp(`(?:未来|接下来)\\s*(${spokenCountPattern})\\s*(?:个)?天|\\bnext (\\d+) days?\\b`, 'iu')
 const beyondForecast = new RegExp(`${spokenCountPattern}\\s*(?:个)?(?:月|年)后|\\b(?:in \\d+|next) (?:months?|years?)\\b`, 'iu')
 const identity = value => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+const vagueLocation = /^(?:这里|那边|当地|我家|我这边|附近|天气|明天|今天|未知|unknown|here|nearby|local|weather)$/iu
+const replacesCity = /换成|改查|换查|\b(?:instead|switch to)\b/iu
+const changesDate = /不是.{0,25}(?:，|,|而?是)|改(?:查|成|为)|换(?:查|成)|\b(?:not|instead)\b/iu
+const dateBasis = /按(?:我的|我这里的|我所在|本地|北京时间|[^，。 ]{1,80}时区)|\b(?:my (?:local )?(?:time|time zone|timezone)|based on [^,.]{1,80} time)\b/iu
+
+function dateOptions(text) {
+  const absolute = [...text.matchAll(/(\d{4})(?:年|-)(\d{1,2})(?:月|-)(\d{1,2})(?:日|号)?/gu)].map(match =>
+    `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`)
+  const relative = calendarDaysIn(text).map(item => item.text)
+  return absolute.length ? absolute : relative
+}
+
+function weatherDate(args, text) {
+  if (!text) return args.date
+  const dates = dateOptions(text)
+  if (!dates.length) {
+    if (/哪[一几]?天|哪日|某[天日]|那天|\bwhich (?:day|date)\b/iu.test(text)) return ''
+    return 'today'
+  }
+  if (dates.length === 1 || changesDate.test(text)) return dates.at(-1)
+  const proposed = calendarDayOffset(args.date)
+  return dates.find(date => date === args.date || (Number.isFinite(proposed) && calendarDayOffset(date) === proposed)) || ''
+}
 
 function resolveDate(value, zone, now) {
   const days = calendarDayOffset(value)
@@ -55,22 +78,23 @@ function forecast(days, date, asDate) {
 export async function getWeather(args, ctx, config, fetchImpl) {
   if (!config.baseUrl || !(config.key || config.token)) throw unavailable('天气查询尚未配置。')
   const now = ctx.now
-  const anchor = new Date(ctx.requestReceivedAt ?? now)
   const input = ctx.transcript || ctx.originalTask || ''
+  const continuation = ctx.weatherContinuation
+  const timingInput = dateOptions(input).length || daysAhead.test(input) || beyondForecast.test(input) ? input
+    : continuation?.originalTask || input
+  const anchor = new Date((timingInput !== input ? continuation?.requestReceivedAt : ctx.requestReceivedAt) ?? now)
   const city = identity(args.city)
-  const replacesCity = /换成|改查|换查|\b(?:instead|switch to)\b/iu.test(input)
-  const cityConfirmed = city && (identity(input).includes(city) || (!replacesCity
-    && ctx.confirmedWeatherInputs?.some(previous => identity(previous).includes(city))))
+  const cityConfirmed = city && !vagueLocation.test(city) && (identity(input).includes(city) || (!replacesCity.test(input)
+    && (city === identity(continuation?.city || '') || ctx.confirmedWeatherInputs?.some(previous => identity(previous).includes(city)))))
   if (input && !cityConfirmed) {
     ctx.record?.('backend.tool.restricted', { tool: 'get_weather', reason: 'location_not_confirmed' })
-    return { status: 'clarify', message: '请确认要查询的城市和地区。' }
+    return { status: 'clarify', message: '请确认要查询的城市和地区。', missingFields: ['city'] }
   }
-  const relative = calendarDaysIn(input)
-  const count = input.match(daysAhead)
-  const days = count ? spokenCount(count[1] || count[2]) : args.days || 1
-  const dateIntent = relative.length === 1 ? relative[0].text : count && !relative.length ? 'today' : args.date
+  const count = timingInput.match(daysAhead)
+  const days = count ? spokenCount(count[1] || count[2]) : !timingInput ? args.days || 1 : 1
+  const dateIntent = weatherDate(args, timingInput)
   const offset = calendarDayOffset(dateIntent)
-  if (beyondForecast.test(input) || days > 10 || offset > 9) {
+  if (beyondForecast.test(timingInput) || days > 10 || offset > 9) {
     throw new ToolError('WEATHER_DATE_OUT_OF_RANGE', '天气接口只提供当地当天及之后九天的预报。')
   }
   if (offset < 0) throw new ToolError('WEATHER_HISTORICAL_UNSUPPORTED', '当前天气接口不提供历史天气。')
@@ -83,7 +107,7 @@ export async function getWeather(args, ctx, config, fetchImpl) {
     signal: ctx.signal, headers,
   })
   const geo = await get('/geo/v2/city/lookup', { location: args.city, lang, number: '10' })
-  if (geo?.code === '404') return { status: 'clarify', message: '没有找到该地点，请补充城市与地区。' }
+  if (geo?.code === '404') return { status: 'clarify', message: '没有找到该地点，请补充城市与地区。', missingFields: ['city'] }
   if (geo?.code !== '200' || !Array.isArray(geo.location) || !geo.location.every(validLocation)) {
     throw invalidResponse('QWeather GeoAPI')
   }
@@ -91,14 +115,14 @@ export async function getWeather(args, ctx, config, fetchImpl) {
   const exact = geo.location.filter(row => [row.id, row.name, locationLabel(row)].some(value => value.toLowerCase() === requested))
   const candidates = exact.length ? exact : geo.location
   if (candidates.length !== 1) {
-    return { status: 'clarify', message: '请确认城市及所在地区。', places: candidates.slice(0, 5).map(locationLabel) }
+    return { status: 'clarify', message: '请确认城市及所在地区。', missingFields: ['city'], places: candidates.slice(0, 5).map(locationLabel) }
   }
   const place = candidates[0]
   const zone = validTimeZone(place.tz)
   if (!zone) throw invalidResponse('QWeather GeoAPI')
-  const dateBasis = input.match(/按(?:我的|我这里的|我所在|本地|北京时间|[^，。 ]{1,80}时区)|\b(?:my (?:local )?(?:time|time zone|timezone)|based on [^,.]{1,80} time)\b/iu)?.[0]
-  const userBasis = Boolean(dateBasis) || (args.dateBasis === 'user' && !input)
-  const requestedZone = userBasis ? explicitTimeZone(dateBasis || '') : null
+  const statedBasis = input.match(dateBasis)?.[0] || timingInput.match(dateBasis)?.[0]
+  const userBasis = Boolean(statedBasis) || (args.dateBasis === 'user' && !input)
+  const requestedZone = userBasis ? explicitTimeZone(statedBasis || '') : null
   if (requestedZone?.invalid) throw new ToolError('WEATHER_TIMEZONE_REQUIRED', '请确认要按哪个时区计算日期。')
   const dateZone = userBasis ? requestedZone.zone || ctx.timeZone : zone
   const date = resolveDate(dateIntent, dateZone, anchor)
@@ -113,7 +137,8 @@ export async function getWeather(args, ctx, config, fetchImpl) {
   if (through > addDays(today, 9)) {
     throw new ToolError('WEATHER_DATE_OUT_OF_RANGE', '天气接口只提供当地当天及之后九天的预报。')
   }
-  const asksForecast = /最高|最低|预报|\b(?:forecast|high temperature|low temperature)\b/iu.test(input)
+  const asksForecast = /最高|最低|预报|会下雨|降水|哪个更|哪天更|更冷|更暖|对比|\b(?:forecast|high temperature|low temperature|will it rain|warmer|colder)\b/iu
+    .test(`${input} ${timingInput}`)
   const current = date === today && days === 1 && !asksForecast && args.kind !== 'forecast'
   const path = `/weather/v1/${current ? 'current' : 'daily'}/${Number(place.lat)}/${Number(place.lon)}`
   const payload = await get(path, { lang, localTime: 'true', ...(current ? {} : { days: '10' }) })

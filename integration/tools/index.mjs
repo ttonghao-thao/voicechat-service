@@ -25,7 +25,7 @@ export const toolDefinitions = {
     invoke: searchKnowledge, service: 'cuekb',
   },
   web_search: {
-    description: '查询公开互联网资料。逐字复制本轮公开搜索主题作为 query。实时新闻选择 news。publication 表达用户指定的发布日期或滚动时长。',
+    description: '查询公开互联网资料、公司历史、新闻或报价。query 保留本轮公开主题、事实类型和限定词。实时新闻选择 news。publication 表达用户指定的发布日期或滚动时长。',
     schema: z.strictObject({
       query: z.string().trim().min(2).max(400),
       topic: z.enum(['general', 'news']).optional(),
@@ -78,7 +78,7 @@ export function toolFailure(errorCode, message, retryable = false) {
   return { ok: false, status: 'error', errorCode, message, retryable, sources: [] }
 }
 
-export function createBusinessTools(config, { fetchImpl = globalThis.fetch, clock = systemClock } = {}) {
+export function createBusinessTools(config, { fetchImpl = globalThis.fetch, clock = systemClock, observeService } = {}) {
   async function execute(name, args, context) {
     const spec = Object.hasOwn(toolDefinitions, name) ? toolDefinitions[name] : null
     if (!spec) return toolFailure('TOOL_UNKNOWN', '当前服务没有此工具。')
@@ -94,13 +94,13 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch, cloc
     }
     const timeout = Math.min(config.timeoutMs, context.timeoutMs ?? config.timeoutMs)
     const signal = AbortSignal.any([context.signal, AbortSignal.timeout(timeout)])
+    let request = 0
     try {
       signal.throwIfAborted()
       const now = context.now || clock.now()
       const toolContext = { ...context, clock, now, signal }
       record('backend.tool.validated', { status: 'valid', parameters: Object.keys(input.data) })
       if (spec.service !== 'cuekb') record('backend.tool.time', timeContext(toolContext))
-      let request = 0
       const fetchObserved = async (url, init) => {
         signal.throwIfAborted()
         const requestNumber = ++request
@@ -120,6 +120,7 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch, cloc
       record('backend.tool.invoked')
       const data = await spec.invoke(input.data, toolContext, config[spec.service], fetchObserved)
       signal.throwIfAborted()
+      if (request || spec.service === 'clock') observeService?.(spec.service, 'ready')
       if (spec.service !== 'cuekb') context.record?.('backend.tool.source_time', {
         tool: name, fetchedAt: data.fetchedAt || data.sampled_at || null, observedAt: data.observedAt || null,
         forecastDate: data.date, forecastStartAt: data.forecastStartAt, timeZone: data.timezone,
@@ -132,6 +133,7 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch, cloc
       return result
     } catch (error) {
       if (context.signal.aborted) return toolFailure('TOOL_CANCELLED', '查询已取消。')
+      if (request) observeService?.(spec.service, 'degraded')
       if (signal.aborted) return toolFailure('TOOL_TIMEOUT', '查询超时，请稍后重试。', true)
       if (error instanceof ToolError) return { ...toolFailure(error.code, error.message, error.retryable),
         ...(Number.isFinite(error.retryAfterMs) && { retryAfterMs: error.retryAfterMs }) }

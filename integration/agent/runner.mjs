@@ -200,8 +200,8 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
       const needsComposition = request.complexWeather || verified.some(outcome =>
         !['get_current_datetime', 'get_weather'].includes(outcome.tool))
       if (needsComposition && !composition && !containsQuoteLimitation) notes.push('这次未能完成结果分析。')
-      if (containsQuoteLimitation) notes.push('已检索公开信息，但未取得可核验的报价、交易日期和报价时间。')
-      const answer = [facts, needsComposition && (composition || sourceSummary(verified, isEnglish)), ...notes].filter(Boolean).join(' ')
+      const answer = [facts, needsComposition && !containsQuoteLimitation
+        && (composition || sourceSummary(verified, isEnglish)), ...notes].filter(Boolean).join(' ')
       return makeResult(notes.length ? 'partial' : 'success', answer || evidenceMissing,
         { sources: resultSources(verified.map(({ value }) => value)), usedTool })
     }
