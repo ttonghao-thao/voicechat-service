@@ -9,6 +9,11 @@ services:
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    logging: &service-logging
+      driver: json-file
+      options:
+        max-size: '${QWEN_AUDIO_LOG_MAX_BYTES:-10485760}'
+        max-file: '${QWEN_AUDIO_LOG_MAX_FILES:-5}'
     env_file: .env
     environment:
       APP_HOST: 0.0.0.0
@@ -34,6 +39,7 @@ services:
     image: &nginx-image nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
     restart: unless-stopped
     read_only: true
+    logging: *service-logging
     environment:
       VOICECHAT_ACME_CONTAINER_PORT: ${VOICECHAT_ACME_CONTAINER_PORT:-1803}
       NGINX_ENVSUBST_FILTER: '^VOICECHAT_ACME_CONTAINER_PORT$'
@@ -63,6 +69,7 @@ services:
     image: *nginx-image
     restart: unless-stopped
     read_only: true
+    logging: *service-logging
     depends_on:
       voice-agent:
         condition: service_healthy
@@ -101,6 +108,7 @@ services:
   certbot:
     profiles: [certbot]
     image: certbot/certbot:v5.10.0@sha256:c5698da859429ccee0fcc299a8000368198222d1f9e789ab6e388b491e8ce06d
+    logging: *service-logging
     environment:
       WEB_TLS_CERT_NAME: ${WEB_TLS_CERT_NAME:-voicechat}
     volumes:

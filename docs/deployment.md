@@ -380,8 +380,8 @@ sudo docker compose --env-file .env --profile https --profile acme down
 | `MONITOR_CONTENT_ENABLED` | `false` | 是否持久化运维记录正文，接受 `true` 或 `false`。 |
 | `MONITOR_RETENTION_DAYS` | `30` | 运维记录保留天数，接受 `1`–`365` 的整数。 |
 | `QWEN_AUDIO_LOG_LEVEL` | `info` | 生产使用 `info`，专项诊断使用 `debug`。沿用上游日志等级配置。 |
-| `QWEN_AUDIO_LOG_MAX_BYTES` | `10485760` | 单个日志文件达到此大小时轮转。上游将数值限制为 1024–1073741824 字节。 |
-| `QWEN_AUDIO_LOG_MAX_FILES` | `5` | 每个日志文件基名保留的轮转份数，范围为 1–100。 |
+| `QWEN_AUDIO_LOG_MAX_BYTES` | `10485760` | Gateway 文件日志和 Compose 服务标准流共享的单文件轮转阈值，接受 1024–1073741824 字节的整数。 |
+| `QWEN_AUDIO_LOG_MAX_FILES` | `5` | 接受 1–100。Gateway 每个日志文件基名保留的历史份数，Docker `json-file` 每个容器保留的总文件数包含当前文件。 |
 
 修改 `QWEN_AUDIO_LOG_LEVEL` 后，Compose 部署需重新创建 Gateway 容器。直接启动的 Gateway 需重启进程。检查 `voicechat.logging.configured` 中的 `logLevel` 确认生效。专项诊断结束后改回 `info` 并按同样方式应用。
 
@@ -391,6 +391,8 @@ sudo docker compose --env-file .env logs --tail 50 voice-agent
 ```
 
 INFO 记录语音连接、委派、后台结果、工具状态、commentary 发送和 ACK、播放器回执。DEBUG 补充 Gateway 实际观察到的上游会话标识、参数字段、时间解析、HTTP 状态与耗时。容器默认写入 `/data/logs/gateway.log`，同时输出到标准流。按 `sessionId`、`connectionGeneration`、`turnId`、`taskId` 或 `delegationId` 筛选。查询内容、证据正文及音频只在相应权限和单独取证流程中处理。播放器回执和后续音频是链路观测点，语义交付由独立音轨核验。
+
+Compose 为 Gateway、HTTPS、ACME 和 Certbot 的标准流配置 `json-file` 轮转。修改文件大小或份数后，重新创建相应容器以应用日志配置。 [Docker 日志轮转选项](https://docs.docker.com/engine/logging/drivers/json-file/)
 
 ### Sophon
 
