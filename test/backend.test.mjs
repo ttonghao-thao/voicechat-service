@@ -3,7 +3,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { verifyBackendAdapterConformance } from 'qwen-audio-agent/backend-adapter-sdk'
 import { createAiBackend, createSdkRunner } from '../integration/backend.mjs'
-import { answerKnowledge, complete, decide, externalFixture, planQueries, routingRequest } from './fixtures.mjs'
+import { loadAgentConfig, loadToolConfig } from '../integration/config.mjs'
+import { createBusinessTools } from '../integration/tools/index.mjs'
+import { answerKnowledge, complete, decide, eventually, externalFixture, nativeCalls, planQueries, routingRequest } from './fixtures.mjs'
 
 const configFor = (service, overrides = {}) => ({
   baseUrl: `http://${service.origin}/v1`, model: 'private-test-model', key: 'fixture-private',
@@ -187,4 +189,173 @@ test('BackendPort enforces task timeout and cancels the private Chat Completions
   await assert.rejects(backend.submit({ id: 'task_hang', ownerId: 'user_alpha', instruction: '这项查询会超时' }), { code: 'AGENT_TIMEOUT' })
   assert.equal(fixture.counts.llm, 1)
   assert.equal(backend.status('task_hang').state, 'not_found')
+})
+
+function nativeSetup(fixture, { config, toolEnv, fetchImpl } = {}) {
+  const business = createBusinessTools(loadToolConfig({
+    QWEATHER_API_BASE_URL: `http://${fixture.origin}`, QWEATHER_API_KEY: 'weather-fixture',
+    TAVILY_API_KEY: 'public-fixture', ...toolEnv,
+  }), { fetchImpl })
+  const run = createSdkRunner(configFor(fixture, { executionMode: 'native', timeoutMs: 1500, ...config }), business)
+  return (instruction, extra = {}) => run({ instruction, signal: new AbortController().signal,
+    context: { ...context, originalTask: instruction, publicSearch: true,
+      enabledTools: ['get_current_datetime', 'get_weather', 'web_search'], ...extra } })
+}
+
+test('native settings keep old deployments on legacy and enforce the deadline reserve', () => {
+  const env = { LLM_BASE_URL: 'https://llm.fixture/v1', LLM_MODEL: 'fixture' }
+  assert.equal(loadAgentConfig(env).executionMode, 'legacy')
+  assert.equal(loadAgentConfig(env).resultReserveMs, 2000)
+  assert.equal(loadAgentConfig({ ...env, AGENT_TIMEOUT_MS: '1000' }).resultReserveMs, 500)
+  assert.throws(() => loadAgentConfig({ ...env, AGENT_EXECUTION_MODE: 'auto' }), /AGENT_EXECUTION_MODE/u)
+  assert.throws(() => loadAgentConfig({ ...env, AGENT_TIMEOUT_MS: '1000', AGENT_RESULT_RESERVE_MS: '1000' }),
+    /AGENT_RESULT_RESERVE_MS/u)
+})
+
+test('native completion keeps analysis, clarifies only the missing city and never calls an unnecessary tool', async t => {
+  const fixture = await externalFixture(t)
+  const run = nativeSetup(fixture)
+  fixture.setModel(() => nativeCalls(['complete_response', { route: 'knowledge_analysis', message: 'TCP 提供可靠传输。' }]))
+  const analysis = await run('解释 TCP 的可靠传输')
+  assert.equal(analysis.status, 'success')
+  assert.equal(analysis.processingRoute, 'knowledge_analysis')
+  assert.equal(analysis.metrics.toolExecutions, 0)
+  assert.equal(fixture.all[0].tool_choice, 'auto')
+  assert.equal(fixture.all[0].response_format, undefined)
+
+  fixture.setModel(() => nativeCalls(['complete_response', { route: 'clarification',
+    message: '查哪个城市和日期？', missing: ['city', 'date'] }]))
+  const clarify = await run('帮我查明天的天气')
+  assert.equal(clarify.processingRoute, 'clarification')
+  assert.deepEqual(clarify.clarification.missingFields, ['city'])
+  assert.equal(clarify.answer, '请问想查询哪个城市的天气？')
+  assert.equal(fixture.counts.geo, 0)
+  assert.equal(clarify.llmCalls, 1)
+})
+
+test('native weather uses the actual source and finishes with one inference, while an exact clock uses zero', async t => {
+  const fixture = await externalFixture(t)
+  const run = nativeSetup(fixture)
+  fixture.setModel(() => nativeCalls(['get_weather', { city: '北京', date: '明天' }]))
+  const weather = await run('查北京明天的预报和最高温')
+  assert.equal(weather.status, 'success')
+  assert.match(weather.answer, /北京.*最高16摄氏度.*最低7摄氏度/u)
+  assert.equal(weather.evidence[0].toolCallId, 'call_fixture_0')
+  assert.equal(weather.evidence[0].executed, true)
+  assert.equal(weather.metrics.toolExecutions, 1)
+  assert.equal(weather.llmCalls, 1)
+  assert.equal(fixture.counts.geo, 1)
+  assert.equal(fixture.counts.weather, 1)
+  const clock = await run('伦敦现在的日期和星期几')
+  assert.equal(clock.status, 'success')
+  assert.match(clock.answer, /伦敦时间/u)
+  assert.equal(clock.metrics.toolExecutions, 1)
+  assert.equal(clock.llmCalls, 0)
+})
+
+test('native required evidence defeats guessed facts and corrects an unrelated clock or malformed tool once', async t => {
+  const fixture = await externalFixture(t)
+  const run = nativeSetup(fixture)
+  fixture.setModel(() => complete('北京明天晴天，28 度。'))
+  const noEvidence = await run('北京明天天气怎么样')
+  assert.equal(noEvidence.status, 'error')
+  assert.equal(noEvidence.errorCode, 'AGENT_EVIDENCE_REQUIRED')
+  assert.equal(noEvidence.metrics.repairs, 1)
+  assert.equal(noEvidence.llmCalls, 2)
+  assert.doesNotMatch(noEvidence.answer, /28/u)
+
+  fixture.setModel(body => body.messages.some(message => message.role === 'tool')
+    ? complete('这是一家公开上市公司。')
+    : nativeCalls(['get_current_datetime', {}]))
+  const history = await run('介绍这家公司的成立年份和发展历史')
+  assert.equal(history.status, 'success')
+  assert.equal(history.processingRoute, 'knowledge_analysis')
+  assert.equal(history.metrics.repairs, 1)
+  assert.equal(history.metrics.toolExecutions, 0)
+
+  fixture.setModel(body => body.messages.some(message => message.role === 'tool')
+    ? nativeCalls(['get_weather', { city: '北京', date: '明天' }, 'call_repaired'])
+    : nativeCalls(['get_weather', { city: '北京', date: 17 }]))
+  const repaired = await run('北京明天的天气')
+  assert.equal(repaired.status, 'success')
+  assert.equal(repaired.metrics.repairs, 1)
+  assert.equal(repaired.metrics.toolExecutions, 1)
+  assert.equal(repaired.llmCalls, 2)
+  assert.ok(fixture.all.at(-1).messages.some(message => message.role === 'tool'
+    && message.tool_call_id === 'call_fixture_0'))
+})
+
+test('native locks conflicting batches and rejects guessed weather parameters and unlicensed queries before sending', async t => {
+  const fixture = await externalFixture(t)
+  const run = nativeSetup(fixture)
+  fixture.setModel(() => nativeCalls(
+    ['get_weather', { city: '北京', date: '明天' }],
+    ['complete_response', { route: 'knowledge_analysis', message: '猜测天气' }],
+  ))
+  const conflict = await run('北京明天的天气')
+  assert.equal(conflict.status, 'error')
+  assert.equal(conflict.errorCode, 'AGENT_TOOL_CALL_REUSED')
+  assert.equal(conflict.metrics.repairs, 1)
+  assert.equal(fixture.counts.geo, 0)
+
+  fixture.setModel(() => nativeCalls(['get_weather', { city: '北京', date: '明天' }]))
+  const missing = await run('帮我查明天天气')
+  assert.equal(missing.status, 'need_clarification')
+  assert.equal(fixture.counts.geo, 0)
+  assert.equal(missing.metrics.toolExecutions, 0)
+  const forbidden = await run('北京明天的天气', { enabledTools: [] })
+  assert.equal(forbidden.status, 'unauthorized')
+  assert.equal(forbidden.llmCalls, 0)
+})
+
+test('native tool retry and deduplication are bounded and retain HTTP evidence', async t => {
+  const fixture = await externalFixture(t)
+  let searches = 0
+  const run = nativeSetup(fixture, { fetchImpl: async () => {
+    if (++searches === 1) return new Response(null, { status: 429, headers: { 'Retry-After': '0' } })
+    return Response.json({ results: [] })
+  } })
+  fixture.setModel(() => nativeCalls(
+    ['web_search', { query: '科技新闻' }],
+    ['web_search', { query: '科技新闻' }],
+  ))
+  const result = await run('查询今天的科技新闻')
+  assert.equal(result.status, 'no_result')
+  assert.equal(result.metrics.toolAttempts, 3)
+  assert.equal(result.metrics.retries, 1)
+  assert.equal(result.metrics.cacheHits, 1)
+  assert.equal(result.metrics.toolExecutions, 2)
+  assert.equal(result.evidence[0].value.errorCode, 'TOOL_RATE_LIMITED')
+  assert.equal(result.evidence[1].status, 'no_result')
+  assert.equal(result.llmCalls, 1)
+  assert.equal(searches, 2)
+})
+
+test('native cancel aborts the actual in-flight tool and clears BackendPort state', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(() => nativeCalls(['web_search', { query: '科技新闻' }]))
+  const observed = []
+  let stopped = false
+  const business = createBusinessTools(loadToolConfig({ TAVILY_API_KEY: 'public-fixture' }), {
+    async fetchImpl(url, { signal }) {
+      try { await delay(30_000, null, { signal }) } finally { stopped = signal.aborted }
+    },
+  })
+  const backend = createAiBackend({
+    run: createSdkRunner(configFor(fixture, { executionMode: 'native', timeoutMs: 3000 }), business),
+    getContext: () => ({ ...context, originalTask: '查今天的科技新闻', enabledTools: ['web_search'],
+      publicSearch: true, locale: 'zh', signal: new AbortController().signal,
+      record: (event, data) => observed.push({ event, ...data }) }),
+    timeoutMs: 3000,
+  })
+  t.after(() => backend.close())
+  await backend.start()
+  const pending = backend.submit({ id: 'task_abort', ownerId: context.ownerId, instruction: '查今天的科技新闻' })
+  const rejected = assert.rejects(pending, { code: 'AGENT_CANCELLED' })
+  await eventually(() => observed.find(row => row.event === 'backend.tool.request.started'), 'actual fetch started')
+  await backend.cancel('task_abort', { ownerId: context.ownerId })
+  await rejected
+  assert.equal(stopped, true)
+  assert.equal(backend.status('task_abort').state, 'not_found')
+  assert.ok(!observed.some(row => row.event === 'backend.result.ready'))
 })

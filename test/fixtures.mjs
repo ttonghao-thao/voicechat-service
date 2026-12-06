@@ -45,6 +45,10 @@ export const decide = decision => complete(JSON.stringify({ decision }))
 export const answerKnowledge = answer => decide({ route: 'knowledge_analysis', intent: 'GENERAL_QA', answer })
 export const planQueries = (intent, ...calls) => decide({ route: 'tool_query', intent, calls })
 export const routingRequest = body => Boolean(body.response_format)
+export const nativeCalls = (...calls) => complete(null, calls.map(([name, input, id], index) => ({
+  id: id || `call_fixture_${index}`, type: 'function',
+  function: { name, arguments: typeof input === 'string' ? input : JSON.stringify(input) },
+})))
 
 export async function eventually(get, label, timeout = 2800) {
   const expires = Date.now() + timeout

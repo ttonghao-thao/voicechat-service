@@ -439,9 +439,14 @@ Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可�
 | `LLM_BASE_URL` | 空，必填 | OpenAI-compatible API 根 URL，支持 `https://` 或 `http://`，例如 `https://llm.example.internal/v1`。 |
 | `LLM_API_KEY` | 空 | 增强模型服务的 API Key，空值发送无鉴权请求。 |
 | `LLM_MODEL` | 空，必填 | 增强模型服务实际接受的模型 ID。 |
+| `LLM_REASONING_EFFORT` | 空 | Native 模式可选的 Chat Completions `reasoning_effort`。接受 `none`、`low`、`medium`、`high`。空值遵循服务默认值，设置前用实际模型验证。 |
+| `AGENT_EXECUTION_MODE` | `legacy` | `legacy` 使用已发布的结构化查询计划，`native` 候选由 SDK 执行 Function Calling。切换需要重启 Gateway。单任务使用开始时的模式。 |
 | `AGENT_MAX_STEPS` | `5` | 单次 Agent 任务的步骤上限，接受 `1`–`12` 的整数。 |
-| `AGENT_MAX_TOOL_CALLS` | `6` | 单次 Agent 任务的工具调用上限，接受 `1`–`24` 的整数。 |
+| `AGENT_MAX_TOOL_CALLS` | `6` | 单次 Agent 任务的工具调用上限，接受 `1`–`24` 的整数。Native 按串行工具尝试计数，重试和任务内缓存命中也占用尝试数。 |
+| `AGENT_MAX_REPAIRS` | `1` | Native 的工具参数及决策纠正上限，接受 `0`–`2` 的整数。 |
+| `AGENT_MAX_TOOL_RETRIES` | `1` | Native 的只读工具临时故障重试上限，接受 `0`–`2` 的整数。 |
 | `AGENT_TIMEOUT_MS` | `30000` | 单次 Agent 任务超时，单位毫秒，接受 `1000`–`120000` 的整数。 |
+| `AGENT_RESULT_RESERVE_MS` | `2000` 与总超时一半的较小值 | Native 的结果封装和交付调度预留毫秒。接受从 0 到 `AGENT_TIMEOUT_MS - 100` 的整数。 |
 | `TOOL_TIMEOUT_MS` | `8000` | 单次工具请求超时，单位毫秒，接受 `100`–`60000` 的整数。 |
 | `QWEATHER_API_BASE_URL` | 空 | 账号专属的 HTTP(S) API 根 URL。启用天气须同时配置 Key 或 Bearer Token。 |
 | `QWEATHER_API_KEY` | 空 | QWeather API Key，在 `QWEATHER_BEARER_TOKEN` 为空时使用。 |
@@ -453,3 +458,5 @@ Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可�
 | `TAVILY_API_KEY` | 空 | Tavily API Key。填入后公网检索默认开启，已保存的账号偏好优先。可在「角色与模式」关闭，恢复默认值会重新开启。 |
 
 CueKB 未接入时可省略全部 `CUEKB_*` 字段。角色、语言风格和公网检索偏好在新语音会话生效。
+
+使用目标增强模型的私有环境文件运行 `node --env-file=/path/to/authorized.env scripts/probe-llm.mjs`。L01–L08 和 L12 的核心能力通过后，再用相同模型配置在隔离环境运行 Native Gateway。探针使用合成请求，逐项记录工具调用、回传、结束原因、耗时和使用量。默认保持 `legacy`。复验期间可以通过切回 `legacy` 并重启隔离 Gateway 恢复基线。

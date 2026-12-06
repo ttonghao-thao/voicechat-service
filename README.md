@@ -1,6 +1,6 @@
 # Sophon Voicechat Service
 
-基于固定版本的 qwen-audio-agent。默认使用 Sophon Live 的 Client Delegation。同进程的 Vercel AI SDK `ToolLoopAgent` 生成结构化处理决定，Gateway 校验并执行知识分析、条件澄清或工具查询。明确的当前时间委派直接读取服务端时钟。Realtime 由 Sophon 原生选择工具。两种模式共用时钟工具，并按部署配置与账号权限启用 QWeather、Tavily 和可选 CueKB。
+基于固定版本的 qwen-audio-agent。默认使用 Sophon Live 的 Client Delegation。同进程的 Vercel AI SDK 处理知识分析、条件澄清和工具查询。默认配置保留结构化查询计划，隔离候选可选用原生 `ToolLoopAgent`，由 SDK 回传工具结果并限定执行步数。明确的当前时间委派直接读取服务端时钟。Realtime 由 Sophon 原生选择工具。两种模式共用时钟工具，并按部署配置与账号权限启用 QWeather、Tavily 和可选 CueKB。
 
 ## 云主机部署
 

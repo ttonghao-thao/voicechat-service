@@ -1,8 +1,9 @@
 export class ToolError extends Error {
-  constructor(code, message, retryable = false) {
+  constructor(code, message, retryable = false, retryAfterMs) {
     super(message)
     this.code = code
     this.retryable = retryable
+    this.retryAfterMs = retryAfterMs
   }
 }
 
@@ -30,9 +31,12 @@ export async function fetchJson(fetchImpl, address, { signal, limit = 65536, hea
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
     const status = response.status
+    const retryAfter = response.headers.get('retry-after')
+    const retryAfterMs = /^\d+$/u.test(retryAfter || '') ? Number(retryAfter) * 1000
+      : retryAfter ? Math.max(0, Date.parse(retryAfter) - Date.now()) : undefined
     if (status === 401 || status === 403) throw new ToolError('TOOL_FORBIDDEN', '服务拒绝了本次查询。')
-    if (status === 429) throw new ToolError('TOOL_RATE_LIMITED', '查询服务繁忙，请稍后重试。', true)
-    throw new ToolError('TOOL_HTTP_ERROR', `查询服务返回 HTTP ${status}。`, status >= 500)
+    if (status === 429) throw new ToolError('TOOL_RATE_LIMITED', '查询服务繁忙，请稍后重试。', true, retryAfterMs)
+    throw new ToolError('TOOL_HTTP_ERROR', `查询服务返回 HTTP ${status}。`, status >= 500, retryAfterMs)
   }
   const reader = response.body?.getReader()
   if (!reader) throw invalidResponse('查询服务')

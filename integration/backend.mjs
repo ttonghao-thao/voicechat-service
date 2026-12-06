@@ -5,6 +5,8 @@ import { z } from 'zod'
 import { BackendEventType, backendEvent, defineBackendAdapter } from 'qwen-audio-agent/backend-adapter-sdk'
 import { toolDefinitions, toolFailure, toolNames } from './tools/index.mjs'
 import { currentDateTimeOnly, timeContext } from './time.mjs'
+import { businessStatus, canonicalWeather, outcomeMessage, resultSources, runError } from './agent/result.mjs'
+import { createNativeRunner } from './agent/runner.mjs'
 
 const intentTool = {
   DATETIME: 'get_current_datetime', WEATHER: 'get_weather',
@@ -34,72 +36,12 @@ const answerInstructions = `按用户语言整理可播报的答复。工具证�
 准确呈现结果中注明的数据缺失。不要增加未经核对的事实、数字或来源。`
 const clockRequestEvidence = /几点|几分|几月|几号|日期|星期|周几|时区|时刻|北京时间|当前时间|现在时间|昨天|前天|今天|明天|后天|昨儿|明儿|本周|上周|下周|今年|去年|明年|\b(?:current time|what time|date|weekday|time zone|today|yesterday|tomorrow|calendar)\b/iu
 
-function runError(code, message, status = 'error') {
-  return Object.assign(new Error(message), { code, publicMessage: true, businessStatus: status })
+export function createSdkRunner(config, business, options = {}) {
+  return config.executionMode === 'native' ? createNativeRunner(config, business, options)
+    : createLegacyRunner(config, business, options)
 }
 
-function businessStatus(result) {
-  if (result.ok) {
-    return { ok: 'success', partial: 'partial', clarify: 'need_clarification', not_found: 'no_result', conflict: 'no_result' }[result.status] || 'error'
-  }
-  if (result.errorCode === 'TOOL_TIMEOUT') return 'timeout'
-  if (result.errorCode === 'TOOL_CANCELLED') return 'cancelled'
-  if (/FORBIDDEN|PUBLIC_SEARCH_RESTRICTED/u.test(result.errorCode)) return 'unauthorized'
-  if (/NOT_CONFIGURED|UNSUPPORTED|OUT_OF_RANGE/u.test(result.errorCode)) return 'unsupported'
-  if (/TIMEZONE|DATE_INVALID|RANGE_INVALID/u.test(result.errorCode)) return 'need_clarification'
-  return 'error'
-}
-
-function outcomeMessage(result, status) {
-  return result.message || result.data?.message || ({
-    no_result: '没有查到可核验的信息。',
-    need_clarification: '请补充查询所需的条件。',
-    unsupported: '当前查询能力不支持此请求。',
-    unauthorized: '当前会话没有该查询权限。',
-  })[status] || '查询暂时未能完成，请稍后重试。'
-}
-
-function resultSources(outcomes) {
-  return outcomes.flatMap(outcome => outcome.sources || []).slice(0, 20).map(source => ({
-    ...(source.title ? { title: source.title } : {}),
-    ...(source.url ? { url: source.url } : {}),
-    ...(source.publishedAt ? { publishedAt: source.publishedAt } : {}),
-    ...(source.document_id ? { documentId: source.document_id, chunkId: source.chunk_id } : {}),
-  }))
-}
-
-function weatherSpeech(data, english) {
-  const temp = ({ value, unit }) => `${value}${english ? ` degrees ${unit === '°F' ? 'Fahrenheit' : 'Celsius'}`
-    : unit === '°F' ? '华氏度' : '摄氏度'}`
-  return (data.forecasts || [data]).map(day => {
-    const heading = `${data.place} ${day.date}`
-    if (day.temperature) return english ? `${heading}, ${day.condition}, ${temp(day.temperature)}.`
-      : `${heading}，${day.condition}，实况气温${temp(day.temperature)}。`
-    const rain = day.precipitation?.daytime?.probability
-    if (english) return `${heading}, ${day.day}, high ${temp(day.high)}, low ${temp(day.low)}${rain == null ? '' : `, ${Math.round(rain * 100)} percent chance of daytime precipitation`}.`
-    return `${heading}，白天${day.day}，夜间${day.night}，最高${temp(day.high)}，最低${temp(day.low)}${rain == null ? '' : `，白天降水概率${Math.round(rain * 100)}%`}。`
-  })
-}
-
-function canonicalWeather(outcomes, english) {
-  const locations = outcomes.map(({ value }) => value.data)
-  const facts = locations.flatMap(data => weatherSpeech(data, english))
-  const [first, second] = locations
-  if (locations.length === 2 && [first, second].every(data => data.high && data.low)
-    && first.high.unit === second.high.unit && first.low.unit === second.low.unit) {
-    const order = [Math.sign(first.high.value - second.high.value), Math.sign(first.low.value - second.low.value)]
-    if (order.some(Boolean) && order.every(value => value >= 0)) {
-      facts.push(english ? `${second.place} ${second.date} is cooler.` : `${second.place} ${second.date}更冷。`)
-    } else if (order.some(Boolean) && order.every(value => value <= 0)) {
-      facts.push(english ? `${first.place} ${first.date} is cooler.` : `${first.place} ${first.date}更冷。`)
-    } else {
-      facts.push(english ? 'The high and low temperatures do not identify a single colder forecast.' : '按最高温和最低温比较，无法得出同一个更冷的结论。')
-    }
-  }
-  return facts.join(' ')
-}
-
-export function createSdkRunner(config, business, { fetchImpl = globalThis.fetch } = {}) {
+function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch } = {}) {
   return async function run({ instruction, context, signal, activity = () => {} }) {
     signal.throwIfAborted()
     const time = timeContext(context)
@@ -317,15 +259,18 @@ export function createAiBackend({ run, getContext, timeoutMs }) {
         activity({ id: rootId, kind: 'status', status: 'running', label: '后台查询' })
         const result = await run({ instruction: context.instruction || instruction, context, signal: taskSignal, activity })
         taskSignal.throwIfAborted()
+        context.onResult?.(result)
         context.record?.('backend.result.ready', {
           intent: result.intent, processingRoute: result.processingRoute, branch: result.branch,
-          businessStatus: result.status, sources: result.sources, answer: result.answer,
+          businessStatus: result.status, sources: result.sources, answer: result.answer, errorCode: result.errorCode,
+          metrics: result.metrics,
         })
         activity({ id: rootId, kind: 'status', status: 'completed', label: '后台查询' })
         return { content: [...result.answer].slice(0, 2600).join(''), artifacts: [] }
       } catch (error) {
-        const stable = deadline.aborted ? runError('AGENT_TIMEOUT', '后台查询超时，请稍后重试。', 'timeout')
-          : taskSignal.aborted ? runError('AGENT_CANCELLED', '后台查询已取消。', 'cancelled')
+        const stable = [controller.signal, context.signal, signal].some(value => value?.aborted)
+          ? runError('AGENT_CANCELLED', '后台查询已取消。', 'cancelled')
+          : deadline.aborted ? runError('AGENT_TIMEOUT', '后台查询超时，请稍后重试。', 'timeout')
             : error?.publicMessage === true
               ? error : runError('AGENT_UNAVAILABLE', '增强模型暂时不可用，请稍后重试。')
         context.record?.('backend.result.failed', { errorCode: stable.code, businessStatus: stable.businessStatus })

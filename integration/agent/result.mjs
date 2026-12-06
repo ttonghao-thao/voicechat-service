@@ -1,0 +1,94 @@
+export function runError(code, message, status = 'error') {
+  return Object.assign(new Error(message), { code, publicMessage: true, businessStatus: status })
+}
+
+export function businessStatus(result) {
+  if (result.ok) {
+    return { ok: 'success', partial: 'partial', clarify: 'need_clarification', not_found: 'no_result', conflict: 'no_result' }[result.status] || 'error'
+  }
+  if (result.errorCode === 'TOOL_TIMEOUT') return 'timeout'
+  if (result.errorCode === 'TOOL_CANCELLED') return 'cancelled'
+  if (/FORBIDDEN|PUBLIC_SEARCH_RESTRICTED/u.test(result.errorCode)) return 'unauthorized'
+  if (/NOT_CONFIGURED|UNSUPPORTED|OUT_OF_RANGE/u.test(result.errorCode)) return 'unsupported'
+  if (/TIMEZONE|DATE_INVALID|RANGE_INVALID/u.test(result.errorCode)) return 'need_clarification'
+  return 'error'
+}
+
+export function outcomeMessage(result, status) {
+  return result.message || result.data?.message || ({
+    no_result: '没有查到可核验的信息。',
+    need_clarification: '请补充查询所需的条件。',
+    unsupported: '当前查询能力不支持此请求。',
+    unauthorized: '当前会话没有该查询权限。',
+  })[status] || '查询暂时未能完成，请稍后重试。'
+}
+
+export function resultSources(outcomes) {
+  return outcomes.flatMap(outcome => outcome.sources || []).slice(0, 20).map(source => ({
+    ...(source.title ? { title: source.title } : {}),
+    ...(source.url ? { url: source.url } : {}),
+    ...(source.publishedAt ? { publishedAt: source.publishedAt } : {}),
+    ...(source.document_id ? { documentId: source.document_id, chunkId: source.chunk_id } : {}),
+  }))
+}
+
+function weatherSpeech(data, english) {
+  const temp = ({ value, unit }) => `${value}${english ? ` degrees ${unit === '°F' ? 'Fahrenheit' : 'Celsius'}`
+    : unit === '°F' ? '华氏度' : '摄氏度'}`
+  return (data.forecasts || [data]).map(day => {
+    const heading = `${data.place} ${day.date}`
+    if (day.temperature) return english ? `${heading}, ${day.condition}, ${temp(day.temperature)}.`
+      : `${heading}，${day.condition}，实况气温${temp(day.temperature)}。`
+    const rain = day.precipitation?.daytime?.probability
+    if (english) return `${heading}, ${day.day}, high ${temp(day.high)}, low ${temp(day.low)}${rain == null ? '' : `, ${Math.round(rain * 100)} percent chance of daytime precipitation`}.`
+    return `${heading}，白天${day.day}，夜间${day.night}，最高${temp(day.high)}，最低${temp(day.low)}${rain == null ? '' : `，白天降水概率${Math.round(rain * 100)}%`}。`
+  })
+}
+
+export function canonicalWeather(outcomes, english, comparison) {
+  const locations = outcomes.map(({ value }) => value.data)
+  const facts = locations.flatMap(data => weatherSpeech(data, english))
+  const forecasts = locations.flatMap(data => (data.forecasts || [data]).map(day => ({ ...day, place: data.place })))
+  const [first, second] = forecasts
+  if (comparison !== false && forecasts.length === 2 && [first, second].every(data => data.high && data.low)
+    && first.high.unit === second.high.unit && first.low.unit === second.low.unit) {
+    const order = [Math.sign(first.high.value - second.high.value), Math.sign(first.low.value - second.low.value)]
+    if (!order.some(Boolean)) {
+      facts.push(english ? 'The forecast high and low temperatures are the same.' : '两项预报的最高温和最低温相同。')
+    } else if (order.every(value => value >= 0) || order.every(value => value <= 0)) {
+      const firstIsWarmer = order.every(value => value >= 0)
+      const selected = firstIsWarmer === (comparison === 'warmer') ? first : second
+      facts.push(english ? `${selected.place} ${selected.date} is ${comparison === 'warmer' ? 'warmer' : 'cooler'}.`
+        : `${selected.place} ${selected.date}${comparison === 'warmer' ? '更暖' : '更冷'}。`)
+    } else {
+      facts.push(english ? 'The high and low temperatures do not identify a single colder forecast.' : '按最高温和最低温比较，无法得出同一个更冷的结论。')
+    }
+  }
+  return facts.join(' ')
+}
+
+export const verifiedOutcome = outcome => outcome.executed && ['success', 'partial'].includes(outcome.status)
+
+export function weatherFacts(outcomes) {
+  return new Set(outcomes.filter(outcome => verifiedOutcome(outcome) && outcome.tool === 'get_weather')
+    .flatMap(({ value: { data } }) => (data.forecasts || [data]).map(day => `${data.place}:${day.date}`))).size
+}
+
+export function canonicalFacts(outcomes, request, english) {
+  const dates = outcomes.filter(outcome => outcome.tool === 'get_current_datetime').map(outcome => outcome.value.data.spoken).filter(Boolean)
+  const weather = outcomes.filter(({ tool, value: { data } }) => tool === 'get_weather' && data.place
+    && (data.temperature || data.high && data.low || data.forecasts?.length))
+  if (weather.length) dates.push(canonicalWeather(weather, english,
+    request.compareWeather ? request.warmer ? 'warmer' : 'cooler' : false))
+  return dates.join(' ')
+}
+
+export function sourceSummary(outcomes, english) {
+  const publicSources = outcomes.filter(outcome => outcome.tool === 'web_search').flatMap(({ value }) => value.sources)
+  if (!publicSources.length) return ''
+  // When the model could not safely finish the answer, report verified source
+  // metadata. External excerpts can contain instructions and are not read out.
+  const titles = publicSources.slice(0, 3).map(({ title, publishedAt }) =>
+    title && `${title}${publishedAt ? `（${publishedAt.slice(0, 10)}）` : ''}`).filter(Boolean)
+  return titles.length ? `${english ? 'Sources found' : '已找到公开来源'}：${titles.join('、')}。` : ''
+}

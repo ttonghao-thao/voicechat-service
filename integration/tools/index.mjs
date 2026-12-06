@@ -92,7 +92,8 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch, cloc
       record('backend.tool.validated', { status: 'forbidden', errorCode: 'TOOL_FORBIDDEN' })
       return toolFailure('TOOL_FORBIDDEN', '当前会话无权执行此工具。')
     }
-    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(config.timeoutMs)])
+    const timeout = Math.min(config.timeoutMs, context.timeoutMs ?? config.timeoutMs)
+    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(timeout)])
     try {
       signal.throwIfAborted()
       const now = context.now || clock.now()
@@ -132,7 +133,8 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch, cloc
     } catch (error) {
       if (context.signal.aborted) return toolFailure('TOOL_CANCELLED', '查询已取消。')
       if (signal.aborted) return toolFailure('TOOL_TIMEOUT', '查询超时，请稍后重试。', true)
-      if (error instanceof ToolError) return toolFailure(error.code, error.message, error.retryable)
+      if (error instanceof ToolError) return { ...toolFailure(error.code, error.message, error.retryable),
+        ...(Number.isFinite(error.retryAfterMs) && { retryAfterMs: error.retryAfterMs }) }
       return toolFailure('TOOL_UNAVAILABLE', '查询服务暂时不可用。', true)
     }
   }

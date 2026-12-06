@@ -77,13 +77,23 @@ export function loadSophonConfig(env = process.env) {
 }
 
 export function loadAgentConfig(env = process.env) {
+  const executionMode = text(env, 'AGENT_EXECUTION_MODE') || 'legacy'
+  if (!['legacy', 'native'].includes(executionMode)) throw new Error('AGENT_EXECUTION_MODE must be legacy or native')
+  const reasoningEffort = text(env, 'LLM_REASONING_EFFORT')
+  if (reasoningEffort && !['none', 'low', 'medium', 'high'].includes(reasoningEffort)) {
+    throw new Error('LLM_REASONING_EFFORT must be none, low, medium or high')
+  }
+  const timeoutMs = integer(env, 'AGENT_TIMEOUT_MS', 30000, 1000, 120000)
   return {
     baseUrl: endpoint(env, 'LLM_BASE_URL', ['https:', 'http:']),
     model: required(env, 'LLM_MODEL'),
     key: text(env, 'LLM_API_KEY'),
+    executionMode, reasoningEffort, timeoutMs,
     maxSteps: integer(env, 'AGENT_MAX_STEPS', 5, 1, 12),
     maxToolCalls: integer(env, 'AGENT_MAX_TOOL_CALLS', 6, 1, 24),
-    timeoutMs: integer(env, 'AGENT_TIMEOUT_MS', 30000, 1000, 120000),
+    maxRepairs: integer(env, 'AGENT_MAX_REPAIRS', 1, 0, 2),
+    maxToolRetries: integer(env, 'AGENT_MAX_TOOL_RETRIES', 1, 0, 2),
+    resultReserveMs: integer(env, 'AGENT_RESULT_RESERVE_MS', Math.min(2000, Math.floor(timeoutMs / 2)), 0, timeoutMs - 100),
   }
 }
 
