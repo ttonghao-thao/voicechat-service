@@ -378,6 +378,7 @@ sudo docker compose --env-file .env --profile https --profile acme down
 | `GATEWAY_ACCESS_KEYS` | 空，必填 | 1–100 条账号记录组成的 JSON 数组。`owner_id` 为唯一 `user_` 加 1–123 个字母、数字、点、下划线或连字符。`token` 为 24–256 字符的独立随机值。可选 `label` 最多 80 字符。 |
 | `MONITOR_ADMIN_OWNERS` | 空 | 可查询运维信息的 owner ID，逗号分隔，须出现在 `GATEWAY_ACCESS_KEYS` 中。空值表示无运维管理员。 |
 | `MONITOR_CONTENT_ENABLED` | `false` | 是否持久化运维记录正文，接受 `true` 或 `false`。 |
+| `MONITOR_DIAGNOSTICS_ENABLED` | `false` | 是否允许管理员为其授权测试会话单独开启取证，接受 `true` 或 `false`。采集后立即导出，使用 `false` 重启后删除已有专项诊断记录。详情见 [授权会话联合诊断](../voice-evaluation/README.md#授权会话联合诊断)。 |
 | `MONITOR_RETENTION_DAYS` | `30` | 运维记录保留天数，接受 `1`–`365` 的整数。 |
 | `QWEN_AUDIO_LOG_LEVEL` | `info` | 生产使用 `info`，专项诊断使用 `debug`。沿用上游日志等级配置。 |
 | `QWEN_AUDIO_LOG_MAX_BYTES` | `10485760` | Gateway 文件日志和 Compose 服务标准流共享的单文件轮转阈值，接受 1024–1073741824 字节的整数。 |

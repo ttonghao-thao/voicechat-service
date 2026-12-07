@@ -1,5 +1,24 @@
 # 实施计划与验收
 
+## 2026-12-07 生产播报联合诊断
+
+**生产验收受阻。** 使用历史同源 WAV 测试最近三个自然日科技新闻、北京今天天气、TCP 与 UDP 可靠性。Chrome 158 首批和复测各 3 次，桌面 WebKit 26.6 复测 3 次。门户认证为 HTTP 200，Gateway WebSocket 握手和占用状态正常。9/9 尝试均在注入前进入 Sophon Live `unavailable`，收到的非静音输出为零，Monitor 返回 403。因此本轮未取得生产 Tavily 请求、真实天气、Sophon 生成文本或任何生产播放样本。
+
+已授权的历史隔离 Sophon WSS 直连返回 `CERT_HAS_EXPIRED`。TLS 叶证书在北京时间 2026-12-07 18:59:59 到期。生产 Web 门户的外层证书有效至北京时间 12 月 10 日 11:17:04。需核对生产 Gateway 正在配置的 `SOPHON_LIVE_URL` 与同时间连接错误，确认该过期证书是否就是生产失败点。隔离真实 Sophon 候选的知识样本同样在连接阶段阻塞，新闻和天气样本因隔离配置缺业务凭据而未发出。
+
+| 整改 | 验证口径 |
+| --- | --- |
+| Live `pcm_idle` 结束播放段时正常排空 | 旧实现将声学交叠后零 PCM 判成 `native_silence_after_overlap`，立即广播 `playback.clear`，可截断浏览器还未播放的队列。新实现允许该段自然结束，后续 PCM 继续，保留明确停止、取消和切题路径。 |
+| 确认分段与完整结果 | `response.done` 和浏览器 `playback.ended` 分别记录。仅一段回执时保留候选观察，累积已完整渲染分段的字幕覆盖 commentary 后才记录候选交付。字幕复述、真实声学内容与完整性的判定仍来自独立播放轨。 |
+| Native 新闻事实 | 旧版对自由文本主要检查数字是否出现于证据，实体和肯否关系可能改变。新路径在通过发布区间校验后，按同一来源的域名、刊发日期及原题播报，正文细节未核验时明确反馈。固定样本验证过滤窗外文章和不采用虚构的否定句。 |
+| 授权取证 | 同一测试会话通过现有 Monitor 导出 `sessionId`、`turnId`、`delegationId`、`taskId`、增强模型 `callId`、`responseId`、`messageId`。生产 Sophon 内部 `call_id` 须由原生会话和委派映射取得。工具调用、Tavily 原始 JSON、最终文本、commentary、原始 PCM 与播放轨按相同 ID 对照。 |
+
+使用同一新闻 WAV 对隔离 Gateway 执行受控试验。Chrome 和桌面 WebKit 共 2/2 播出受控来源、刊发日和完整标题，2/2 的原始已转发 PCM 与浏览器接收 PCM 的 SHA-256 完全一致，独立 ASR 核对了两条播放轨，未出现清队列。浏览器混音活性约 7.43 秒和 7.48 秒。新闻来源、增强模型和 Sophon 输出均由受控用例提供。
+
+Node 22.22.2 的 `npm test` 通过 82/82，Chrome `npm run test:browser` 通过 5/5，应用 Web 构建和 `git diff --check` 通过。构建保留既有 Zod 注释和包体积告警。
+
+证据根目录为 `state/voice-evaluation/2026-12-07-production-audio/`。线上查看 `chrome-baseline`、`chrome-recheck` 和 `webkit-recheck`。隔离验证查看 `chrome-live-candidate`、`chrome-controlled-final`、`webkit-controlled-final`。物理 iPhone Safari 与耳机、扬声器均未测。正式复验使用原 WAV，检查首轮播报的事实、完整性、连续性和来源，再执行停播、切题、后台结果保留的回归。 [Sophon 服务端整改和联调清单](sophon-live-delivery-remediation.md) · [自动采集与报告](../voice-evaluation/README.md)
+
 ## 原生 Agent Loop 候选与生产准入（2026-12-06）
 
 **生产准入受阻。** 本轮交付原生候选、Gateway 交付整改、隔离容器和脱敏复验记录。当前默认模式为 `legacy`。线上门户仅用于授权的正常语音查询。候选运行、故障注入和回滚均在隔离环境执行。阶段和提交见 [执行记录](../PLANS.md)。

@@ -63,3 +63,21 @@ docker compose -f voice-evaluation/compose.yaml run --rm --build evaluation /res
 | T7 | DOM 消息、事件、浏览器错误、移动布局与截图。 |
 
 用例和报告保存在被 Git 忽略的 `state/`。报告记录工具状态及实质播放，时延首包使用客户端时钟，首音频分布保留提前、缺失和样本数。附件中的 380 条建议规模、真实设备测试、隔离网络故障、压测和安全测试需要各自的数据与环境。
+
+## 授权会话联合诊断
+
+用专用测试 owner，管理员通过现有 `MONITOR_ADMIN_OWNERS` 授权运维访问，部署需启用 `MONITOR_DIAGNOSTICS_ENABLED=true`。常规正文记录可维持 `MONITOR_CONTENT_ENABLED=false`。设置 `VOICE_EVAL_DIAGNOSTICS=1` 后，运行器在麦克风就绪且注入语音前按当前 Web `sessionId` 开启采集。采集最长五分钟、每会话 8 MiB，结束后请求关闭。达到限额或分页截断会记录在报告中。正文、Tavily 响应与 PCM 只写入受现有访问权限和保留策略约束的 Monitor。常规 INFO/DEBUG 只保留关联 ID、计数或时延。导出的文件应保留在私有证据目录。
+
+```sh
+export VOICE_EVAL_URL_FILE=/absolute/private/portal.txt
+export VOICE_EVAL_INPUT_DIR=/absolute/authorized/same-inputs
+export VOICE_EVAL_WHISPER_MODEL=/absolute/models/ggml-small.bin
+export VOICE_EVAL_DIAGNOSTICS=1
+export VOICE_EVAL_SCENARIOS=voice-evaluation/realtime-interaction.json
+node voice-evaluation/run.mjs state/voice-evaluation/chrome TIME-NEWS-DAYS W01 REG-ANALYSIS
+VOICE_EVAL_BROWSER=webkit node voice-evaluation/run.mjs state/voice-evaluation/webkit TIME-NEWS-DAYS W01 REG-ANALYSIS
+```
+
+运行器生成 `report.json` 和 `report.html`。提供 Whisper 模型时会独立转录浏览器播放、浏览器接收和 Sophon Live 原始音轨。每段保留播放队列回执、Web Audio 排程、实际混音活性、静音间隔和清队列位置。原始 PCM 的实际到达时序见 `native-*-timeline.json`，其中含帧字节数、相对就绪时间与转发状态。报告按 `responseId` 比对已转发原始 PCM 和浏览器所收字节的 SHA-256。桌面 WebKit 用移动视口模拟页面尺寸，物理 iPhone、耳机和扬声器需实机证据。
+
+有权读取 Sophon 服务端日志时，将同用例的脱敏事件写入 `sophon.jsonl`。每行携带 `nativeSessionId`、`delegationId`、`callId`、`stage`、`type` 和 `at`。`thinker` 的 `done` 事件记录完整 `text` 与 `finishReason`。报告只关联原生会话 ID 和委派 ID 均匹配的记录。通过 `judgments.json` 记录独立复核的 `completeness`、`facts`、`faultModule` 以及按 `turnId` 索引的 `chainComparisons`，再运行 `report.mjs` 更新。 [Sophon 日志点位](../docs/sophon-live-delivery-remediation.md)

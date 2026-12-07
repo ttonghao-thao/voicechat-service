@@ -2,6 +2,19 @@
 
 规范见 [生产验证方案](docs/production-validation-plan.md)。历史结果见 [验收记录](docs/acceptance.md) 和 [2026-12-05 Live 复验](docs/live-retest-2026-12-05.md)。
 
+## 2026-12-07 生产播报整改
+
+在 `codex/voicechat-native-agent-loop` 的 `69848a1` 继续。保持 Live 原生 Client Delegation、Backend Adapter、ToolLoopAgent、Monitor 和 Playwright 路径。
+
+| 里程碑 | 执行状态 |
+| --- | --- |
+| 同源生产基线 | Chrome 首批及重试、桌面 WebKit 重试覆盖新闻、北京天气、TCP/UDP 知识分析。合计 0/9 注入成功，Gateway 握手后 Sophon 连接均进入 `unavailable`。授权账号的 Monitor 返回 403。 |
+| 链路采集和报告 | 专用测试会话开关已接入现有 Monitor。自动汇总增强模型调用、Tavily 响应、最终文本、commentary、PCM、字幕、浏览器播放及证据缺口。Sophon 内部阶段依赖同会话服务端日志。 |
+| 编码整改和隔离复验 | `d8008b0` 去除由声学交叠和静音推断的浏览器清队列。以同一委派下的 PCM 渲染回执和累计字幕核对交付。Native 新闻播报取自有效来源的标题与刊发日期。节点回归 82/82，Chrome 集成 5/5。 |
+| 恢复目标连接并复验 | 历史隔离 Sophon WSS 证书已过期，要求生产运维核对实际目标和同时间段 Gateway 错误。生产候选发布、同源真实业务回归、iPhone Safari 和耳机/扬声器仍待执行。 |
+
+恢复点为 [本轮验收](docs/acceptance.md#2026-12-07-生产播报联合诊断) 和 [Sophon 专项整改](docs/sophon-live-delivery-remediation.md)。原始证据在 `state/voice-evaluation/2026-12-07-production-audio/`。线上生产读取和语音会话限现有授权，候选在独立本机端口运行。
+
 启动于 2026-12-06，Asia/Shanghai。整改分支为 `codex/voicechat-production-validation`，发布目标为 `ttonghao-thao/voicechat-service` 已有的 `main`。起点 `c5d36eba812827ae7bedc105a184dadadea54342` 已与 GitHub `main` 比对。目标服务使用已授权门户正常取证。故障注入、候选、构建和回滚在隔离环境执行。
 
 ## 原生 Agent Loop 修订续做
