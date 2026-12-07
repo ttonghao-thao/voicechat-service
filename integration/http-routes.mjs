@@ -68,6 +68,16 @@ export function voicechatRoutes(config, monitor, backend) {
       const result = monitor.detail(owner(req), req.params.id)
       return result ? res.json(result) : res.status(404).json({ error: '找不到此轮次。' })
     }))
+    app.post('/api/voicechat/diagnostics/:sessionId', ops((req, res) => {
+      const { sessionId } = req.params
+      if (!/^[\w.:-]{1,180}$/u.test(sessionId)) return res.status(400).json({ error: '会话 ID 无效。' })
+      const capture = monitor.armDiagnostic(owner(req), sessionId)
+      return capture ? res.json(capture) : res.status(409).json({ error: '会话诊断未启用或已达到并发上限。' })
+    }))
+    app.delete('/api/voicechat/diagnostics/:sessionId', ops((req, res) => {
+      monitor.disarmDiagnostic(owner(req), req.params.sessionId)
+      return res.status(204).end()
+    }))
     app.put('/api/voicechat/turns/:id/evaluation', ops((req, res) => {
       const result = monitor.saveEvaluation(owner(req), req.params.id, req.body)
       return result ? res.json(result) : res.status(404).json({ error: '找不到此轮次。' })

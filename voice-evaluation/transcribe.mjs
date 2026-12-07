@@ -14,10 +14,13 @@ for (const name of readdirSync(root)) {
   const scenario = join(dir, 'case.json')
   if (!existsSync(scenario)) continue
   const record = JSON.parse(readFileSync(scenario))
+  const monitorPath = join(dir, 'monitor.json')
+  const nativeAudio = existsSync(monitorPath) ? JSON.parse(readFileSync(monitorPath)).nativeAudio || [] : []
   const targets = [
     ...(record.inputs || []).map(input => input.file),
     ...(record.playback || []).filter(track => track.activeBlocks).map(track => track.file),
     ...(includeReceived ? (record.inbound || []).map(track => track.file) : []),
+    ...(includeReceived ? nativeAudio.map(track => track.file) : []),
   ]
   for (const file of targets) {
     const stem = basename(file, '.wav')

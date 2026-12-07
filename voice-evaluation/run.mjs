@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { chromium } from 'playwright'
+import { chromium, webkit } from 'playwright'
 import { instrumentBrowserAudio } from './browser-audio.mjs'
 import { explorerReady, nextExploration } from './explore.mjs'
 
@@ -31,11 +33,15 @@ function redact(value) {
 }
 mkdirSync(output, { recursive: true, mode: 0o700 })
 const json = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2) + '\n')
-const browser = await chromium.launch({
+const sha256 = pcm => createHash('sha256').update(pcm).digest('hex')
+const engine = process.env.VOICE_EVAL_BROWSER || 'chromium'
+if (!['chromium', 'webkit'].includes(engine)) throw new Error('VOICE_EVAL_BROWSER must be chromium or webkit')
+const browser = await (engine === 'webkit' ? webkit.launch() : chromium.launch({
   channel: process.env.VOICE_EVAL_CHROME === 'bundled' ? undefined : process.env.VOICE_EVAL_CHROME || 'chrome',
   ignoreDefaultArgs: ['--mute-audio'],
   args: ['--use-fake-device-for-media-stream'],
-})
+}))
+const diagnosticsRequested = process.env.VOICE_EVAL_DIAGNOSTICS === '1'
 
 function wav(path, rate, pcm) {
   const header = Buffer.alloc(44)
@@ -88,6 +94,7 @@ const allowed = [
   'role', 'origin', 'reason', 'state', 'content', 'delta', 'code', 'message', 'tool', 'name',
   'callId', 'phase', 'taskId', 'status', 'error',
   'messageId', 'connectionGeneration', 'eventSequence', 'revision', 'followupOf', 'interruptId', 'stopMs', 'renderedPcmMs',
+  'delegationId', 'resultId', 'interruptReason', 'pending',
 ]
 function wireObserver(page) {
   const events = []
@@ -104,7 +111,8 @@ function wireObserver(page) {
   })
   page.on('websocket', socket => {
     const url = new URL(socket.url())
-    events.push({ at: Date.now(), direction: 'browser', type: 'socket.open', path: url.pathname })
+    events.push({ at: Date.now(), direction: 'browser', type: 'socket.open', path: url.pathname,
+      sessionId: url.pathname.endsWith('/api/realtime') ? url.searchParams.get('sessionId') || 'main' : undefined })
     socket.on('close', () => events.push({ at: Date.now(), direction: 'browser', type: 'socket.close', path: url.pathname }))
     socket.on('socketerror', message => errors.push({ at: Date.now(), type: 'socketerror', message: redact(message) }))
     for (const [listener, direction] of [['framereceived','in'], ['framesent','out']]) {
@@ -186,6 +194,7 @@ const currentDOM = frame => frame.evaluate(() => ({
   header: document.querySelector('header')?.innerText,
   messages: [...document.querySelectorAll('.messages article')].map(article => ({
     role: article.classList.contains('user') ? 'user' : 'assistant',
+    messageId: article.dataset.messageId, status: article.dataset.messageStatus,
     className: article.className, text: article.querySelector('.message-body')?.innerText || '',
     interrupted: Boolean(article.querySelector('.interrupted')),
   })),
@@ -207,6 +216,50 @@ async function taskDetails(page, events) {
     )) : []
     return { id, http: response.status(), detail }
   }))
+}
+
+async function collectMonitor(page, sessionId) {
+  const rows = []
+  for (let index = 1; ; index++) {
+    const params = new URLSearchParams({ sessionId, hours: '1', page: String(index) })
+    const response = await page.request.get('/api/voicechat/turns.jsonl?' + params, { timeout: 5000 })
+    if (!response.ok()) return { http: response.status(), rows }
+    const [meta, ...batch] = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
+    rows.push(...batch.filter(row => row.sessionId === sessionId))
+    if (!batch.length || index * 50 >= meta.total) return { http: response.status(), rows, dropped: meta.monitorDropped }
+  }
+}
+
+function saveNativeAudio(dir, turns) {
+  const tracks = []
+  for (const turn of turns) {
+    const batches = turn.events.filter(event => event.type === 'diagnostic.native_pcm')
+    if (!batches.length) continue
+    const chunks = []
+    const frames = []
+    const forwarded = new Map()
+    const sampleRate = batches[0].evidence.sampleRate
+    for (const batch of batches) {
+      for (const frame of batch.evidence.frames) {
+        const { pcm, ...metadata } = frame
+        const bytes = Buffer.from(pcm, 'base64')
+        chunks.push(bytes)
+        frames.push({ ...metadata, responseId: batch.responseId, messageId: batch.messageId, bytes: bytes.length })
+        if (frame.forwarded && batch.responseId) {
+          if (!forwarded.has(batch.responseId)) forwarded.set(batch.responseId, [])
+          forwarded.get(batch.responseId).push(bytes)
+        }
+      }
+      delete batch.evidence.frames
+    }
+    const file = `native-${tracks.length + 1}.wav`
+    const pcm = Buffer.concat(chunks)
+    wav(join(dir, file), sampleRate, pcm)
+    json(join(dir, file.replace('.wav', '-timeline.json')), frames)
+    tracks.push({ file, turnId: turn.id, sampleRate, frames: frames.length, durationMs: pcm.length * 500 / sampleRate,
+      forwarded: [...forwarded].map(([responseId, buffers]) => ({ responseId, sha256: sha256(Buffer.concat(buffers)) })) })
+  }
+  return tracks
 }
 
 async function waitForReply(frame, spec, input, taskProgress) {
@@ -259,6 +312,8 @@ async function voiceCase(context, spec, dir, auth) {
   let mute
   let stopReason = ''
   let screenSaved = false
+  let diagnosticRoute
+  let captureHttp
   const windows = []
   const snapshots = []
   const exploration = []
@@ -266,7 +321,17 @@ async function voiceCase(context, spec, dir, auth) {
     await frame.getByRole('button', { name: controls.on }).first().click({ timeout: 8000 })
     ready = await waitFor(() => events.some(event => event.type === 'audio.append' && event.direction === 'out')
       && events.find(event => event.type === 'voice.ready' && event.direction === 'in'), 12000)
-    if (!ready) throw new Error('等待 voice.ready 和麦克风数据超时')
+    if (!ready) {
+      const lastConnection = events.findLast(event => event.type === 'voice.connection')
+      if (lastConnection?.state === 'unavailable') throw new Error('Sophon 语音连接 unavailable，未注入测试语音')
+      throw new Error('等待 voice.ready 和麦克风数据超时')
+    }
+    const sessionId = events.find(event => event.type === 'socket.open' && event.sessionId)?.sessionId
+    if (diagnosticsRequested && auth.canMonitor && sessionId) {
+      diagnosticRoute = '/api/voicechat/diagnostics/' + encodeURIComponent(sessionId)
+      const arm = await page.request.post(diagnosticRoute, { timeout: 5000, headers: { Origin: baseURL } })
+      captureHttp = arm.status()
+    }
     await sleep(350)
     if (!inputs.length) {
       const start = Date.now()
@@ -299,7 +364,7 @@ async function voiceCase(context, spec, dir, auth) {
         observed = await waitForReply(frame, spec, input, taskProgress)
       }
       windows.push({ start: input.start, end: Date.now(), observed: Boolean(observed), interrupt })
-      snapshots.push(await currentDOM(frame))
+      snapshots.push({ at: Date.now(), ...await currentDOM(frame) })
       if (!observed && interrupt) break
       if (index + 1 < inputs.length && spec.afterTurnDelayMs) {
         await frame.evaluate(() => window.voiceEvaluation.recordPlayback(false))
@@ -330,12 +395,14 @@ async function voiceCase(context, spec, dir, auth) {
       subsequentInputFrames: events.slice(index).filter(event => event.type === 'audio.append').length }
   } catch (error) {
     stopReason = redact(error.message)
+    snapshots.push({ at: Date.now(), ...await currentDOM(frame).catch(() => ({})) })
     if (!screenSaved) {
       await page.screenshot({ path: join(dir, 'portal.png'), timeout: 4000 }).then(() => { screenSaved = true }, () => {})
     }
   }
   const tracks = (await frame.evaluate(() => window.voiceEvaluation.drain())).filter(track => track.chunks.length)
   const playbackClears = await frame.evaluate(() => window.voiceEvaluation.playbackClears())
+  const playbackSources = await frame.evaluate(() => window.voiceEvaluation.playbackSources())
   await frame.evaluate(() => window.voiceEvaluation.close())
   try {
     const details = await taskDetails(page, events)
@@ -343,9 +410,23 @@ async function voiceCase(context, spec, dir, auth) {
   } catch (error) {
     errors.push({ at: Date.now(), type: 'taskDetails', message: redact(error.message) })
   }
+  const sessionId = events.find(event => event.type === 'socket.open' && event.sessionId)?.sessionId
+  if (auth.canMonitor && sessionId && ready) {
+    try {
+      const monitor = await collectMonitor(page, sessionId)
+      const nativeAudio = saveNativeAudio(dir, monitor.rows)
+      json(join(dir, 'monitor.json'), { ...monitor, captureHttp, nativeAudio })
+    } catch (error) {
+      errors.push({ at: Date.now(), type: 'monitor', message: redact(error.message) })
+    } finally {
+      if (captureHttp === 200) await page.request.delete(diagnosticRoute,
+        { timeout: 5000, headers: { Origin: baseURL } }).catch(() => {})
+    }
+  }
   await page.close()
   json(join(dir, 'wire.json'), events.filter(e => e.type !== 'audio.append' || e.signal))
   json(join(dir, 'snapshots.json'), snapshots)
+  json(join(dir, 'playback-sources.json'), playbackSources)
   json(join(dir, 'browser-errors.json'), errors)
   const rendered = tracks.map(({ rate, chunks }, index) => {
     const file = 'playback-' + (index + 1) + '.wav'
@@ -359,7 +440,7 @@ async function voiceCase(context, spec, dir, auth) {
     const rate = stream.rate || (auth.mode === 'live' ? 16000 : 24000)
     const pcm = Buffer.concat(stream.chunks)
     wav(join(dir, file), rate, pcm)
-    return { responseId, rate, file, duration: pcm.length / rate / 2 }
+    return { responseId, rate, file, duration: pcm.length / rate / 2, sha256: sha256(pcm) }
   })
   const active = rendered.flatMap(track => track.blocks.filter(block => block.active).map(block => block.at))
   const interruptionReceipts = playbackClears.map(clear => {
@@ -392,6 +473,9 @@ async function voiceCase(context, spec, dir, auth) {
   if (occupied) {
     state = 'BLOCKED'
     reason = 'client_occupied，请等测试账号的现有会话自行释放'
+  } else if (stopReason.startsWith('Sophon 语音连接 unavailable')) {
+    state = 'BLOCKED'
+    reason = stopReason
   } else if (!ready || stopReason) {
     state = 'FAIL'
     reason = stopReason || '会话未就绪'
@@ -404,7 +488,7 @@ async function voiceCase(context, spec, dir, auth) {
     state = 'FAIL'
     reason = '在场景观察窗口内未确认预期语音响应或打断前提'
   }
-  return { state, reason, inputs, windows, readyMs: ready ? ready.at - readyStart : null, mute,
+  return { state, reason, sessionId, monitorAccess: auth.operations, captureHttp, inputs, windows, readyMs: ready ? ready.at - readyStart : null, mute,
     latency, interruptionReceipts, inbound, exploration, playback: rendered.map(({ blocks, ...track }) => ({ ...track, activeBlocks: blocks.filter(b => b.active).length })), screenshot: screenSaved,
     protocol: Object.fromEntries([...new Set(events.map(event => event.type))].map(type => [type, events.filter(event => event.type === type).length])) }
 }
@@ -462,21 +546,24 @@ async function accessCase(context) {
   const operations = await page.request.get('/api/voicechat/turns?hours=1&page=1')
   const capabilities = status.ok() ? await status.json() : {}
   const stored = profile.ok() ? await profile.json() : {}
+  const health = capabilities.canMonitor ? await page.request.get('/api/voicechat/health') : null
+  const healthState = health?.ok() ? await health.json() : {}
   await page.close()
   const passed = [401,403].includes(response.status()) && status.status() === 200
     && (capabilities.canMonitor ? operations.status() === 200 : operations.status() === 403)
   return { state: passed ? 'PASS' : 'FAIL', reason: '常规未登录及授权访问与当前账号权限一致性',
     anonymous: response.status(), authenticated: status.status(), operations: operations.status(),
-    ...capabilities, publicSearch: stored.publicSearch }
+    ...capabilities, publicSearch: stored.publicSearch, executionMode: healthState.executionMode }
 }
 
-const setup = { baseURL, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 900 } }
+const setup = { baseURL, locale: 'zh-CN', timezoneId: 'Asia/Shanghai',
+  viewport: engine === 'webkit' ? { width: 390, height: 844 } : { width: 1440, height: 900 } }
 const runPath = join(output, 'run.json')
 const run = existsSync(runPath)
   ? JSON.parse(readFileSync(runPath, 'utf8'))
-  : { portal: baseURL, chrome: browser.version(), startedAt: new Date().toISOString(), cases: [] }
+  : { portal: baseURL, browser: engine, chrome: browser.version(), startedAt: new Date().toISOString(), cases: [] }
 try {
-  if (run.portal !== baseURL || run.chrome !== browser.version()) {
+  if (run.portal !== baseURL || (run.browser || 'chromium') !== engine || run.chrome !== browser.version()) {
     throw new Error('Use a new result directory for a different portal or browser')
   }
   const check = await browser.newContext(setup)
@@ -523,7 +610,17 @@ try {
     }
   }
   run.finishedAt = new Date().toISOString()
+  if (process.env.VOICE_EVAL_WHISPER_MODEL) {
+    try {
+      execFileSync(process.execPath, [fileURLToPath(new URL('./transcribe.mjs', import.meta.url)), output, '--received'],
+        { stdio: ['ignore', 'inherit', 'inherit'] })
+    } catch {
+      run.transcription = 'failed'
+      process.exitCode = 1
+    }
+  }
   json(runPath, run)
+  execFileSync(process.execPath, [fileURLToPath(new URL('./report.mjs', import.meta.url)), output])
 } catch (error) {
   console.error(redact(error.message))
   process.exitCode = 1

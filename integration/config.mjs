@@ -153,6 +153,7 @@ export function loadConfig(env = process.env) {
     monitor: {
       adminOwners,
       includeContent: flag(env, 'MONITOR_CONTENT_ENABLED', false),
+      diagnosticsEnabled: flag(env, 'MONITOR_DIAGNOSTICS_ENABLED', false),
       retentionDays: integer(env, 'MONITOR_RETENTION_DAYS', 30, 1, 365),
     },
     defaults: {

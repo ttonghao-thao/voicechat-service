@@ -11,7 +11,6 @@ const playbackStartToleranceMs = 150
 const playbackEchoTailMs = 300
 const captionSettleMs = 350
 const captionRestartArrivalMs = 150
-const acousticOverlapMs = 300
 const inputQuietMs = 450
 const deliveryPollMs = 100
 const maxPendingResults = 8
@@ -20,6 +19,8 @@ const validId = value => typeof value === 'string' && /^[\w.:-]{1,180}$/.test(va
 const clip = (value, limit) => typeof value === 'string' ? [...value.trim()].slice(0, limit).join('') : ''
 const terminal = new Set(['completed', 'failed', 'cancelled'])
 const captionKey = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+const resultCaptionKey = text => text.normalize('NFKC').toLowerCase()
+  .replace(/[\s。！？、；，…“”‘’《》]|[.!?,;:](?!\d)/gu, '')
 const sentenceEnd = /[。！？.!?]\s*$/u
 const terminalMessage = new Set(['completed', 'interrupted', 'failed'])
 const observingDelivery = new Set(['sent', 'acknowledged', 'audio_observed'])
@@ -116,6 +117,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
     let enabledTools = []
     let generation = null
     let readyCount = 0
+    const nativeSessions = new WeakMap()
 
     function record(turn, type, data = {}, key) {
       monitor.record(turn, type, data, key)
@@ -124,10 +126,37 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       // existing access-controlled monitor policy, never through log levels.
       const { task, transcript, answer, sources, ...metadata } = data
       logger[infoEvents.has(type) ? 'info' : 'debug'](type, {
-        ownerId, sessionId, turnId: turn.id, connectionGeneration: turn.connectionGeneration, ...metadata,
+        ownerId, sessionId, turnId: turn.id, connectionGeneration: turn.connectionGeneration,
+        nativeSessionId: turn.nativeSessionId, delegationId: turn.delegationId, taskId: turn.taskId, ...metadata,
         ...(typeof answer === 'string' ? { answerChars: answer.length } : {}),
         ...(Array.isArray(sources) ? { sourceCount: sources.length } : {}),
       })
+    }
+
+    const diagnosticEnabled = () => monitor.diagnosticEnabled?.(ownerId, sessionId)
+    function capture(turn, point, details, links) {
+      monitor.captureDiagnostic(turn, point, details, {
+        sessionId, turnId: turn.id, connectionGeneration: turn.connectionGeneration,
+        nativeSessionId: turn.nativeSessionId, delegationId: turn.delegationId, taskId: turn.taskId, ...links,
+      })
+    }
+
+    function flushNativePcm(g) {
+      const batch = g.nativePcm
+      g.nativePcm = null
+      if (batch) capture(batch.turn, 'native_pcm', { sampleRate: g.frontend.provider.outputSampleRate, frames: batch.frames },
+        { responseId: batch.responseId, messageId: batch.messageId })
+    }
+
+    function captureNativePcm(g, event) {
+      const response = g.responses.get(event.responseId)
+      const turn = response?.turn || g.turn
+      if (!turn) return
+      if (g.nativePcm && (g.nativePcm.turn !== turn || g.nativePcm.responseId !== event.responseId)) flushNativePcm(g)
+      g.nativePcm ??= { turn, responseId: event.responseId, messageId: response?.message?.messageId, frames: [] }
+      g.nativePcm.frames.push({ at: Date.now(), sinceReadyMs: Math.round(performance.now() - g.readyMono),
+        pcm: event.pcm, forwarded: event.forwarded, discarded: event.discarded, duplicate: event.duplicate })
+      if (g.nativePcm.frames.length >= 10) flushNativePcm(g)
     }
 
     function newTurn(g, observation, { at = clock.now().valueOf(), mono = performance.now() } = {}) {
@@ -135,7 +164,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         finishAnswer(g, g.turn)
       }
       const turn = {
-        id: randomUUID(), ownerId, sessionId, connectionGeneration: g.id,
+        id: randomUUID(), ownerId, sessionId, connectionGeneration: g.id, nativeSessionId: g.nativeSessionId,
         mode: g.mode, model: config.sophon.model, startedAt: at, startedMono: mono,
         timeZone: settings.timeZone || null, timeZoneSource: settings.timeZoneSource, asr: 'unobserved', observation,
         behavior: 'unknown', status: 'observing', tools: new Set(),
@@ -237,6 +266,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         }
       }
       publishCaption(g, caption, 'final')
+      if (diagnosticEnabled() && caption.raw.trim()) capture(caption.turn, 'input_transcript',
+        { raw: caption.raw, aligned: caption.text }, { messageId: caption.message.messageId })
       if (caption.text.trim()) record(caption.turn, 'voice.input.transcript')
       if (generation === g && !caption.commandHandled && caption.turn === g.turn && caption.inputSequence === g.inputSequence) {
         const key = captionKey(caption.text)
@@ -410,9 +441,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       if (generation !== g || g.signal.aborted || !isActive() || getFrontend() !== g.frontend
         || g.delegations.get(entry.id) !== entry || !['pending', 'deferred'].includes(entry.delivery)) return false
       const eventId = `commentary_${randomUUID()}`
+      const content = clip(answer, 2600)
       const wire = g.frontend.send({
         type: 'session.commentary.append', event_id: eventId, delegation_id: entry.id,
-        content: clip(answer, 2600),
+        content,
       })
       if (!wire) {
         record(entry.turn, 'sophon.result.send_failed', { delegationId: entry.id, taskId: entry.taskId })
@@ -421,18 +453,28 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       setDelivery(entry, 'sent')
       if (entry.taskId) g.lastSentResult = entry
       entry.clientEventId = eventId
+      entry.commentaryKey = resultCaptionKey(content)
       entry.sentInputSequence = g.inputSequence
       entry.followup = entry.resumeRequested || (g.semanticTurn && g.semanticTurn !== entry.turn)
       entry.turn.resultSentAt = Date.now()
       entry.turn.sentMono = performance.now()
       smallSet(g.receipts, eventId, entry, 512)
       g.liveResult = entry
+      if (diagnosticEnabled()) capture(entry.turn, 'commentary', { content }, { clientEventId: eventId, resultId: entry.resultId })
       record(entry.turn, 'sophon.result.sent', { delegationId: entry.id, taskId: entry.taskId, clientEventId: eventId,
         resultId: entry.resultId, businessStatus: entry.turn.businessStatus,
-        commentaryChars: clip(answer, 2600).length,
+        commentaryChars: content.length,
         sinceInputEndedMs: entry.turn.endedMono === undefined ? undefined : Math.round(entry.turn.sentMono - entry.turn.endedMono) })
-      const timer = setTimeout(() => {
+      const observationMs = Math.min(turnIdleMs, config.live.deliveryTtlMs)
+      const observeDelivery = () => {
         if (generation !== g || !observingDelivery.has(entry.delivery)) return
+        const elapsed = performance.now() - (entry.lastDeliveryProgressMono ?? entry.turn.sentMono)
+        if (elapsed < observationMs) {
+          const timer = setTimeout(observeDelivery, observationMs - elapsed)
+          timer.unref()
+          g.resultTimers.set(entry, timer)
+          return
+        }
         if (!entry.followupAudioObserved) {
           record(entry.turn, 'sophon.result.no_followup_audio', {
             delegationId: entry.id, taskId: entry.taskId,
@@ -440,8 +482,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           })
         }
         failDelivery(g, entry, !entry.acknowledged ? 'ack_unconfirmed'
-          : !entry.followupAudioObserved ? 'no_followup_audio' : 'playback_unconfirmed')
-      }, Math.min(turnIdleMs, config.live.deliveryTtlMs))
+          : !entry.followupAudioObserved ? 'no_followup_audio'
+            : entry.renderedCaption ? 'result_alignment_unconfirmed' : 'playback_unconfirmed')
+      }
+      const timer = setTimeout(observeDelivery, observationMs)
       g.resultTimers.set(entry, timer)
       timer.unref()
       return true
@@ -477,11 +521,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function updateDeliveryObservation(g, entry) {
       if (!observingDelivery.has(entry.delivery)) return
-      if (entry.acknowledged && entry.candidatePlayback === 'completed') {
+      if (entry.acknowledged && entry.commentaryKey && entry.renderedCaption?.includes(entry.commentaryKey)) {
         setDelivery(entry, 'playback_completed')
         closeDelivery(g, entry)
         record(entry.turn, 'backend.delivery.playback_completed', { taskId: entry.taskId, delegationId: entry.id,
-          resultId: entry.resultId, attribution: 'candidate', textAlignment: 'unknown' })
+          resultId: entry.resultId, responseId: entry.lastRenderedResponseId, attribution: 'candidate', textAlignment: 'caption_match' })
         if (entry.clarificationMatched && entry.clarification?.missingFields?.length) {
           g.pendingClarification = {
             originalTask: entry.weatherContinuation?.originalTask || entry.transcript || entry.task,
@@ -675,6 +719,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         offsetMs: Number.isFinite(event.offsetMs) ? event.offsetMs : undefined,
         hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript), taskChars: task.length,
       }, `delegation:${id}`)
+      if (diagnosticEnabled()) capture(turn, 'delegation', { task: delegation.task, alignedTranscript: transcript },
+        { delegationId: id, nativeEventId: validId(event.eventId) ? event.eventId : undefined })
       if (intent === 'cancel' || (intent === 'resume' && handleInteraction(g, 'resume'))) {
         turn.status = 'observed'
         if (intent === 'cancel') {
@@ -779,6 +825,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             && item.entry.turn.tools.has('get_weather') && ['success', 'partial'].includes(item.entry.turn.businessStatus))
             .map(item => item.entry.transcript || item.entry.task),
           role: { name: settings.name, instructions: settings.instructions, style: settings.style },
+          diagnosticEnabled,
+          capture: (point, details, links) => capture(turn, point, details, links),
           markPrivate: () => { g.privateKnowledge = true },
           isPrivate: () => g.privateKnowledge,
           record(type, details) {
@@ -798,6 +846,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               if (details.tool === 'web_search' && ['error', 'not_found'].includes(details.status)) entry.searchStopped = true
             }
             if (type === 'backend.result.ready' || type === 'backend.result.failed') {
+              if (diagnosticEnabled()) capture(turn, 'backend_result',
+                { answer: details.answer, sources: details.sources, status: details.businessStatus })
               turn.businessStatus = details.businessStatus
               turn.branch = details.branch
               turn.answer = details.answer
@@ -899,7 +949,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         // Acoustic evidence can make a new PCM segment ambiguous without
         // invalidating the submitted result or any matching late ACK.
         const newerInput = candidate && g.inputSequence !== candidate.sentInputSequence && g.liveTurn !== candidate.turn
-        const liveResult = candidate && !newerInput && performance.now() - candidate.turn.sentMono < turnIdleMs ? candidate : null
+        const liveResult = candidate && !newerInput
+          && performance.now() - (candidate.lastDeliveryProgressMono ?? candidate.turn.sentMono) < turnIdleMs ? candidate : null
         const liveTurn = liveResult?.turn || (recentSpeech ? g.liveTurn : null)
         const turn = continued || liveTurn
           || (g.turn && Date.now() - (g.turn.endedAt || g.turn.startedAt) < turnIdleMs ? g.turn : null)
@@ -918,7 +969,6 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               smallSet(g.assistantMessages, observed.id, message)
             }
             Object.assign(response, { message, baseContent: message.content, text: '' })
-            g.nativeOutput = { id: responseId, startedMono: performance.now() }
             event.__voiceLivePresentation = { turnId: observed.id, taskId: liveResult?.taskId || null }
           }
           smallSet(g.responses, responseId, response)
@@ -955,6 +1005,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       if (g.mode === 'live' && response && event.type === 'response.output_audio_transcript.delta') {
         response.caption = ((response.caption || '') + event.delta).slice(-512)
         response.text = (response.text + event.delta).slice(0, 3000)
+        if (diagnosticEnabled()) capture(response.turn, 'output_caption', { delta: event.delta },
+          { responseId: id, messageId: response.message.messageId })
         publishMessage(g, response.turn, response.message, {
           content: joinText(response.baseContent, response.text).slice(0, 3200), status: 'streaming', pending: true,
           responseId: id, ...(response.liveResult ? { taskId: response.liveResult.taskId, delegationId: response.liveResult.id,
@@ -967,6 +1019,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (g.mode === 'live') {
           response.playbackQueued = true
           response.receivedPcmMs = (response.receivedPcmMs || 0) + (event.__sophonPcmMs || 0)
+          if (response.liveResult) response.liveResult.lastDeliveryProgressMono = performance.now()
         }
         if (voiced && g.mode === 'live') g.lastLiveOutputMono = performance.now()
         if (!response.voiced && voiced) {
@@ -991,8 +1044,6 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         record(turn, 'voice.output.transcript', { responseId: id })
       } else if (event.type === 'response.done') {
         if (g.mode === 'live') {
-          if (g.nativeOutput?.id === id) g.nativeOutput = null
-          if (liveMedia?.reason === 'native_silence_after_overlap') clearLivePlayback(g, liveMedia.reason, turn)
           response.outputClosed = true
           const status = event.response?.status === 'cancelled' ? 'interrupted'
             : g.active?.turn === turn ? 'waiting_tool' : 'streaming'
@@ -1000,7 +1051,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           scheduleClose(g, turn)
         }
         record(turn, 'voice.output.generated', {
-          responseId: id, status: event.response?.status,
+          responseId: id, messageId: response.message?.messageId, status: event.response?.status,
           ...(liveMedia ? { liveMedia } : {}),
         })
       } else if (event.type === 'response.interrupted') {
@@ -1049,6 +1100,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const g = generation
       generation = null
       if (!g) return
+      flushNativePcm(g)
       logger.info('voicechat.session.disconnected', { ownerId, sessionId, connectionGeneration: g.id, mode: g.mode,
         durationMs: Math.round(performance.now() - g.readyMono), asr: g.asrObserved ? 'observed' : 'unobserved' })
       clearTimeout(g.captionTimer)
@@ -1111,15 +1163,17 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         generation = {
           id: frontend.connectionId, mode: frontend.provider.key === providerKey('realtime') ? 'realtime' : 'live',
           readyMono: performance.now(), readyAt: clock.now().valueOf(),
+          nativeSessionId: nativeSessions.get(frontend),
           frontend, controller, signal: controller.signal, delegations: new Map(), calls: new Map(), receipts: new Map(),
           items: new Map(), continuations: new Map(), responses: new Map(), transcriptEvents: new Map(),
           transcriptRanges: new Map(), playbackWindows: new Map(),
           assistantMessages: new Map(), messageSequence: 0, captionWatermark: 0, deliveries: new Map(),
           timers: new Map(), resultTimers: new Map(), history: [], voiceMs: 0, gapMs: 0, inputSequence: 0, privateKnowledge: false,
         }
+        frontend.protocol?.setDiagnosticObserver?.(diagnosticEnabled)
         observeSophon?.(generation.mode, 'ready')
         logger.info('voicechat.session.ready', { ownerId, sessionId, connectionGeneration: generation.id,
-          mode: generation.mode, model: config.sophon.model, inputSampleRate: frontend.provider.inputSampleRate,
+          nativeSessionId: generation.nativeSessionId, mode: generation.mode, model: config.sophon.model, inputSampleRate: frontend.provider.inputSampleRate,
           timeZone: settings.timeZone, timeZoneSource: settings.timeZoneSource, asr: 'unobserved', reconnect: ++readyCount > 1 })
       },
       onDisconnected: disconnected,
@@ -1144,10 +1198,6 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             g.frontend.protocol?.resumeAfterInput?.()
           }
           g.voiceMs += durationMs
-          // A reply can start while the original utterance is still arriving.
-          // Only input that began during the output can establish a barge-in.
-          if (g.mode === 'live' && g.voiceMs >= acousticOverlapMs && g.nativeOutput
-            && g.voiceStart.mono >= g.nativeOutput.startedMono) g.frontend.protocol?.observeOverlap?.()
           g.gapMs = 0
           g.lastVoice = { at: clock.now().valueOf(), mono: performance.now() }
           if (g.firstInputVoiceMono === undefined && g.voiceMs >= 120) {
@@ -1178,14 +1228,26 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       },
       onProviderEvent(event) {
         const g = generation
-        if (!g) return event.type.startsWith('sophon.')
         if (['session.created', 'session.updated'].includes(event.type) && validId(event.session?.id)) {
-          logger.debug('sophon.session.observed', { ownerId, sessionId, connectionGeneration: g.id,
+          const frontend = getFrontend()
+          if (frontend) nativeSessions.set(frontend, event.session.id)
+          if (g && g.frontend === frontend) g.nativeSessionId = event.session.id
+          logger.debug('sophon.session.observed', { ownerId, sessionId, connectionGeneration: frontend?.connectionId,
             nativeSessionId: event.session.id, type: event.type })
-        } else if (g.mode === 'live' && event.type === 'sophon.delegation') {
+        }
+        if (!g) return event.type.startsWith('sophon.')
+        if (g.mode === 'live' && event.type === 'sophon.delegation') {
           onDelegation(g, event)
         } else if (g.mode === 'live' && event.type === 'sophon.input_transcript') {
           observeCaption(g, event)
+        } else if (g.mode === 'live' && event.type === 'sophon.output.pcm') {
+          captureNativePcm(g, event)
+        } else if (g.mode === 'live' && event.type === 'sophon.output.caption') {
+          const response = g.responses.get(event.responseId)
+          const turn = response?.turn || g.turn
+          if (turn) capture(turn, 'native_caption', { delta: event.delta, startMs: event.startMs,
+            endMs: event.endMs, discarded: event.discarded },
+          { responseId: event.responseId, messageId: response?.message?.messageId })
         } else if (g.mode === 'live' && event.type === 'sophon.playback.boundary') {
           if (g.turn) record(g.turn, 'voice.playback.boundary', {
             reason: event.reason, discardedFrames: event.discardedFrames, silenceMs: event.silenceMs,
@@ -1257,24 +1319,28 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             window.ended ??= performance.now()
             if (g.livePlayback === id) g.livePlayback = null
           }
-          if (response.liveResult && phase === 'completed' && response.voiced && response.renderedPcmMs > 0) {
+          if (response.liveResult && phase === 'completed' && response.voiced && response.renderedPcmMs > 0
+            && response.renderedPcmMs + 5 >= response.receivedPcmMs) {
             const entry = response.liveResult
-            entry.candidatePlayback = phase
+            entry.renderedCaption = ((entry.renderedCaption || '') + resultCaptionKey(response.text)).slice(-6000)
+            entry.lastRenderedResponseId = id
+            entry.lastDeliveryProgressMono = performance.now()
             const missing = entry.clarification?.missingFields || []
-            entry.clarificationMatched = (missing.includes('city')
+            entry.clarificationMatched ||= (missing.includes('city')
               && /(?:哪个|哪座|什么).{0,5}(?:城市|地方)|which (?:city|location)/iu.test(response.text))
               || (missing.includes('date') && /哪[一几]?天|哪日|which (?:day|date)/iu.test(response.text))
             updateDeliveryObservation(g, entry)
           }
           if (phase === 'interrupted') {
             response.invalidated = true
+            if (response.liveResult && observingDelivery.has(response.liveResult.delivery)) response.liveResult.renderedCaption = ''
             publishMessage(g, response.turn, response.message, { content: response.message.content,
               status: 'interrupted', responseId: id, reason: 'browser_stop_receipt' })
           }
           if (response.playbackEnded && response.outputClosed) scheduleClose(g, response.turn)
         }
         if (response?.turn && (phase === 'received' || phase === 'queued')) {
-          record(response.turn, `voice.playback.${phase}`, { responseId: id })
+          record(response.turn, `voice.playback.${phase}`, { responseId: id, messageId: response.message?.messageId })
           return true
         }
         if (!response?.turn || (!response.voiced && phase !== 'interrupted')) return
@@ -1293,7 +1359,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         } else {
           if (turn.behavior === 'unknown' || turn.behavior === 'direct_response') turn.behavior = 'interrupted'
         }
-        record(turn, `voice.playback.${phase}`, { responseId: id, resultLinked: response.resultSpeech,
+        record(turn, `voice.playback.${phase}`, { responseId: id, messageId: response.message?.messageId, resultLinked: response.resultSpeech,
           interruptId: response.interruptId,
           ...(g.mode === 'live' ? { playback: playbackEvidence(response) } : {}),
           clientStopMs: phase === 'interrupted' && Number.isFinite(details.stopMs) && details.stopMs >= 0 && details.stopMs <= 10000

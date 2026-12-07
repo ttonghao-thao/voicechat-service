@@ -3,7 +3,6 @@ import { openAiCompatibleProtocol } from 'qwen-audio-agent/realtime-provider'
 import { pcmActivity } from './audio.mjs'
 
 const playbackIdleMs = 300
-const overlapEvidenceMs = 650
 export const sophonLiveMedia = Symbol('Sophon Live media')
 
 export function createLiveProtocol(rate, { emit } = {}) {
@@ -11,6 +10,7 @@ export function createLiveProtocol(rate, { emit } = {}) {
   let silenceMs = 0
   let hold = null
   let earlyText = ''
+  let diagnosticEnabled
   const outputIds = new Set()
 
   function repeated(event) {
@@ -57,10 +57,6 @@ export function createLiveProtocol(rate, { emit } = {}) {
       if (silenceMs >= playbackIdleMs && hold.hasNewInput) return [releaseHold()]
       return []
     }
-    if (segment?.overlapAt !== undefined && silenceMs >= playbackIdleMs
-      && performance.now() - segment.overlapAt < overlapEvidenceMs) {
-      return finish('native_silence_after_overlap', 'cancelled')
-    }
     if (silenceMs >= playbackIdleMs) return finish('pcm_idle')
     if (!segment && !nonZero) return []
     const events = []
@@ -92,15 +88,13 @@ export function createLiveProtocol(rate, { emit } = {}) {
     responseCreate: () => null,
     responseCancel: () => null,
     conversationItemCreate: () => null,
-    observeOverlap() {
-      if (segment) segment.overlapAt = performance.now()
-    },
     resumeAfterInput() {
       if (!hold) return
       hold.hasNewInput = true
       if (silenceMs >= playbackIdleMs) emit?.(releaseHold())
     },
     outputIdle: () => !segment && (!hold || silenceMs >= playbackIdleMs),
+    setDiagnosticObserver(enabled) { diagnosticEnabled = enabled },
     interruptPlayback({ stop, reason = 'client_stop' } = {}) {
       if (!stop) return null
       silenceMs = 0
@@ -123,16 +117,32 @@ export function createLiveProtocol(rate, { emit } = {}) {
           return { type: 'sophon.commentary.ack', clientEventId: event.client_event_id, eventId: event.event_id }
         case 'session.input_transcript.delta':
           return { type: 'sophon.input_transcript', delta: event.delta, startMs: event.start_ms, endMs: event.end_ms, eventId: event.event_id }
-        case 'session.output_audio.delta':
-          return repeated(event) ? null : output(event.delta)
+        case 'session.output_audio.delta': {
+          const previousId = segment?.id
+          const discarded = Boolean(hold)
+          const duplicate = repeated(event)
+          const events = duplicate ? [] : output(event.delta)
+          if (diagnosticEnabled?.() && typeof event.delta === 'string') {
+            const delta = events.find(item => item.type === 'response.output_audio.delta')
+            events.push({ type: 'sophon.output.pcm', pcm: event.delta, duplicate, forwarded: Boolean(delta),
+              responseId: delta?.response_id || previousId, discarded })
+          }
+          return events
+        }
         case 'session.output_transcript.delta': {
-          if (typeof event.delta !== 'string' || repeated(event) || hold) return null
+          if (typeof event.delta !== 'string' || repeated(event)) return null
+          const events = diagnosticEnabled?.() ? [{
+            type: 'sophon.output.caption', responseId: segment?.id, delta: event.delta,
+            startMs: event.start_ms, endMs: event.end_ms, discarded: Boolean(hold),
+          }] : []
+          if (hold) return events
           if (!segment) {
             earlyText = (earlyText + event.delta).slice(-256)
-            return null
+            return events
           }
           segment.transcript = (segment.transcript + event.delta).slice(0, 3000)
-          return { type: 'response.output_audio_transcript.delta', response_id: segment.id, delta: event.delta.slice(0, 256) }
+          events.push({ type: 'response.output_audio_transcript.delta', response_id: segment.id, delta: event.delta.slice(0, 256) })
+          return events
         }
         case 'response.done':
         case 'sophon.playback.boundary':

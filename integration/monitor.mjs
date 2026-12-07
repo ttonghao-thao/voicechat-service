@@ -13,6 +13,22 @@ export function redact(value, limit = 1500) {
   return typeof value === 'string' ? value.replace(secretPattern, '[已脱敏]').trim().slice(0, limit) : ''
 }
 
+function diagnosticJson(value, audio) {
+  return JSON.stringify(value, (key, item) => {
+    if (/^(?:authorization|cookie|api[_-]?key|password|secret|access[_-]?token)$/iu.test(key)) return '[已脱敏]'
+    if (typeof item !== 'string' || (audio && key === 'pcm')) return item
+    if (key === 'url') {
+      const address = URL.parse(item)
+      if (address && ['http:', 'https:'].includes(address.protocol) && !address.username && !address.password) {
+        address.search = ''
+        address.hash = ''
+        return address.href
+      }
+    }
+    return item.replace(secretPattern, '[已脱敏]')
+  })
+}
+
 const behavior = z.enum(['direct_response', 'delegation', 'function_call', 'no_response', 'interrupted', 'unknown'])
 export const evaluationSchema = z.strictObject({
   sampleId: z.string().trim().max(80).default(''),
@@ -30,6 +46,7 @@ const filterSchema = z.object({
   mode: z.enum(['live', 'realtime']).optional(),
   tool: z.enum(toolNames).optional(),
   status: z.enum(['observing', 'observed', 'success', 'error', 'cancelled', 'disconnected']).optional(),
+  sessionId: z.string().regex(/^[\w.:-]{1,180}$/u).optional(),
   page: z.coerce.number().int().min(1).max(100000).default(1),
 })
 
@@ -123,6 +140,7 @@ export function createMonitor(stateDir, config, { warn = () => {} } = {}) {
       UPDATE evaluations SET data=json_set(data,'$.note','');
       UPDATE events SET data=json_remove(data,'$.task','$.transcript','$.answer','$.sources');`)
   }
+  if (!config.diagnosticsEnabled) db.exec("DELETE FROM events WHERE type LIKE 'diagnostic.%'")
   const prune = db.prepare('DELETE FROM turns WHERE started < ?')
   prune.run(now - config.retentionDays * dayMs)
   const pruneTimer = setInterval(() => {
@@ -138,6 +156,14 @@ export function createMonitor(stateDir, config, { warn = () => {} } = {}) {
   let dropped = 0
   let scheduled = null
   let closed = false
+  const diagnostics = new Map()
+  const diagnosticKey = (ownerId, sessionId) => JSON.stringify([ownerId, sessionId])
+  const diagnosticSession = (ownerId, sessionId) => {
+    const key = diagnosticKey(ownerId, sessionId)
+    const capture = diagnostics.get(key)
+    if (capture && capture.expiresAt <= Date.now()) diagnostics.delete(key)
+    return diagnostics.get(key)
+  }
 
   const flush = () => {
     if (scheduled) clearImmediate(scheduled)
@@ -186,6 +212,32 @@ export function createMonitor(stateDir, config, { warn = () => {} } = {}) {
     scheduled ??= setImmediate(flush)
   }
 
+  function armDiagnostic(ownerId, sessionId) {
+    if (!config.diagnosticsEnabled) return null
+    for (const [key, capture] of diagnostics) {
+      if (capture.expiresAt <= Date.now()) diagnostics.delete(key)
+    }
+    const key = diagnosticKey(ownerId, sessionId)
+    if (!diagnostics.has(key) && diagnostics.size >= 16) return null
+    const capture = { expiresAt: Date.now() + 5 * 60_000, bytes: 0, truncated: false }
+    diagnostics.set(key, capture)
+    return { expiresAt: capture.expiresAt }
+  }
+
+  function captureDiagnostic(turn, point, details, links) {
+    const capture = diagnosticSession(turn.ownerId, turn.sessionId)
+    if (!capture || capture.truncated) return
+    const json = diagnosticJson(details, point === 'native_pcm')
+    const size = Buffer.byteLength(json)
+    capture.bytes += size
+    if (capture.bytes > 8 * 1024 * 1024 || size > 256 * 1024) {
+      capture.truncated = true
+      record(turn, 'diagnostic.truncated', { ...links, point })
+      return
+    }
+    record(turn, 'diagnostic.' + point, { ...links, evidence: JSON.parse(json) })
+  }
+
   const loadProfile = db.prepare('SELECT profile FROM profiles WHERE owner=?')
   const saveProfile = db.prepare('INSERT INTO profiles VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET profile=excluded.profile')
   const deleteProfile = db.prepare('DELETE FROM profiles WHERE owner=?')
@@ -200,6 +252,7 @@ export function createMonitor(stateDir, config, { warn = () => {} } = {}) {
     const args = [ownerId, Date.now() - filters.hours * 3600 * 1000]
     if (filters.mode) { where.push('turns.mode = ?'); args.push(filters.mode) }
     if (filters.status) { where.push('turns.status = ?'); args.push(filters.status) }
+    if (filters.sessionId) { where.push("json_extract(turns.data, '$.sessionId') = ?"); args.push(filters.sessionId) }
     if (filters.tool) {
       where.push('EXISTS(SELECT 1 FROM events WHERE turn_id=turns.id AND tool=?)')
       args.push(filters.tool)
@@ -235,7 +288,9 @@ export function createMonitor(stateDir, config, { warn = () => {} } = {}) {
   }
 
   return {
-    record, profile, flush, list, detail,
+    record, profile, flush, list, detail, armDiagnostic, captureDiagnostic,
+    diagnosticEnabled: (ownerId, sessionId) => Boolean(diagnosticSession(ownerId, sessionId)),
+    disarmDiagnostic: (ownerId, sessionId) => diagnostics.delete(diagnosticKey(ownerId, sessionId)),
     saveProfile(ownerId, value) { saveProfile.run(ownerId, JSON.stringify(profileSchema.parse(value))) },
     resetProfile: ownerId => deleteProfile.run(ownerId),
     saveEvaluation(ownerId, id, input) {

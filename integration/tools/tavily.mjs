@@ -224,16 +224,17 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
     start_date: addDays(window.first || range.start.slice(0, 10), -1),
     end_date: addDays(window.through || range.end.slice(0, 10), 1),
   } : {}
+  const request = {
+    query, search_depth: 'basic', max_results: 3,
+    ...(news ? { topic: 'news' } : {}),
+    ...dates, include_published_date: true, ...(window ? { filter_by_published_date: true } : {}),
+    include_answer: false, include_raw_content: false,
+  }
+  if (ctx.diagnosticEnabled?.()) ctx.capture?.('tavily_request', request)
   const payload = await fetchJson(fetchImpl, config.url, {
-    signal: ctx.signal,
-    headers: { Authorization: `Bearer ${config.key}` },
-    json: {
-      query, search_depth: 'basic', max_results: 3,
-      ...(news ? { topic: 'news' } : {}),
-      ...dates, include_published_date: true, ...(window ? { filter_by_published_date: true } : {}),
-      include_answer: false, include_raw_content: false,
-    },
+    signal: ctx.signal, headers: { Authorization: `Bearer ${config.key}` }, json: request,
   })
+  if (ctx.diagnosticEnabled?.()) ctx.capture?.('tavily_response', payload)
   if (!Array.isArray(payload?.results)) throw invalidResponse('Tavily')
   const sources = payload.results.flatMap(item => {
     const url = publicUrl(item?.url)
@@ -245,7 +246,7 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
       : []
   }).slice(0, 3)
   const evidence = { fetchedAt: ctx.clock.now().toISOString(), publicationRange: range, timezone: timeZone,
-    dateMeaning: 'source_publication' }
+    dateMeaning: 'source_publication', ...(news && { topic: 'news' }) }
   if (fact === 'quote' || fact === 'close') {
     // Tavily excerpts do not provide structured, exchange-attributed quotes.
     // Keep source metadata for audit and withhold unverified prices from speech.

@@ -57,6 +57,64 @@ test('Gateway reports authorized passive dependency health separately from adapt
   assert.doesNotMatch(JSON.stringify(observed), /fixture|127\.0\.0\.1/u)
 })
 
+test('authorized Monitor captures a news trace and commentary without exposing it to another owner', async t => {
+  const now = new Date()
+  const publishedAt = new Date(now.valueOf() - 60_000).toISOString()
+  const { upstream, origin, request } = await create(t, {
+    AGENT_EXECUTION_MODE: 'native', MONITOR_DIAGNOSTICS_ENABLED: 'true', TAVILY_API_KEY: 'test-tavily',
+  }, async (url, options) => {
+    if (new URL(url).hostname !== 'api.tavily.com') return fetch(url, options)
+    return Response.json({ results: [
+      { title: '新设备已发布', url: 'https://example.com/report?access_token=sample', content: '供应商发布新设备。', published_date: publishedAt },
+      { title: '范围外文章', url: 'https://example.com/old', content: '旧条目。', published_date: '2020-01-01' },
+    ] })
+  }, { now: () => now })
+  const path = '/api/voicechat/diagnostics/news-trace'
+  assert.equal((await authRequest(origin, ownerB)(path, { method: 'POST' })).status, 403)
+  assert.equal((await request(path, { method: 'POST' })).status, 200)
+  const client = await connectVoice(t, origin, ownerA, 'news-trace')
+  const native = upstream.connections[0]
+  upstream.setModel(body => body.messages.some(message => message.role === 'tool')
+    ? complete('厂商已经取消发布新设备。') : nativeCalls(['web_search', { query: '科技新闻' }, 'news_tool_call']))
+  native.send(delegation('news_trace_delegation', '查过去二十四小时的科技新闻'))
+  const commentary = await eventually(() => native.wire.find(event => event.delegation_id === 'news_trace_delegation'), 'canonical news')
+  assert.match(commentary.content, /example\.com.*新设备已发布/u)
+  assert.doesNotMatch(commentary.content, /取消|范围外文章/u)
+  assert.equal(upstream.counts.llm, 1)
+  liveOutput(native)
+  const response = await client.wait('response.started')
+  native.send({ type: 'session.output_transcript.delta', delta: commentary.content })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === response.responseId)
+  client.ws.close()
+  const read = async () => (await request('/api/voicechat/turns/' + response.turnId)).json()
+  const detail = await eventually(async () => {
+    const row = await read()
+    return row.events?.some(event => event.type === 'diagnostic.native_pcm') && row
+  }, 'diagnostic PCM after close')
+  const event = type => detail.events.find(row => row.type === 'diagnostic.' + type)
+  assert.equal(detail.sessionId, 'news-trace')
+  assert.equal(detail.answer, undefined)
+  assert.ok(detail.nativeSessionId)
+  assert.equal(event('llm_tool_call').callId, 'news_tool_call')
+  assert.equal(event('tavily_response').callId, 'news_tool_call')
+  assert.equal(event('tavily_response').evidence.results.length, 2)
+  assert.equal(event('tavily_response').evidence.results[0].url, 'https://example.com/report')
+  assert.equal(event('backend_result').evidence.answer, commentary.content)
+  assert.equal(event('commentary').clientEventId, commentary.event_id)
+  assert.equal(event('native_pcm').responseId, response.responseId)
+  assert.ok(event('native_pcm').messageId)
+  assert.equal(event('native_caption').evidence.delta, commentary.content)
+  assert.equal(event('native_pcm').evidence.frames[0].pcm, audio(16000))
+  assert.equal((await request(path, { method: 'DELETE' })).status, 204)
+  const other = await connectVoice(t, origin, ownerA, 'unarmed')
+  const otherNative = upstream.connections.at(-1)
+  otherNative.send(delegation('unarmed_delegation', '查过去二十四小时的科技新闻'))
+  await eventually(() => otherNative.wire.some(event => event.delegation_id === 'unarmed_delegation'), 'unarmed result delivered')
+  const exported = await (await request('/api/voicechat/turns.jsonl?sessionId=unarmed')).text()
+  assert.doesNotMatch(exported, /diagnostic\./u)
+})
+
 test('Gateway INFO and DEBUG log real task, commentary and playback events without content', async t => {
   const previous = Object.fromEntries(['QWEN_AUDIO_LOG_LEVEL', 'QWEN_AUDIO_LOG_CONSOLE', 'QWEN_AUDIO_LOG_FILE', 'QWEN_AUDIO_LOG_DIR']
     .map(key => [key, process.env[key]]))
@@ -150,7 +208,7 @@ test('Live forwards a low-amplitude speech tail before marking the audio segment
   client.send({ type: 'playback.ended', responseId: start.responseId })
 })
 
-test('Live distinguishes the end of the original input from speech starting during an answer', async t => {
+test('Live drains queued PCM on idle even when new microphone energy overlaps the answer', async t => {
   const { upstream, origin, app } = await create(t)
   const client = await connectVoice(t, origin, ownerA, 'speech-overlap')
   const native = upstream.connections[0]
@@ -179,11 +237,17 @@ test('Live distinguishes the end of the original input from speech starting duri
   await input(5, false)
   liveOutput(native)
   const speaking = await client.wait('response.started', event => event.responseId !== early.responseId)
+  client.send({ type: 'playback.started', responseId: speaking.responseId })
   await input(4, true)
   endOutput()
-  const interrupted = await client.wait('playback.clear')
-  assert.deepEqual(interrupted.responseIds, [speaking.responseId])
-  assert.equal(interrupted.reason, 'native_silence_after_overlap')
+  await client.wait('audio.done', event => event.responseId === speaking.responseId)
+  client.send({ type: 'playback.ended', responseId: speaking.responseId })
+  const drained = await eventually(() => app.monitor.detail(ownerA.owner_id, speaking.turnId).events
+    .find(event => event.type === 'voice.playback.completed' && event.responseId === speaking.responseId), 'queue drained')
+  assert.equal(drained.playback.status, 'completed')
+  assert.ok(!client.events.some(event => event.type === 'playback.clear'))
+  liveOutput(native)
+  await client.wait('response.started', event => ![early.responseId, speaking.responseId].includes(event.responseId))
 })
 
 test('Live removes the confirmed playback echo prefix and preserves a spoken city for the delegate', async t => {
@@ -630,7 +694,9 @@ test('Live clarifies a missing native task with ASR unavailable and aborts an ac
 
 test('Live native time requests work without ASR and resample after thirty minutes in the same connection', async t => {
   const upstream = await externalFixture(t)
-  let now = new Date('2026-12-05T15:45:00Z')
+  let now = new Date(new Date().toISOString().slice(0, 10) + 'T15:45:00Z')
+  const firstDay = now.toISOString().slice(0, 10)
+  const secondDay = new Date(now.valueOf() + 86_400_000).toISOString().slice(0, 10)
   const app = await createService(fixtureConfig(t, upstream), { clock: { now: () => now }, logger: silentLogger })
   const server = app.start()
   await once(server, 'listening')
@@ -640,13 +706,13 @@ test('Live native time requests work without ASR and resample after thirty minut
   native.send(delegation('clock-before', '请查询可信时钟，告诉我现在北京时间几点几分。'))
   const first = await eventually(() => native.wire.find(event => event.delegation_id === 'clock-before'), 'first trusted time')
   assert.match(first.content, /北京时间.*23:45/u)
-  now = new Date('2026-12-05T16:15:00Z')
+  now = new Date(now.valueOf() + 30 * 60_000)
   native.send(delegation('clock-after', '查询当前准确时刻，时区 Asia/Shanghai'))
   const second = await eventually(() => native.wire.find(event => event.delegation_id === 'clock-after'), 'resampled trusted time')
   assert.match(second.content, /北京时间.*00:15/u)
   const dates = app.monitor.list(ownerA.owner_id, {}).rows.flatMap(row => app.monitor.detail(ownerA.owner_id, row.id).events)
     .filter(event => event.type === 'backend.tool.time_resolved').map(event => event.local_date).sort()
-  assert.deepEqual(dates, ['2026-12-05', '2026-12-06'])
+  assert.deepEqual(dates, [firstDay, secondDay])
   assert.equal(upstream.connections.length, 1)
   assert.equal(upstream.counts.llm, 0)
 })
@@ -1069,22 +1135,32 @@ test('Live pairs playback before ACK and resumes weather after the heard city cl
   const commentary = await eventually(() => native.wire.find(event => event.delegation_id === 'missing-city'), 'weather question sent')
   assert.equal(commentary.content, '请问想查询哪个城市的天气？')
   liveOutput(native)
-  const response = await client.wait('response.started')
+  const progress = await client.wait('response.started')
+  native.send({ type: 'session.output_transcript.delta', delta: '我先确认一下。' })
+  client.send({ type: 'playback.started', responseId: progress.responseId })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === progress.responseId)
+  client.send({ type: 'playback.ended', responseId: progress.responseId, renderedPcmMs: 300 })
+  native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
+  await eventually(() => app.monitor.detail(ownerA.owner_id, progress.turnId)?.resultAcknowledgedAt, 'matched ACK')
+  assert.equal(app.monitor.detail(ownerA.owner_id, progress.turnId).deliveryState, 'audio_observed')
+
+  liveOutput(native)
+  const response = await client.wait('response.started', event => event.responseId !== progress.responseId)
+  assert.equal(response.turnId, progress.turnId)
   native.send({ type: 'session.output_transcript.delta', delta: commentary.content })
   client.send({ type: 'playback.started', responseId: response.responseId })
   for (let i = 0; i < 3; i++) liveOutput(native, false)
   await client.wait('audio.done', event => event.responseId === response.responseId)
-  client.send({ type: 'playback.ended', responseId: response.responseId, renderedPcmMs: 100 })
+  client.send({ type: 'playback.ended', responseId: response.responseId, renderedPcmMs: 300 })
   await eventually(() => app.monitor.detail(ownerA.owner_id, response.turnId)?.playbackCompletedAt, 'browser playback timestamp')
-  assert.equal(app.monitor.detail(ownerA.owner_id, response.turnId).deliveryState, 'audio_observed')
-  native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
   native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
   const completed = await eventually(() => {
     const row = app.monitor.detail(ownerA.owner_id, response.turnId)
     return row?.deliveryState === 'playback_completed' && row
   }, 'matched ACK after already-observed audio')
   assert.equal(completed.events.filter(event => event.type === 'sophon.result.acknowledged').length, 1)
-  assert.equal(completed.events.find(event => event.type === 'backend.delivery.playback_completed').textAlignment, 'unknown')
+  assert.equal(completed.events.find(event => event.type === 'backend.delivery.playback_completed').textAlignment, 'caption_match')
   assert.equal(upstream.counts.geo, 0)
   native.send(delegation('city-confirmed', '北京'))
   const forecast = await eventually(() => native.wire.find(event => event.delegation_id === 'city-confirmed'), 'continued forecast sent')

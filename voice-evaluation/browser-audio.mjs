@@ -8,6 +8,8 @@ export function instrumentBrowserAudio({ inject }) {
   const output = new Map()
   const acquisitions = []
   const clears = []
+  const sources = []
+  const destinationSources = new WeakSet()
   let recordPlayback = true
   const epoch = () => performance.timeOrigin + performance.now()
   let microphone
@@ -49,6 +51,7 @@ export function instrumentBrowserAudio({ inject }) {
     const connected = nativeConnect.call(this, destination, ...ports)
     const context = this.context
     if (destination !== context.destination || injectedContexts.has(context)) return connected
+    if (this instanceof AudioBufferSourceNode) destinationSources.add(this)
     if (!output.has(context)) {
       const tap = context.createScriptProcessor(2048, 1, 1)
       const state = { rate: context.sampleRate, chunks: [], lastSignalAt: null, tap }
@@ -74,9 +77,34 @@ export function instrumentBrowserAudio({ inject }) {
     return connected
   }
 
+  const startSource = AudioBufferSourceNode.prototype.start
+  const stopSource = AudioBufferSourceNode.prototype.stop
+  const sourceRecords = new WeakMap()
+  AudioBufferSourceNode.prototype.start = function (...args) {
+    const result = startSource.apply(this, args)
+    if (destinationSources.has(this)) {
+      const at = epoch()
+      const audioStart = Math.max(this.context.currentTime, args[0] || 0)
+      const leadMs = (audioStart - this.context.currentTime) * 1000
+      const durationMs = (this.buffer?.duration || 0) * 1000
+      const record = { at, startAt: at + leadMs, durationMs, leadMs, sampleRate: this.buffer?.sampleRate }
+      sources.push(record)
+      sourceRecords.set(this, record)
+      this.addEventListener('ended', () => { record.endedAt = epoch() }, { once: true })
+    }
+    return result
+  }
+  AudioBufferSourceNode.prototype.stop = function (...args) {
+    const result = stopSource.apply(this, args)
+    const record = sourceRecords.get(this)
+    if (record) record.stopAt = epoch() + Math.max(0, (args[0] || 0) - this.context.currentTime) * 1000
+    return result
+  }
+
   window.voiceEvaluation = {
     recordPlayback(enabled) { recordPlayback = enabled },
     playbackClears() { return [...clears] },
+    playbackSources() { return [...sources] },
     async inject(wav) {
       if (!microphone || microphone.destination.stream.getAudioTracks()[0].readyState !== 'live') {
         throw new Error('Injected browser microphone is inactive')

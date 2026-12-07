@@ -94,3 +94,22 @@ export function sourceSummary(outcomes, english) {
   }).filter(Boolean)
   return titles.length ? `${english ? 'Sources found' : '已找到公开来源'}：${titles.join('、')}。` : ''
 }
+
+export const isNewsOutcome = ({ tool, value }) => tool === 'web_search' && value.data?.topic === 'news'
+
+export function newsHeadlines(outcomes, english) {
+  const seen = new Set()
+  const reports = []
+  for (const { value } of outcomes.filter(isNewsOutcome)) {
+    for (const { url, title, publishedAt } of value.sources) {
+      const host = typeof url === 'string' && URL.parse(url)?.hostname
+      if (!host || !title || !publishedAt || seen.has(title)) continue
+      seen.add(title)
+      const date = publishedAt.length === 10 ? publishedAt : new Intl.DateTimeFormat('sv-SE', {
+        timeZone: value.data.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+      }).format(new Date(publishedAt))
+      reports.push(english ? `${host} published “${title}” on ${date}.` : `${host} 在 ${date} 刊发的报道，标题是《${title}》。`)
+    }
+  }
+  return reports.join(' ')
+}

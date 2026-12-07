@@ -6,7 +6,8 @@ import { toolDefinitions, toolFailure } from '../tools/index.mjs'
 import { completionSchema } from './completion.mjs'
 import { executionBudget } from './budget.mjs'
 import { createToolPolicy, requestProfile, substantiveAnalysis } from './policy.mjs'
-import { canonicalFacts, outcomeMessage, resultSources, sourceSummary, verifiedOutcome, weatherFacts } from './result.mjs'
+import { canonicalFacts, isNewsOutcome, newsHeadlines, outcomeMessage, resultSources,
+  sourceSummary, verifiedOutcome, weatherFacts } from './result.mjs'
 
 const instructions = `你是实时语音助手的后台任务执行智能体。根据当前请求选择三条路径。
 无需查询的知识分析直接写出可播报的结论和解释。用户要求比较或举例时逐项回答。仅复述问题、写标题、列分析计划或答应稍后处理都不能完成任务。缺少必要条件时用 complete_response 的 clarification，message 是一个具体问题，missing 是缺失字段。已确认条件不再询问。天气城市必需，未指定日期就查该城市当地今天。
@@ -128,7 +129,16 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
         async wrapGenerate({ doGenerate }) {
           const start = performance.now()
           const response = await doGenerate()
-          policy.observeCalls(response.content.filter(part => part.type === 'tool-call'))
+          const calls = response.content.filter(part => part.type === 'tool-call')
+          policy.observeCalls(calls)
+          if (context.diagnosticEnabled?.()) {
+            const step = budget.snapshot().agentSteps
+            for (const call of calls) {
+              context.capture?.('llm_tool_call', { step, tool: call.toolName, input: call.input }, { callId: call.toolCallId })
+            }
+            context.capture?.('llm_generation', { step, finishReason: response.finishReason,
+              text: response.content.filter(part => part.type === 'text').map(part => part.text).join('') })
+          }
           context.record?.('backend.llm.generated', { step: budget.snapshot().agentSteps,
             finishReason: response.finishReason.unified, durationMs: Math.round(performance.now() - start) })
           return response
@@ -148,8 +158,9 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
           const verified = policy.outcomes.filter(verifiedOutcome)
           if (!verified.length) return policy.batch.length > 0
           return !request.complexWeather && verified.every(outcome =>
-            ['get_current_datetime', 'get_weather'].includes(outcome.tool) || outcome.value.data?.quoteUnverified)
-            && Boolean(canonicalFacts(verified, request, isEnglish) || verified.some(outcome => outcome.value.data?.quoteUnverified))
+            ['get_current_datetime', 'get_weather'].includes(outcome.tool) || isNewsOutcome(outcome) || outcome.value.data?.quoteUnverified)
+            && Boolean(canonicalFacts(verified, request, isEnglish) || newsHeadlines(verified, isEnglish)
+              || verified.some(outcome => outcome.value.data?.quoteUnverified))
         }],
         prepareStep() {
           if (nextRepair) {
@@ -209,13 +220,20 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
       if (beyondScope) notes.push('仍有部分请求未取得可核验结果。')
       if (expired) notes.push(timeoutAnswer)
       const facts = canonicalFacts(verified, request, isEnglish)
+      const headlines = newsHeadlines(verified, isEnglish)
+      const compositionOutcomes = verified.filter(outcome => !isNewsOutcome(outcome))
+      if (!headlines && verified.some(isNewsOutcome)) notes.push('本轮未取得可核对刊发日期的新闻标题。')
+      if (headlines && /摘要|详述|详细|解读|(?:报道|新闻)(?:的)?(?:具体)?内容|\b(?:summari[sz]e|summary|details)\b/iu.test(request.text)) {
+        notes.push(isEnglish ? 'I could verify the published headlines. I have not verified the full articles.'
+          : '本轮核对了刊发标题，报道正文和细节还需要核实。')
+      }
       const containsQuoteLimitation = verified.some(outcome => outcome.value.data?.quoteUnverified)
-      const composition = containsQuoteLimitation ? '' : scopedEvidence(verified, generation)
-      const needsComposition = request.complexWeather || verified.some(outcome =>
+      const composition = containsQuoteLimitation || headlines ? '' : scopedEvidence(compositionOutcomes, generation)
+      const needsComposition = request.complexWeather || compositionOutcomes.some(outcome =>
         !['get_current_datetime', 'get_weather'].includes(outcome.tool))
       if (needsComposition && !composition && !containsQuoteLimitation) notes.push('这次未能完成结果分析。')
-      const answer = [facts, needsComposition && !containsQuoteLimitation && composition,
-        !containsQuoteLimitation && sourceSummary(verified, isEnglish), ...notes].filter(Boolean).join(' ')
+      const answer = [facts, headlines, needsComposition && !containsQuoteLimitation && composition,
+        !containsQuoteLimitation && sourceSummary(compositionOutcomes, isEnglish), ...notes].filter(Boolean).join(' ')
       return makeResult(notes.length ? 'partial' : 'success', answer || evidenceMissing,
         { sources: resultSources(verified.map(({ value }) => value)), usedTool })
     }

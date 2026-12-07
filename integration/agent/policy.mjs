@@ -132,6 +132,7 @@ export function createToolPolicy({ context, business, activity, budget, request 
     try {
       value = await business.execute(name, args, {
         ...context, signal: requestSignal, privateKnowledge: isPrivate(), timeoutMs: budget.remainingMs(),
+        capture: (point, details) => context.capture?.(point, details, { callId: id }),
         record(event, details) {
           if (!executed && (event === 'backend.tool.request.started'
             || (name === clockTool && event === 'backend.tool.invoked'))) {
