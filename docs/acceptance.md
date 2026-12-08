@@ -1,5 +1,28 @@
 # 实施计划与验收
 
+## 2026-12-08 Sophon 恢复后的生产复验
+
+生产 Chrome 158 和桌面 WebKit 26.6 的两批核心用例共 12/12 注入成功，Chrome 补测 3/3 注入成功。历史隔离 Sophon WSS 直连在 178 ms 收到 `session.started`。生产测试账户的 Monitor 仍返回 403，生产运行修订、Tavily 原始响应和 Sophon 内部阶段不能用该账号核对。任务结果和活动可从该账号自己的任务详情读取。
+
+| 场景 | 生产证据与结论 |
+| --- | --- |
+| 最近三个自然日的科技新闻 | 首批 Chrome 与 WebKit 各有一次在 30 秒观察截止时由评估器关麦造成录音截断，事件为 `voice_session_ended`。修复评估器后两个浏览器都采完，观察窗分别延后 15.4 秒和 20.3 秒。两次后台结果均显示三个域名并说明分析未完成，独立转录主要为域名和泛化类别，仍缺实质新闻标题，0/2 通过。首批提到的暂停研究事件有媒体报道，但将三个公司的最初报道统一归给同一家媒体缺少支持。 [Reuters 报道转载](https://www.investing.com/news/stock-market-news/exclusiveus-nsa-weighing-restrictions-on-aipowered-cryptography-work-5069735) |
+| 北京今天天气 | 四次均有播报，四次均没有可见的 VoiceChat 后台任务，生产 QWeather 真实请求与当时站点实况证据不足。公开 QWeather 页面可交叉核对预报口径，页面实时值随观测时间变化。独立候选启用天气适配器后，原 WAV 仍直接播报温度，Monitor 没有收到原生委派或任何 QWeather 调用。 [北京和风天气](https://www.qweather.com/weather/beijing-101010100.html) |
+| TCP/UDP 可靠性和例子 | 首批 Chrome 已有后台完成但实际只播提示，首批 WebKit 的迟到任务被旧评估器关闭会话时取消。新版 Chrome 收到两条后台任务，后段播出了两个使用例子，但已达到采集上限。新版 WebKit 一次用户输入播出了两种协议的可靠性和应用例子，等待期间有重复提示，完成观察比原截止晚 12.0 秒。 |
+| 停播与下一问 | 生产和隔离真实 Sophon 的 Chrome 各 1/1 取得明确停止回执，随后保留麦克风输入并播出“七加五等于十二”。隔离环境 Web Audio 停播上界约 39 ms。 |
+| 伦敦日期、北京明天天气 | 生产伦敦后台给出 2026 年 12 月 8 日星期二，独立播放仅有查询提示。北京明天没有可见后端任务，实际播放混入了今天的高低温，两项均失败。 |
+
+### 编码整改及真实 Sophon 对照
+
+- `voice-evaluation` 在原观察截止后按任务和播放回执继续采集，超时信息保留。报告将评估器关闭仍在播放的会话与服务端或浏览器自行中断分别标记。同源重放记录 WAV SHA-256，并在随附原 `case.json` 时确认场景版本。
+- Live 的同一逻辑答复跨 PCM 段拼字幕时保留 Sophon 原有空格。生产曾把 `OpenAI`、`Anthropic` 拆成 `OpenA I`、`Ant hropic`。回归覆盖拆分词以及真实分隔空格。
+- Native 新闻按用户要求限制结果条数与来源数，原始结果留在授权 Monitor。以真实 Sophon、隔离本机增强 LLM 和两条受控 Tavily 结果重放同源 WAV，后台只交付一条标题、域名和本地刊发日期。实际播放独立转录核对三项均齐，四段转发和浏览器接收 PCM 的 SHA-256 一致。
+- 同源伦敦时钟在隔离真实 Sophon 环境的后台生成了正确日期和星期，得到匹配 ACK。Sophon 的后续字幕开始出现日期，原始音频却重复查询提示，浏览器渲染完相同的 2.0 秒 PCM 仍缺日期。知识对照还收到一个不含完整比较对象的原生委派，只能得到澄清。 [Sophon 专项整改](sophon-live-delivery-remediation.md)
+
+证据根目录为 `state/voice-evaluation/2026-12-08-sophon-restored/`。生产批次为 `production-chrome`、`production-webkit`、`production-chrome-drain`、`production-webkit-drain`、`production-chrome-extra`，候选真实 Sophon 为 `candidate-real-sophon`、`candidate-real-stop`。候选的新闻与天气使用受控业务数据。最终生产准入还需核验候选部署和同次 Sophon 内部轨迹，完成物理 iPhone Safari、耳机和扬声器验证。
+
+Node 测试 84/84、Chrome 集成 5/5、应用 Web 构建及 `git diff --check` 通过。
+
 ## 2026-12-07 生产播报联合诊断
 
 **生产验收受阻。** 使用历史同源 WAV 测试最近三个自然日科技新闻、北京今天天气、TCP 与 UDP 可靠性。Chrome 158 首批和复测各 3 次，桌面 WebKit 26.6 复测 3 次。门户认证为 HTTP 200，Gateway WebSocket 握手和占用状态正常。9/9 尝试均在注入前进入 Sophon Live `unavailable`，收到的非静音输出为零，Monitor 返回 403。因此本轮未取得生产 Tavily 请求、真实天气、Sophon 生成文本或任何生产播放样本。

@@ -2,6 +2,19 @@
 
 规范见 [生产验证方案](docs/production-validation-plan.md)。历史结果见 [验收记录](docs/acceptance.md) 和 [2026-12-05 Live 复验](docs/live-retest-2026-12-05.md)。
 
+## 2026-12-08 Sophon 恢复后的生产复验
+
+沿用 `codex/voicechat-native-agent-loop` 的 `04f797f`。继续复用原新闻、天气、知识分析 WAV，补做真实 Sophon 候选对照和独立转录。
+
+| 里程碑 | 执行状态 |
+| --- | --- |
+| 确认恢复 | 历史 WSS 直连收到 `session.started`，真实门户 Chrome 与桌面 WebKit 均可注入语音。线上 Monitor 仍返回 403，门户账户可以读取本人的任务结果。 |
+| 复现并整改 | 线上新闻两个首轮样本被旧评估器关麦截断。评估器已改为等候进行中的任务和播放排空，仍记录原观察截止。新闻播报尊重用户要求的单条来源，Live 字幕拼接不再把专名拆开。 |
+| 跨层对照 | 真实 Sophon 候选伦敦日期的正确 commentary 收到 ACK，原始音频和浏览器均只播提示。继续以同一原生会话和委派核对 Sophon Gateway、Adapter、Thinker 和 Talker/Decoder。 |
+| 生产准入 | 生产部署修订仍待运维核实。保留新闻事实与来源、天气真实工具、知识完整播报、物理 iPhone Safari、耳机和扬声器验收门槛。 |
+
+恢复点为 [恢复后的复验记录](docs/acceptance.md#2026-12-08-sophon-恢复后的生产复验)。受控工具和真实 Sophon 组合环境的报告与生产报告都在 `state/voice-evaluation/2026-12-08-sophon-restored/`，按批次独立判定。
+
 ## 2026-12-07 生产播报整改
 
 在 `codex/voicechat-native-agent-loop` 的 `69848a1` 继续。保持 Live 原生 Client Delegation、Backend Adapter、ToolLoopAgent、Monitor 和 Playwright 路径。

@@ -80,4 +80,8 @@ VOICE_EVAL_BROWSER=webkit node voice-evaluation/run.mjs state/voice-evaluation/w
 
 运行器生成 `report.json` 和 `report.html`。提供 Whisper 模型时会独立转录浏览器播放、浏览器接收和 Sophon Live 原始音轨。每段保留播放队列回执、Web Audio 排程、实际混音活性、静音间隔和清队列位置。原始 PCM 的实际到达时序见 `native-*-timeline.json`，其中含帧字节数、相对就绪时间与转发状态。报告按 `responseId` 比对已转发原始 PCM 和浏览器所收字节的 SHA-256。桌面 WebKit 用移动视口模拟页面尺寸，物理 iPhone、耳机和扬声器需实机证据。
 
+达到用例的观察截止时间时，如果该轮还有任务正在执行或浏览器仍在排空已收到的语音，运行器继续采集最多 30 秒。报告单独记录超过原截止的时长和采集上限。未出现后续语音或达到采集上限的结果仍需按证据复核。
+
+同源复验时，把原 `case.json` 与 `input-*.wav` 一并放入输入场景目录，运行器会核对场景 ID 和问题版本。每条测试输入还会记录 WAV 的 SHA-256。只有 WAV 的输入保留 `wav_only` 标记，场景版本需要另行核对。
+
 有权读取 Sophon 服务端日志时，将同用例的脱敏事件写入 `sophon.jsonl`。每行携带 `nativeSessionId`、`delegationId`、`callId`、`stage`、`type` 和 `at`。`thinker` 的 `done` 事件记录完整 `text` 与 `finishReason`。报告只关联原生会话 ID 和委派 ID 均匹配的记录。通过 `judgments.json` 记录独立复核的 `completeness`、`facts`、`faultModule` 以及按 `turnId` 索引的 `chainComparisons`，再运行 `report.mjs` 更新。 [Sophon 日志点位](../docs/sophon-live-delivery-remediation.md)
