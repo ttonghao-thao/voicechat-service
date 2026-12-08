@@ -4,6 +4,21 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { maxReplyDrainMs, replyWindow } from '../voice-evaluation/reply-window.mjs'
+
+test('voice evaluation keeps recording an active segment at the original observation deadline', () => {
+  const assess = replyWindow({ timeoutMs: 30_000, quietMs: 4000 }, { start: 1000, end: 6100 }, 1000)
+  const state = { lastSignalAt: 30_900, tasksActive: false, taskFinishedAt: 18_000, playbackPending: true }
+  assert.equal(assess({ ...state, now: 31_000 }), false)
+  assert.deepEqual(assess({ ...state, now: 39_000, lastSignalAt: 34_000, playbackPending: false }),
+    { observed: true, reason: 'observed', afterDeadlineMs: 8000 })
+  assert.deepEqual(assess({ ...state, now: 31_000 + maxReplyDrainMs }),
+    { observed: false, reason: 'capture_limit', afterDeadlineMs: maxReplyDrainMs })
+  assert.deepEqual(assess({ ...state, now: 31_000, lastSignalAt: 16_000, playbackPending: false }),
+    { observed: false, reason: 'deadline', afterDeadlineMs: 0 })
+  assert.equal(assess({ ...state, now: 31_000, lastSignalAt: 16_000, playbackPending: false, tasksActive: true }), false)
+  assert.equal(assess({ ...state, now: 34_000, lastSignalAt: 16_000, playbackPending: false, taskFinishedAt: 33_000 }), false)
+})
 
 test('A/B evaluation preserves the manifest denominator and reports missing samples by mode', t => {
   const dir = mkdtempSync(join(tmpdir(), 'voicechat-ab-'))

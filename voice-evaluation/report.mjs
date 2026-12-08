@@ -65,6 +65,8 @@ function diagnose(folder, item, events, monitor, asr, judgment) {
   }))
   const connectionUnavailable = !item.inputs?.some(input => input.start)
     && events.some(event => event.type === 'voice.connection' && event.state === 'unavailable')
+  const captureStoppedPlayback = item.windows?.some(window => !window.interrupt && !window.observed)
+    && interruptions.some(event => event.type === 'playback.cancelled' && event.reason === 'voice_session_ended')
   const browserQueue = (item.inbound || []).map(track => {
     const phase = type => events.find(event => event.type === type && event.responseId === track.responseId)
     const received = phase('playback.received')
@@ -77,12 +79,14 @@ function diagnose(folder, item, events, monitor, asr, judgment) {
   })
   return { sessionId: item.sessionId, monitorHttp: monitor.http ?? item.monitorAccess, captureHttp: monitor.captureHttp ?? item.captureHttp,
     dropped: monitor.dropped, links, nativeAudio, transport, interruptions, playback,
+    observationWindows: item.windows?.map(window => window.capture ?? null),
     scheduling: { browserQueue, sources: sources.length, maxScheduledAheadMs: sources.length ? Math.round(Math.max(...sources.map(source => source.leadMs))) : null,
       stoppedSources: sources.filter(source => source.stopAt !== undefined).length },
     completeness: judgment?.completeness ?? 'unverified',
     facts: judgment?.facts ?? 'unverified',
     faultModule: judgment?.faultModule ?? (connectionUnavailable ? 'Gateway → Sophon Live connection'
-      : transport.some(stream => stream.equalPcm === false) ? 'Gateway → browser PCM transport'
+      : captureStoppedPlayback ? 'voice-evaluation stopped active playback'
+        : transport.some(stream => stream.equalPcm === false) ? 'Gateway → browser PCM transport'
         : interruptions.some(event => event.reason === 'native_silence_after_overlap') ? 'VoiceChat Live playback invalidation'
           : null) }
 }

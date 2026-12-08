@@ -66,6 +66,7 @@ test('authorized Monitor captures a news trace and commentary without exposing i
     if (new URL(url).hostname !== 'api.tavily.com') return fetch(url, options)
     return Response.json({ results: [
       { title: '新设备已发布', url: 'https://example.com/report?access_token=sample', content: '供应商发布新设备。', published_date: publishedAt },
+      { title: '有效的第二条', url: 'https://other.example.com/report', content: '另一项新闻。', published_date: publishedAt },
       { title: '范围外文章', url: 'https://example.com/old', content: '旧条目。', published_date: '2020-01-01' },
     ] })
   }, { now: () => now })
@@ -76,10 +77,10 @@ test('authorized Monitor captures a news trace and commentary without exposing i
   const native = upstream.connections[0]
   upstream.setModel(body => body.messages.some(message => message.role === 'tool')
     ? complete('厂商已经取消发布新设备。') : nativeCalls(['web_search', { query: '科技新闻' }, 'news_tool_call']))
-  native.send(delegation('news_trace_delegation', '查过去二十四小时的科技新闻'))
+  native.send(delegation('news_trace_delegation', '查过去二十四小时的科技新闻，请说出一条来源'))
   const commentary = await eventually(() => native.wire.find(event => event.delegation_id === 'news_trace_delegation'), 'canonical news')
   assert.match(commentary.content, /example\.com.*新设备已发布/u)
-  assert.doesNotMatch(commentary.content, /取消|范围外文章/u)
+  assert.doesNotMatch(commentary.content, /取消|范围外文章|有效的第二条/u)
   assert.equal(upstream.counts.llm, 1)
   liveOutput(native)
   const response = await client.wait('response.started')
@@ -98,7 +99,7 @@ test('authorized Monitor captures a news trace and commentary without exposing i
   assert.ok(detail.nativeSessionId)
   assert.equal(event('llm_tool_call').callId, 'news_tool_call')
   assert.equal(event('tavily_response').callId, 'news_tool_call')
-  assert.equal(event('tavily_response').evidence.results.length, 2)
+  assert.equal(event('tavily_response').evidence.results.length, 3)
   assert.equal(event('tavily_response').evidence.results[0].url, 'https://example.com/report')
   assert.equal(event('backend_result').evidence.answer, commentary.content)
   assert.equal(event('commentary').clientEventId, commentary.event_id)
@@ -409,6 +410,10 @@ test('Live preserves separate playback IDs while grouping caption chunks within 
   assert.notEqual(next.responseId, first.responseId)
   const punctuation = await emitSegment('。我在听。')
   assert.equal(punctuation.turnId, first.turnId)
+  await emitSegment('OpenA')
+  await emitSegment('I、Ant')
+  await emitSegment('hropic 和 TCP ')
+  await emitSegment('UDP。')
   native.send(delegation('same-turn-query', '解释 TCP 和 UDP 的差异'))
   await eventually(() => app.monitor.detail(ownerA.owner_id, first.turnId)?.resultAcknowledgedAt,
     'Live commentary receipt')
@@ -431,7 +436,7 @@ test('Live preserves separate playback IDs while grouping caption chunks within 
   const snapshots = client.events.filter(event => event.type === 'voice.message' && event.role === 'assistant')
   assert.equal(new Set(snapshots.filter(event => event.turnId === first.turnId).map(event => event.messageId)).size, 1)
   const answer = snapshots.findLast(event => event.turnId === first.turnId)
-  assert.equal(answer.content, '嗨，有什么事吗？我在听。以下是查询结果。')
+  assert.equal(answer.content, '嗨，有什么事吗？我在听。OpenAI、Anthropic 和 TCP UDP。以下是查询结果。')
   assert.ok(answer.taskId)
   assert.equal(answer.attribution, 'candidate')
   assert.equal(answer.sessionId, 'voice-segments')

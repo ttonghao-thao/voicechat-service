@@ -159,7 +159,7 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
           if (!verified.length) return policy.batch.length > 0
           return !request.complexWeather && verified.every(outcome =>
             ['get_current_datetime', 'get_weather'].includes(outcome.tool) || isNewsOutcome(outcome) || outcome.value.data?.quoteUnverified)
-            && Boolean(canonicalFacts(verified, request, isEnglish) || newsHeadlines(verified, isEnglish)
+            && Boolean(canonicalFacts(verified, request, isEnglish) || newsHeadlines(verified, request, isEnglish)
               || verified.some(outcome => outcome.value.data?.quoteUnverified))
         }],
         prepareStep() {
@@ -220,7 +220,7 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
       if (beyondScope) notes.push('仍有部分请求未取得可核验结果。')
       if (expired) notes.push(timeoutAnswer)
       const facts = canonicalFacts(verified, request, isEnglish)
-      const headlines = newsHeadlines(verified, isEnglish)
+      const headlines = newsHeadlines(verified, request, isEnglish)
       const compositionOutcomes = verified.filter(outcome => !isNewsOutcome(outcome))
       if (!headlines && verified.some(isNewsOutcome)) notes.push('本轮未取得可核对刊发日期的新闻标题。')
       if (headlines && /摘要|详述|详细|解读|(?:报道|新闻)(?:的)?(?:具体)?内容|\b(?:summari[sz]e|summary|details)\b/iu.test(request.text)) {

@@ -1,3 +1,5 @@
+import { spokenCount, spokenCountPattern } from '../time.mjs'
+
 export function runError(code, message, status = 'error') {
   return Object.assign(new Error(message), { code, publicMessage: true, businessStatus: status })
 }
@@ -97,14 +99,33 @@ export function sourceSummary(outcomes, english) {
 
 export const isNewsOutcome = ({ tool, value }) => tool === 'web_search' && value.data?.topic === 'news'
 
-export function newsHeadlines(outcomes, english) {
-  const seen = new Set()
+const newsCount = new RegExp(`(${spokenCountPattern})\\s*(?:条|篇|则)\\s*(?:科技|财经|体育|国际|国内)?(?:新闻|报道|要闻|头条)`, 'u')
+const sourceCount = new RegExp(`(${spokenCountPattern})\\s*(?:条|个|家)\\s*(?:可靠|公开)?来源`, 'u')
+const englishNewsCount = /\b(\d+|one|two|three)\s+(?:news (?:items?|stories)|headlines?|reports?)\b/iu
+const englishSourceCount = /\b(\d+|one|two|three)\s+sources?\b/iu
+
+function newsCountValue(match) {
+  const count = match?.[1]?.toLowerCase()
+  const requested = count ? (({ one: 1, two: 2, three: 3 })[count] ?? spokenCount(count)) : undefined
+  return requested > 0 ? requested : undefined
+}
+
+export function newsHeadlines(outcomes, request, english) {
+  // Sophon can insert a full stop between characters of a single phrase.
+  const text = request.text.normalize('NFKC').replaceAll('。', '')
+  const sourcesLimit = newsCountValue(text.match(sourceCount) || text.match(englishSourceCount)) ?? Infinity
+  const limit = newsCountValue(text.match(newsCount) || text.match(englishNewsCount)) ?? sourcesLimit
+  const seenTitles = new Set()
+  const seenHosts = new Set()
   const reports = []
   for (const { value } of outcomes.filter(isNewsOutcome)) {
     for (const { url, title, publishedAt } of value.sources) {
+      if (reports.length >= limit) break
       const host = typeof url === 'string' && URL.parse(url)?.hostname
-      if (!host || !title || !publishedAt || seen.has(title)) continue
-      seen.add(title)
+      if (!host || !title || !publishedAt || seenTitles.has(title)
+        || (!seenHosts.has(host) && seenHosts.size >= sourcesLimit)) continue
+      seenTitles.add(title)
+      seenHosts.add(host)
       const date = publishedAt.length === 10 ? publishedAt : new Intl.DateTimeFormat('sv-SE', {
         timeZone: value.data.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
       }).format(new Date(publishedAt))

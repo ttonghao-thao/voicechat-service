@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { verifyBackendAdapterConformance } from 'qwen-audio-agent/backend-adapter-sdk'
 import { createAiBackend, createSdkRunner } from '../integration/backend.mjs'
+import { newsHeadlines } from '../integration/agent/result.mjs'
 import { loadAgentConfig, loadToolConfig } from '../integration/config.mjs'
 import { createBusinessTools } from '../integration/tools/index.mjs'
 import { answerKnowledge, complete, decide, eventually, externalFixture, nativeCalls, planQueries, routingRequest } from './fixtures.mjs'
@@ -428,6 +429,18 @@ test('native explicitly searched company history uses actual source text before 
   assert.equal(result.status, 'partial')
   assert.doesNotMatch(result.answer, /2026 年成立/u)
   assert.match(result.answer, /example\.com.*刊发 2026-12-01/u)
+})
+
+test('native news can read two headlines from one requested source', () => {
+  const text = '查最近三个自然日的两条新闻，请给我一个来源'
+  const sources = [
+    { url: 'https://example.com/first', title: '第一条新闻', publishedAt: '2026-12-08' },
+    { url: 'https://other.example.org/second', title: '不同来源新闻', publishedAt: '2026-12-08' },
+    { url: 'https://example.com/third', title: '同来源第二条新闻', publishedAt: '2026-12-08' },
+  ]
+  const speech = newsHeadlines([{ tool: 'web_search', value: { data: { topic: 'news' }, sources } }], { text }, false)
+  assert.match(speech, /第一条新闻.*同来源第二条新闻/u)
+  assert.doesNotMatch(speech, /不同来源新闻|other\.example\.org/u)
 })
 
 test('native keeps the public tool out of a private request, including a sibling call sent ahead of CueKB', async t => {

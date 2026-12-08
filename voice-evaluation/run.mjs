@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { chromium, webkit } from 'playwright'
 import { instrumentBrowserAudio } from './browser-audio.mjs'
 import { explorerReady, nextExploration } from './explore.mjs'
+import { maxReplyDrainMs, replyWindow } from './reply-window.mjs'
 
 const scenarios = JSON.parse(readFileSync(process.env.VOICE_EVAL_SCENARIOS
   || new URL('./scenarios.json', import.meta.url)))
@@ -100,7 +101,7 @@ function wireObserver(page) {
   const events = []
   const received = new Map()
   const errors = []
-  const taskProgress = { active: new Set(), finishedAt: 0 }
+  const taskProgress = { active: new Set(), finishedAt: 0, playback: new Map() }
   page.on('pageerror', error => errors.push({ at: Date.now(), type: 'pageerror', message: redact(error.message) }))
   page.on('console', message => {
     if (message.type() === 'error') errors.push({ at: Date.now(), type: 'console', message: redact(message.text()) })
@@ -156,7 +157,14 @@ function wireObserver(page) {
             const stream = received.get(id) || { rate: value.sampleRate, chunks: [] }
             stream.chunks.push(buffer)
             received.set(id, stream)
+            if (event.signal && !taskProgress.playback.has(id)) taskProgress.playback.set(id, event.at)
           }
+        }
+        if (['playback.ended', 'playback.cancelled', 'playback.failed'].includes(value.type)) {
+          taskProgress.playback.delete(value.responseId)
+        }
+        if (value.type === 'playback.clear') {
+          for (const id of event.responseIds || []) taskProgress.playback.delete(id)
         }
         events.push(event)
       })
@@ -263,17 +271,13 @@ function saveNativeAudio(dir, turns) {
 }
 
 async function waitForReply(frame, spec, input, taskProgress) {
+  const assess = replyWindow(spec, input, Date.now())
   return await waitFor(async () => {
     const state = await frame.evaluate(() => window.voiceEvaluation.stats())
-    if (taskProgress.active.size || Date.now() < input.end + (spec.minAfterMs || 0)) return false
-    // Progress audio may go quiet while a delegated answer is still pending.
-    // Full duplex can start a reply before the input ends. Retain that track
-    // for review, while requiring new audio if a task reached a later terminal.
-    const outputAnchor = Math.max(input.start, taskProgress.finishedAt - 250)
-    return state.lastSignalAt >= outputAnchor
-      && Date.now() - state.lastSignalAt > spec.quietMs
-      && state
-  }, spec.timeoutMs)
+    return assess({ now: Date.now(), lastSignalAt: state.lastSignalAt, tasksActive: taskProgress.active.size > 0,
+      taskFinishedAt: taskProgress.finishedAt,
+      playbackPending: [...taskProgress.playback.values()].some(at => at >= input.start) })
+  }, spec.timeoutMs + maxReplyDrainMs + 1000)
 }
 
 async function voiceCase(context, spec, dir, auth) {
@@ -302,7 +306,7 @@ async function voiceCase(context, spec, dir, auth) {
     } else {
       speech(speechText, join(dir, file), spec.noiseDb, spec.pauseMs)
     }
-    return { text: questions[index], file }
+    return { text: questions[index], file, sha256: sha256(readFileSync(join(dir, file))) }
   })
   await context.grantPermissions(['microphone'])
   await context.addInitScript(instrumentBrowserAudio, { inject: true })
@@ -344,6 +348,7 @@ async function voiceCase(context, spec, dir, auth) {
       Object.assign(input, await frame.evaluate(wavData => window.voiceEvaluation.inject(wavData), data))
       const interrupt = ['duringPlayback', 'stopPlayback'].includes(spec.next) && index === 0
       let observed
+      let capture
       if (interrupt) {
         const earliest = spec.next === 'stopPlayback' ? input.start + 500 : input.end - 250
         observed = await waitFor(async () => {
@@ -361,9 +366,10 @@ async function voiceCase(context, spec, dir, auth) {
           }
         }
       } else {
-        observed = await waitForReply(frame, spec, input, taskProgress)
+        capture = await waitForReply(frame, spec, input, taskProgress)
+        observed = capture?.observed
       }
-      windows.push({ start: input.start, end: Date.now(), observed: Boolean(observed), interrupt })
+      windows.push({ start: input.start, end: Date.now(), observed: Boolean(observed), interrupt, capture })
       snapshots.push({ at: Date.now(), ...await currentDOM(frame) })
       if (!observed && interrupt) break
       if (index + 1 < inputs.length && spec.afterTurnDelayMs) {
@@ -488,7 +494,9 @@ async function voiceCase(context, spec, dir, auth) {
     state = 'FAIL'
     reason = '在场景观察窗口内未确认预期语音响应或打断前提'
   }
-  return { state, reason, sessionId, monitorAccess: auth.operations, captureHttp, inputs, windows, readyMs: ready ? ready.at - readyStart : null, mute,
+  const inputProvenance = source ? existsSync(recordedCase) ? 'scenario_metadata_checked' : 'wav_only' : 'generated'
+  return { state, reason, sessionId, monitorAccess: auth.operations, captureHttp, inputProvenance,
+    inputs, windows, readyMs: ready ? ready.at - readyStart : null, mute,
     latency, interruptionReceipts, inbound, exploration, playback: rendered.map(({ blocks, ...track }) => ({ ...track, activeBlocks: blocks.filter(b => b.active).length })), screenshot: screenSaved,
     protocol: Object.fromEntries([...new Set(events.map(event => event.type))].map(type => [type, events.filter(event => event.type === type).length])) }
 }

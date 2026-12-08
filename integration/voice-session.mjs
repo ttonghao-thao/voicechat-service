@@ -50,10 +50,10 @@ function interactionIntent(text) {
   return ''
 }
 
-function joinText(left, right) {
+function joinText(left, right, { contiguous = false } = {}) {
   if (!left) return right.replace(/^\s*[。！？、，；]+/u, '')
   if (sentenceEnd.test(left)) right = right.replace(/^\s*。+/u, '')
-  const space = /[a-z\d]$/iu.test(left) && /^[a-z\d]/iu.test(right) ? ' ' : ''
+  const space = !contiguous && /[a-z\d]$/iu.test(left) && /^[a-z\d]/iu.test(right) ? ' ' : ''
   return left + space + right
 }
 
@@ -1008,7 +1008,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (diagnosticEnabled()) capture(response.turn, 'output_caption', { delta: event.delta },
           { responseId: id, messageId: response.message.messageId })
         publishMessage(g, response.turn, response.message, {
-          content: joinText(response.baseContent, response.text).slice(0, 3200), status: 'streaming', pending: true,
+          content: joinText(response.baseContent, response.text, { contiguous: true }).slice(0, 3200), status: 'streaming', pending: true,
           responseId: id, ...(response.liveResult ? { taskId: response.liveResult.taskId, delegationId: response.liveResult.id,
             attribution: 'candidate' } : {}), reason: 'output_transcript_delta',
         })
