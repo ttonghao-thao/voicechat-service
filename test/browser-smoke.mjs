@@ -569,13 +569,13 @@ test('Chrome shows weather and news results when Live misses them and marks reje
   })
   const origin = `http://127.0.0.1:${server.address().port}`
 
-  for (const [index, { tool, args, objective, transcript, outcome, phase }] of [
+  for (const [index, { tool, args, objective, transcript, outcome, phase, llmCalls, toolRequests }] of [
     { tool: 'get_weather', args: { city: '北京', date: '今天' }, objective: '查询今天北京天气',
-      outcome: '实况气温5摄氏度', phase: 'completed' },
-    { tool: 'web_search', args: { query: '今日发布的科技圈要闻', publication: { kind: 'today' } }, objective: '查询今天科技圈新闻',
-      transcript: '今天科技圈有什么新闻？', outcome: '受控科技新闻标题', phase: 'completed' },
+      transcript: '帮我查一下北京今天的天气。', outcome: '实况气温5摄氏度', phase: 'completed', llmCalls: 0, toolRequests: 2 },
+    { tool: 'web_search', args: { query: '今日发布的科技要闻', publication: { kind: 'today' } }, objective: '查询今天科技新闻',
+      transcript: '今天科技圈有什么新闻？', outcome: '受控科技新闻标题', phase: 'completed', llmCalls: 0, toolRequests: 1 },
     { tool: 'web_search', args: { query: '今日汽车要闻' }, objective: '查询今天科技圈新闻',
-      transcript: '今天科技圈有什么新闻？', outcome: '没能核对本轮公开搜索的查询词', phase: 'failed' },
+      transcript: '今天法国科技圈有什么新闻？', outcome: '没能核对本轮公开搜索的查询词', phase: 'failed', llmCalls: 1, toolRequests: 0 },
   ].entries()) {
     upstream.setModel(() => planQueries(tool === 'get_weather' ? 'WEATHER' : 'WEB_SEARCH', { tool, args }))
     const page = await browser.newPage({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai', permissions: ['microphone'] })
@@ -607,13 +607,21 @@ test('Chrome shows weather and news results when Live misses them and marks reje
     }
     await voice.locator(`.agent-task.${phase}`).filter({ hasText: outcome }).waitFor()
     await voice.locator('article.assistant').filter({ hasText: outcome }).filter({ hasText: '未能确认播报' }).waitFor()
+    const turn = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === id)
+    assert.equal(turn.executionState, 'completed')
+    assert.equal(turn.businessStatus, phase === 'failed' ? 'unauthorized' : 'success')
+    assert.equal(turn.spokenFacts, 'unverified')
+    assert.equal(turn.llmCalls || 0, llmCalls)
+    assert.equal(turn.toolRequests || 0, toolRequests)
+    assert.equal(turn.deliveryState, 'delivery_failed')
     if (tool === 'get_weather') {
-      const turn = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === id)
       assert.equal(turn.deliveryFailureReason, 'result_alignment_unconfirmed')
+      assert.ok(turn.resultCandidateRenderedPcmMs > 0)
     }
     await page.close()
   }
   assert.equal(weatherRequests, 1)
+  assert.equal(upstream.counts.llm, 1)
   assert.deepEqual(newsRequests.map(request => [request.query, request.topic]), [['科技圈', 'news']])
 })
 

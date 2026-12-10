@@ -152,9 +152,12 @@ async function loadDetail(id) {
     ['模型', turn.model], ['观测 / 转写', `${turn.observation} / ${turn.asr}`],
     ['委派 / 任务', `${turn.delegationId || '—'} / ${turn.taskId || '—'}`], ['委派内容', turn.task || '不可用'],
     ['LLM 请求数', turn.llmCalls || 0], ['意图', turn.intent], ['后台分支', turn.processingRoute || turn.branch],
-    ['业务结果', turn.businessStatus], ['实际进入工具', turn.toolInvoked], ['答复', turn.answer || '不可用'],
+    ['任务执行', turn.executionState], ['业务结果', turn.businessStatus], ['实际进入工具', turn.toolInvoked],
+    ['工具 HTTP 请求数', turn.toolRequests], ['答复', turn.answer || '不可用'],
     ['结果发送', dateText(turn.resultSentAt, turn.timeZone)], ['协议确认', dateText(turn.resultAcknowledgedAt, turn.timeZone)],
     ['交付状态', turn.deliveryState], ['结果语音归属', turn.deliveryAttribution], ['交付未确认原因', turn.deliveryFailureReason],
+    ['语音事实', turn.spokenFacts], ['候选 PCM 渲染', millis(turn.resultCandidateRenderedPcmMs)],
+    ['Sophon 交付错误码', turn.deliveryErrorCode],
     ['播放开始', dateText(turn.playbackStartedAt, turn.timeZone)], ['播放结束', dateText(turn.playbackCompletedAt, turn.timeZone)],
     ['结果播报延迟', millis(turn.resultVoiceMs)], ['错误码', turn.errorCode],
   ])

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -24,6 +24,7 @@ if (!Number.isSafeInteger(commentaryDelayMs) || commentaryDelayMs < 0 || comment
 const stats = {
   mode, expected, stage: 'configuration', events: {}, trace: [], callCount: 0, completeTasks: 0,
   receiptCount: 0, nonSilentFrames: 0, nonSilentAfterResult: 0, inputTranscript: false, commentaryDelayMs,
+  startedAt: new Date().toISOString(),
 }
 const captureLimitMs = 45_000 + commentaryDelayMs
 const timeout = AbortSignal.timeout(captureLimitMs)
@@ -34,6 +35,7 @@ const factsPath = process.env.SOPHON_PROBE_EXPECTED_FACTS_FILE
 const wireTrace = []
 const output = []
 let outputBytes = 0
+let receivedPcmBytes = 0
 const identifiers = new Map()
 const alias = value => {
   if (!value) return undefined
@@ -50,7 +52,7 @@ function capture(direction, event, ms, rate) {
   if (event.client_event_id) row.client_event_id = alias(event.client_event_id)
   if (['session.output_audio.delta', 'session.input_audio.append', 'response.output_audio.delta', 'response.audio.delta'].includes(event.type)) {
     row.pcm = pcmActivity(event.delta || event.audio, rate)
-    if (direction === 'in' && outputPath) row.pcmByteOffset = outputBytes
+    if (direction === 'in') row.pcmByteOffset = receivedPcmBytes
   }
   if (['session.input_transcript.delta', 'session.output_transcript.delta'].includes(event.type)) row.delta = event.delta
   if (event.type === 'session.started') {
@@ -92,6 +94,8 @@ try {
     || (barge && (barge.length < rate / 5 || barge.length > rate * 2 * 5 || barge.length % 2))) {
     throw new Error('PCM must be mono PCM16 with a 0.1–15 second first segment and optional 0.1–5 second second segment')
   }
+  stats.input = { bytes: input.length, sha256: createHash('sha256').update(input).digest('hex') }
+  if (fixedCommentary) stats.commentarySha256 = createHash('sha256').update(fixedCommentary).digest('hex')
   const url = new URL(live ? config.liveUrl : config.realtimeUrl)
   if (!live) url.searchParams.set('model', config.model)
   const key = live ? config.liveKey : config.realtimeKey
@@ -105,7 +109,7 @@ try {
   }
   const ready = Promise.withResolvers()
   const callIds = new Map()
-  const receipts = new Set()
+  const receipts = new Map()
   const pendingResponses = new Set()
   let sent = false
   let commentaryScheduled = false
@@ -143,8 +147,9 @@ try {
         const submitCommentary = () => {
           if (timeout.aborted || socket.readyState !== WebSocket.OPEN) return
           const id = 'probe_' + randomUUID()
-          receipts.add(id)
-          if (stats.contentReview) stats.contentReview.pcmOffsetAtSend = outputBytes
+          receipts.set(id, { seq, sentMs: elapsed() })
+          stats.pcmOffsetAtSend ??= receivedPcmBytes
+          if (stats.contentReview) stats.contentReview.pcmOffsetAtSend = receivedPcmBytes
           send({ type: 'session.commentary.append', event_id: id, delegation_id: delegation.id,
             content: hasTask ? fixedCommentary || '这是一条协议测试结果，查询结果是晴天。' : '没有收到完整查询任务，请重新说明。' })
           addTrace('session.commentary.append', { seq })
@@ -153,10 +158,13 @@ try {
         if (commentaryDelayMs) commentaryTimer = setTimeout(submitCommentary, commentaryDelayMs)
         else submitCommentary()
       }
-    } else if (type === 'session.commentary.appended' && receipts.delete(event.client_event_id)) {
+    } else if (type === 'session.commentary.appended' && receipts.has(event.client_event_id)) {
+      const { seq, sentMs } = receipts.get(event.client_event_id)
+      receipts.delete(event.client_event_id)
       stats.receiptCount++
-      if (stats.contentReview) stats.contentReview.pcmOffsetAtAck = outputBytes
-      addTrace(type, { correlated: true })
+      stats.pcmOffsetAtAck ??= receivedPcmBytes
+      if (stats.contentReview) stats.contentReview.pcmOffsetAtAck = receivedPcmBytes
+      addTrace(type, { seq, correlated: true, sinceSendMs: elapsed() - sentMs })
     } else if (type === 'response.function_call_arguments.done' && event.call_id && !callIds.has(event.call_id)) {
       const seq = ++stats.callCount
       callIds.set(event.call_id, seq)
@@ -176,21 +184,26 @@ try {
     } else if (type === 'conversation.item.created' && event.item?.type === 'function_call_output'
       && callIds.has(event.item.call_id) && !receipts.has(event.item.call_id)) {
       stats.receiptCount++
-      receipts.add(event.item.call_id)
+      receipts.set(event.item.call_id, {})
       addTrace(type, { correlated: true })
     } else if (type === 'session.input_transcript.delta' || type === 'conversation.item.input_audio_transcription.completed') {
       stats.inputTranscript = true
     } else if (['session.output_audio.delta', 'response.output_audio.delta', 'response.audio.delta'].includes(type)) {
-      if (outputPath && typeof event.delta === 'string') {
+      if (typeof event.delta === 'string') {
         const pcm = Buffer.from(event.delta, 'base64')
-        if (outputBytes + pcm.length <= rate * 2 * captureLimitMs / 1000) {
+        if (outputPath && outputBytes + pcm.length <= rate * 2 * captureLimitMs / 1000) {
           output.push(pcm)
           outputBytes += pcm.length
         }
+        receivedPcmBytes += pcm.length
       }
       if (pcmActivity(event.delta, rate).voiced) {
         stats.nonSilentFrames++
-        if (sent) stats.nonSilentAfterResult++
+        if (sent) {
+          stats.nonSilentAfterResult++
+          stats.firstVoicedAfterSendMs ??= elapsed()
+        }
+        if (stats.receiptCount) stats.firstVoicedAfterAckMs ??= elapsed()
       }
     } else if (['session.closed', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped', 'response.interrupted'].includes(type)) {
       addTrace(type)
@@ -237,16 +250,19 @@ try {
     await Promise.race([once(socket, 'close'), delay(1500)])
   }
   stats.stage = 'completed'
-  stats.protocolPassed = expected === 'direct'
-    ? stats.callCount === 0 && stats.nonSilentFrames > 0
-    : stats.completeTasks > 0 && stats.receiptCount > 0 && stats.nonSilentAfterResult > 0
-  if (!stats.protocolPassed) process.exitCode = 1
+  const matchedDelegation = stats.completeTasks > 0 && stats.receiptCount > 0
+  stats.protocolPassed = expected === 'delegation' ? matchedDelegation
+    : expected === 'direct' ? stats.callCount === 0 && stats.nonSilentFrames > 0
+      : matchedDelegation && stats.nonSilentAfterResult > 0
+  if (!stats.protocolPassed || !(expected === 'direct' ? stats.nonSilentFrames : stats.nonSilentAfterResult)) process.exitCode = 1
 } catch (error) {
   stats.error ??= error.code || error.name
   process.exitCode = 1
 } finally {
   clearTimeout(commentaryTimer)
   socket?.close()
+  stats.receivedPcmBytes = receivedPcmBytes
+  stats.finishedAt = new Date().toISOString()
   if (socket && outputPath) {
     await writeFile(outputPath, Buffer.concat(output), { mode: 0o600, flag: 'wx' })
     stats.capturedPcmBytes = outputBytes

@@ -356,7 +356,16 @@ test('Tavily aligns spoken news questions and preserves the requested local cale
   }
   assert.equal((await tools.execute('web_search', { ...args, query: '今日发布的互联网要闻' }, scoped)).errorCode,
     'PUBLIC_SEARCH_RESTRICTED')
-  assert.equal(requests.length, 1)
+  const paraphrased = await tools.execute('web_search', { ...args, query: '今日科技行业头条' }, {
+    ...scoped, originalTask: '查询今天科技新闻',
+  })
+  assert.equal(paraphrased.status, 'ok')
+  assert.equal(requests[1].query, '科技圈')
+  const unqualified = await tools.execute('web_search', { ...args, query: '科技新闻' }, {
+    ...scoped, originalTask: '查询今天法国科技新闻', transcript: '今天德国科技新闻？',
+  })
+  assert.equal(unqualified.errorCode, 'PUBLIC_SEARCH_RESTRICTED')
+  assert.equal(requests.length, 2)
 })
 
 test('Tavily normalizes a public stock or history request without adding subjects or treating a quote as verified', async () => {

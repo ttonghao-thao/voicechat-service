@@ -46,6 +46,8 @@ node --env-file=/absolute/private/authorized-live.env scripts/probe-sophon.mjs l
 
 比较固定结果的回传时机时，复用同一输入和同一结果，分别使用默认立即回传和 `SOPHON_PROBE_COMMENTARY_DELAY_MS=8500`。延时从首条原生委派开始计算，只回传一次。每次使用新的 trace 和 PCM 路径，核对真实发出时间、对应 ACK 和原始语音中的事实。
 
+Live 委派的 `protocolPassed` 记录协商、完整委派和匹配回执。它和 `nonSilentAfterResult`、`firstVoicedAfterSendMs`、`firstVoicedAfterAckMs` 分开记录。首声时点和事件 trace 使用同一会话的单调时钟。参照 `pcmOffsetAtSend`、`pcmOffsetAtAck` 和逐帧偏移对齐原始音轨。观察回包前后的连续播放，避免把回包前已起声的内容算作结果。结果事实需独立转录并实听，终端退出成功只表示协议和音频观察条件成立。
+
 自主探索使用独立本机模型，向其提供用户已说的话与独立 ASR 的播放结果，评审预期留在用例清单。下列示例要求本机 Ollama 已监听且模型已存在。
 
 ```sh

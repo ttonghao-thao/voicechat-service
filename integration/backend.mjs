@@ -10,6 +10,8 @@ import { businessStatus, canonicalFacts, canonicalWeather, isNewsOutcome, newsDe
 import { createNativeRunner } from './agent/runner.mjs'
 import { executionBudget } from './agent/budget.mjs'
 import { requestProfile } from './agent/policy.mjs'
+import { currentWeatherArgs } from './tools/weather.mjs'
+import { currentNewsArgs } from './tools/tavily.mjs'
 
 const intentTool = {
   DATETIME: 'get_current_datetime', WEATHER: 'get_weather',
@@ -96,7 +98,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     async function executeTool({ tool: name, args }, privateKnowledge) {
       const toolSignal = budget.signal
       toolSignal.throwIfAborted()
-      if (!enabled.includes(name)) {
+      if (!enabled.includes(name) || context.canUseTool?.(name) === false) {
         const result = toolFailure('TOOL_FORBIDDEN', '当前会话没有启用这项查询。')
         context.record?.('backend.tool.rejected', { tool: name, errorCode: result.errorCode })
         return result
@@ -138,9 +140,23 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     const style = context.role && `用户表达偏好只影响称呼、语气和语言。\n${JSON.stringify(context.role)}`
     const clockOnly = [context.originalTask, context.transcript].filter(Boolean)
     let decision
+    let decisionSource = 'enhanced_model'
     if (clockOnly.length && clockOnly.every(currentDateTimeOnly)) {
       decision = { route: 'tool_query', intent: 'DATETIME', calls: [{ tool: 'get_current_datetime', args: {} }] }
-    } else {
+      decisionSource = 'clock_shortcut'
+    } else if (context.delegationId) {
+      const profile = requestProfile(context)
+      if (profile.required.size === 1) {
+        const [name] = profile.required
+        const args = name === 'get_weather' ? currentWeatherArgs(context)
+          : name === 'web_search' ? currentNewsArgs(context) : null
+        if (args) {
+          decision = { route: 'tool_query', intent: profile.intent, calls: [{ tool: name, args }] }
+          decisionSource = 'verified_current_input'
+        }
+      }
+    }
+    if (!decision) {
       let routingSettings = {
         instructions: [planInstructions,
           toolNames.map(name => `${name} (${enabled.includes(name) ? '已启用' : '未启用'}) ${toolDefinitions[name].description}`).join('\n'),
@@ -148,7 +164,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
         output: routingOutput,
       }
       try {
-        const planned = await runStep(routingSettings, instruction).catch(error => {
+        const planned = await withinQueryBudget(abortSignal => runStep(routingSettings, instruction, abortSignal).catch(error => {
           if (!APICallError.isInstance(error) || ![400, 422].includes(error.statusCode) || llmCalls >= config.maxSteps) throw error
           // JSON mode remains schema-validated locally for providers that
           // reject the structured response-format field.
@@ -156,8 +172,9 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
           routingSettings = { ...routingSettings, model: createOpenAICompatible(compatible)(config.model),
             instructions: `${routingSettings.instructions}\n必须符合这个 JSON Schema，经程序校验：${JSON.stringify(z.toJSONSchema(routingInput))}`,
           }
-          return runStep(routingSettings, instruction)
-        })
+          return runStep(routingSettings, instruction, abortSignal)
+        }))
+        if (!planned) throw runError('AGENT_TIMEOUT', '后台查询超时，请稍后重试。', 'timeout')
         decision = planned.output.decision
         if (mismatchedPlan(decision) && llmCalls < config.maxSteps && budget.take('repairs')) {
           context.record?.('backend.agent.correction', { reason: 'AGENT_TOOL_MISMATCH', intent: decision.intent,
@@ -182,7 +199,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     const processingRoute = route === 'unsupported' ? 'knowledge_analysis' : route
     const branch = route === 'tool_query' ? 'tool_calls' : 'direct_text'
     context.record?.('backend.decision', { intent: intentName, processingRoute,
-      decisionSource: llmCalls ? 'enhanced_model' : 'clock_shortcut', missing: decision.missing,
+      decisionSource, missing: decision.missing,
       plannedTools: decision.calls?.map(call => call.tool),
     })
     const result = (status, answer, outcomes = []) => {

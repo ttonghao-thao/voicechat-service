@@ -14,13 +14,15 @@ const priceRequest = /股价|股票.{0,24}(?:价格|报价|多少|收盘|行情)
 const closingAlternative = /(?:或者|或是|也可以(?:查)?)(?:它的)?\s*((?:最近|最新|上一|上一个)(?:一个)?(?:交易日)?(?:的)?收盘(?:价|报价))/u
 const requestPrefix = /^(?:(?:请|麻烦你?|帮我|为我|给我|联网|查询|查找|查一下|查一查|搜索|搜一下|检索|查)\s*)+/u
 const timePrefix = new RegExp(
-  `^(?:(?:(?:昨天到今天|昨天至今天|今天上午|今日上午|今天|今日|昨天|昨日|昨儿|最新|实时|近期|刚刚|本周|上周|本月|今年|(?:最近|过去|近)\\s*(?:${spokenCountPattern}|一)\\s*(?:个?小时|个?自然日|天|周|月)|\\d{4}(?:年\\d{1,2}月\\d{1,2}日|-\\d{2}-\\d{2}))\\s*)+(?:的?\\s*(?:发布|刊发|报道|公布))?的?\\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent|(?:past|last) \\d+ (?:hours?|(?:calendar )?days?))\\s+)`, 'iu',
+  `^(?:(?:(?:昨天到今天|昨天至今天|今天上午|今日上午|今天|今日|昨天|昨日|昨儿|明天|明日|明儿|后天|最新|实时|近期|刚刚|本周|上周|本月|今年|(?:最近|过去|近)\\s*(?:${spokenCountPattern}|一)\\s*(?:个?小时|个?自然日|天|周|月)|\\d{4}(?:年\\d{1,2}月\\d{1,2}日|-\\d{2}-\\d{2}))\\s*)+(?:的?\\s*(?:发布|刊发|报道|公布))?的?\\s*|(?:today(?:['’]s)?|yesterday(?:['’]s)?|latest|recent|(?:past|last) \\d+ (?:hours?|(?:calendar )?days?))\\s+)`, 'iu',
 )
 // The model may copy both the subject and the request about how to report it.
 // Keep the topic before the output instruction and verify it against each input.
 const newsOutputInstruction = /[，,。；;]\s*(?:并|再)?\s*(?:请)?(?:告诉我|给我|说出|列出|简述|总结|说明)(?:[一二两三四五\d]+条)?(?:新闻|报道|(?:其|这些|它的)?(?:内容|来源|标题|要点|摘要))/u
 const newsSubjectPrefix = /^(?:(?:新闻|报道)\s*)?(?:(?:有什么|有哪些|发生了什么|有啥|关于|有关)\s*)+/u
 const newsSubjectSuffix = /(?:(?:有什么|有哪些|有啥)\s*|(?:(?:的\s*)?(?:相关|有关)\s*)?(?:的\s*)?)(?:新闻(?:报道)?|要闻|头条|快讯|资讯|报道|消息)(?:\s*[吗呢])?$/u
+const newsHeading = /^(?:新闻|要闻|头条|快讯|资讯|报道)\s*(?:[:：]\s*|(?:关于|有关)\s*)/u
+const simpleNews = /^(?<subject>[\p{L}\p{N}][\p{L}\p{N} .-]{1,59}?)(?:\s*(?:有什么|有哪些|有啥|的|相关))?\s*(?:新闻(?:报道)?|要闻|头条|快讯|资讯|报道|消息)(?:\s*[吗呢])?$/u
 const daysByRange = { day: 1, week: 7, month: 30, year: 365 }
 const countedWindow = new RegExp(
   `(?:最近|过去|近)\\s*(${spokenCountPattern})\\s*(?:个)?(小时|自然日|天)|\\b(?:past|last) (\\d+) (hours?|(?:calendar )?days?)\\b`, 'iu',
@@ -32,7 +34,32 @@ function newsTopic(text) {
 }
 
 function newsSubject(topic) {
-  return topic.replace(newsSubjectPrefix, '').replace(newsSubjectSuffix, '').trim()
+  return topic.replace(newsHeading, '').replace(newsSubjectPrefix, '').replace(newsSubjectSuffix, '').trim()
+}
+
+function newsSubjectKey(subject) {
+  return normalized(subject)
+    .replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, '')
+    .replace(/^科技(?:圈|界|行业|领域)$/u, '科技')
+}
+
+export function currentNewsArgs(context) {
+  const { originalTask, transcript } = context
+  if (!originalTask || !transcript || !context.publicSearch || context.isPrivate?.() || context.privateKnowledge) return null
+  const inputs = [originalTask, transcript].map(normalized)
+  if (inputs.some(input => privateText.test(input) || requestedPublication(input)?.kind !== 'today')) return null
+  // Only shortcut a complete, single-topic question. Compound requests still
+  // go through the model and the same outbound verification.
+  const subjects = inputs.map(input => {
+    const topic = input.replace(requestPrefix, '').replace(timePrefix, '').replace(/[。！？!?]+$/u, '').trim()
+    return topic.match(simpleNews)?.groups.subject?.trim()
+  })
+  const [taskSubject, spokenSubject] = subjects
+  if (!taskSubject || !spokenSubject || newsSubjectKey(taskSubject) !== newsSubjectKey(spokenSubject)) return null
+  if (subjects.some(subject => /什么|哪些|怎么|为什么|以及|并且|还有|顺便|不要|不查|而是|根据/u.test(subject))) return null
+  // Use the spoken, verified scope. resolvePublicQuery still checks both
+  // inputs, and publicationIntent uses the user's original calendar terms.
+  return { query: `${spokenSubject}新闻`, topic: 'news' }
 }
 
 function requestedPublicFact(text) {
@@ -102,6 +129,15 @@ export function resolvePublicQuery(args, ctx) {
   // ASR may contain the topic but omit "新闻". The native task can still
   // establish the format; every outbound term must match the current inputs.
   const news = !archive && (args.topic === 'news' || inputs.some(input => newsTerms.test(input)))
+  if (news) {
+    const topics = inputs.map(newsTopic)
+    // A literal substring may drop a region or other qualifier shared by the
+    // inputs. For explicit news phrases, also compare the complete subjects.
+    if (topics.every(topic => newsSubjectSuffix.test(topic) || newsHeading.test(topic))) {
+      const subject = newsSubjectKey(newsSubject(newsTopic(queryKey)))
+      if (!topics.every(topic => newsSubjectKey(newsSubject(topic)) === subject)) unmatched()
+    }
+  }
   let query = args.query
   let verification = 'literal'
   if (!matches(query) || (news && newsOutputInstruction.test(query))) {
@@ -111,9 +147,10 @@ export function resolvePublicQuery(args, ctx) {
     } else {
       // News wording can surround the subject, as in "关于比特币的新闻".
       const subject = newsSubject(topic)
-      const subjectKey = normalized(subject)
-      if (subjectKey.length < 2 || !inputs.every(input => normalized(newsSubject(newsTopic(input))) === subjectKey)) unmatched()
-      query = subject
+      const subjectKey = newsSubjectKey(subject)
+      const trustedSubjects = inputs.map(input => newsSubject(newsTopic(input)))
+      if (subjectKey.length < 2 || !trustedSubjects.every(value => newsSubjectKey(value) === subjectKey)) unmatched()
+      query = trustedSubjects.at(-1)
     }
     if (privateText.test(normalized(query))) refuse(ctx, 'sensitive_input')
     verification = 'normalized'

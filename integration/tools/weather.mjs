@@ -9,6 +9,20 @@ const vagueLocation = /^(?:这里|那边|当地|我家|我这边|附近|天气|�
 const replacesCity = /换成|改查|换查|\b(?:instead|switch to)\b/iu
 const changesDate = /不是.{0,25}(?:，|,|而?是)|改(?:查|成|为)|换(?:查|成)|\b(?:not|instead)\b/iu
 const dateBasis = /按(?:我的|我这里的|我所在|本地|北京时间|[^，。 ]{1,80}时区)|\b(?:my (?:local )?(?:time|time zone|timezone)|based on [^,.]{1,80} time)\b/iu
+const currentWeather = /^(?:(?:请|帮我|给我|查一下|查询|查查|查|看一下|看看)\s*)*(?:今天|今日|现在|当前)?\s*([\p{Script=Han}]{2,12}?)\s*(?:今天|今日|现在|当前)?\s*(?:的)?\s*(?:天气实况|实时天气|实况天气|天气|气温)(?:怎么样|如何|是多少|多少度|几度|吗|呢)?[。！？!?]*$/u
+
+export function currentWeatherArgs(context) {
+  if (context.weatherContinuation || !context.originalTask || !context.transcript) return null
+  const inputs = [context.originalTask, context.transcript].map(text => text.normalize('NFKC').trim())
+  if (!inputs.some(text => /今天|今日|现在|当前|实时|实况/u.test(text))) return null
+  // The date is determined from the original input by getWeather. Only
+  // shortcut single-city current conditions with agreeing city names.
+  if (inputs.some(text => weatherDateOptions(text).some(date => calendarDayOffset(date) !== 0)
+    || /和|与|或|以及|比较|对比|为什么|怎么(?!样)|历史|过去|未来|预测|预报|不要|不是|别查/u.test(text))) return null
+  const [taskCity, spokenCity] = inputs.map(text => text.match(currentWeather)?.[1])
+  if (!taskCity || taskCity !== spokenCity || vagueLocation.test(spokenCity)) return null
+  return { city: spokenCity, date: 'today', kind: 'current' }
+}
 
 export function weatherDateOptions(text) {
   const absolute = [...text.matchAll(/(\d{4})(?:年|-)(\d{1,2})(?:月|-)(\d{1,2})(?:日|号)?/gu)].map(match =>

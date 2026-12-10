@@ -18,6 +18,7 @@ const maxNativeIds = 4096
 const validId = value => typeof value === 'string' && /^[\w.:-]{1,180}$/.test(value)
 const clip = (value, limit) => typeof value === 'string' ? [...value.trim()].slice(0, limit).join('') : ''
 const terminal = new Set(['completed', 'failed', 'cancelled'])
+const businessFailure = new Set(['unauthorized', 'unsupported', 'error', 'timeout'])
 const captionKey = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 const resultCaptionKey = text => text.normalize('NFKC').toLowerCase()
   .replace(/[\s。！？、；，…“”‘’《》]|[.!?,;:](?!\d)/gu, '')
@@ -503,12 +504,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (!entry.followupAudioObserved) {
           record(entry.turn, 'sophon.result.no_followup_audio', {
             delegationId: entry.id, taskId: entry.taskId,
-            acknowledged: entry.acknowledged === true, waitingMs: turnIdleMs,
+            acknowledged: entry.acknowledged === true, waitingMs: Math.round(now - entry.turn.sentMono),
           })
         }
         failDelivery(g, entry, !entry.acknowledged ? 'ack_unconfirmed'
           : !entry.followupAudioObserved ? 'no_followup_audio'
-            : entry.renderedCaption ? 'result_alignment_unconfirmed' : 'playback_unconfirmed')
+            : entry.lastRenderedResponseId ? 'result_alignment_unconfirmed' : 'playback_unconfirmed')
       }
       const timer = setTimeout(observeDelivery, observationMs)
       g.resultTimers.set(entry, timer)
@@ -519,7 +520,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
     function setDelivery(entry, state) {
       entry.delivery = entry.turn.deliveryState = state
       if (state === 'audio_observed' || state === 'playback_completed') entry.turn.deliveryAttribution = 'candidate'
-      if (state === 'sent') entry.turn.modelConsumption = 'unknown'
+      if (state === 'sent') {
+        entry.turn.modelConsumption = 'unknown'
+        entry.turn.spokenFacts = 'unverified'
+      }
     }
 
     function closeDelivery(g, entry) {
@@ -539,7 +543,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       entry.turn.deliveryFailureReason = reason
       closeDelivery(g, entry)
       record(entry.turn, 'backend.delivery.failed', { taskId: entry.taskId, delegationId: entry.id,
-        resultId: entry.resultId, previousDelivery, reason })
+        resultId: entry.resultId, previousDelivery, reason,
+        candidateResponseId: entry.firstCandidateResponseId,
+        renderedResponseId: entry.lastRenderedResponseId,
+        renderedPcmMs: entry.turn.resultCandidateRenderedPcmMs,
+        renderedCaptionChars: entry.renderedCaption?.length })
       if (generation !== g || g.signal.aborted || !isActive() || getFrontend() !== g.frontend) return
       const message = newMessage(entry.turn, 'assistant', clock.now().valueOf())
       const notice = ['success', 'partial'].includes(entry.turn.businessStatus)
@@ -850,6 +858,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         g.active = entry
         entry.controller = new AbortController()
         entry.execution = 'running'
+        turn.executionState = snapshot.status
         executionContexts.set(entry.taskId, {
           ownerId, sessionId, connectionGeneration: g.id, turnId: turn.id, taskId: entry.taskId, delegationId: id,
           signal: AbortSignal.any([g.signal, entry.controller.signal]), clock, requestReceivedAt: turn.startedAt,
@@ -892,6 +901,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               turn.toolStarted = (turn.toolStarted || 0) + 1
             }
             if (type === 'backend.tool.invoked') turn.toolInvoked = (turn.toolInvoked || 0) + 1
+            if (type === 'backend.tool.request.started') turn.toolRequests = (turn.toolRequests || 0) + 1
             if (type === 'backend.tool.completed') {
               if (details.status === 'ok') turn.toolSucceeded = (turn.toolSucceeded || 0) + 1
               if (details.status === 'cancelled') turn.toolCancelled = (turn.toolCancelled || 0) + 1
@@ -926,15 +936,16 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const { turn } = entry
       if (type === 'task.running') {
         entry.startedMono = performance.now()
+        turn.executionState = task.status
         record(turn, 'backend.task.started', { taskId: task.id })
       }
       if (type === 'task.cancelling') forbidResult(g, entry, 'task_manager_cancel')
       if (!terminal.has(task.status) || type !== `task.${task.status}`) return
       executionContexts.delete(entry.taskId)
       g.active = null
-      entry.execution = task.status
+      entry.execution = turn.executionState = task.status
       turn.status = { completed: 'success', failed: 'error', cancelled: 'cancelled' }[task.status]
-      if (task.status === 'completed' && ['error', 'timeout'].includes(turn.businessStatus)) turn.status = 'error'
+      if (task.status === 'completed' && businessFailure.has(turn.businessStatus)) turn.status = 'error'
       if (task.status === 'failed') turn.answer ??= task.error
       turn.finishedAt = Date.now()
       if (task.status === 'failed' || entry.searchStopped) g.closedSearch = entry
@@ -1085,10 +1096,14 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             } : {}),
           })
           if (response.liveResult && !response.liveResult.followupAudioObserved) {
-            response.liveResult.followupAudioObserved = true
-            updateDeliveryObservation(g, response.liveResult)
+            const entry = response.liveResult
+            entry.followupAudioObserved = true
+            entry.firstCandidateResponseId = id
+            turn.resultCandidateAudioMs = Math.round(performance.now() - turn.sentMono)
+            updateDeliveryObservation(g, entry)
             record(turn, 'sophon.result.followup_audio_candidate', {
-              delegationId: response.liveResult.id, taskId: response.liveResult.taskId, responseId: id, attribution: 'candidate',
+              delegationId: entry.id, taskId: entry.taskId, responseId: id, attribution: 'candidate',
+              sinceSendMs: turn.resultCandidateAudioMs, afterAck: entry.acknowledged === true,
             })
           }
         }
@@ -1348,11 +1363,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         else if (g.mode === 'realtime') observeRealtimeInput(g, event)
         if (event.type === 'error' && g.turn) {
           const failedDelivery = g.receipts.get(event.error?.event_id)
+          const errorCode = /^[A-Za-z][A-Za-z_0-9-]{0,79}$/u.test(event.error?.code || '')
+            ? event.error.code : 'SOPHON_PROTOCOL_ERROR'
+          if (failedDelivery) failedDelivery.turn.deliveryErrorCode = errorCode
           if (failedDelivery) failDelivery(g, failedDelivery, 'upstream_rejected')
           const turn = failedDelivery?.turn || g.turn
-          turn.errorCode = /^[A-Za-z][A-Za-z_0-9-]{0,79}$/u.test(event.error?.code || '')
-            ? event.error.code : 'SOPHON_PROTOCOL_ERROR'
-          record(turn, 'sophon.error', { errorCode: turn.errorCode })
+          if (!failedDelivery) turn.errorCode ??= errorCode
+          record(turn, 'sophon.error', { errorCode })
         }
         return event.type.startsWith('sophon.')
       },
@@ -1378,11 +1395,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             window.ended ??= performance.now()
             if (g.livePlayback === id) g.livePlayback = null
           }
-          if (response.liveResult && phase === 'completed' && response.voiced && response.renderedPcmMs > 0
+          if (response.liveResult && observingDelivery.has(response.liveResult.delivery)
+            && phase === 'completed' && response.voiced && response.renderedPcmMs > 0
             && response.renderedPcmMs + 5 >= response.receivedPcmMs) {
             const entry = response.liveResult
             entry.renderedCaption = ((entry.renderedCaption || '') + resultCaptionKey(response.text)).slice(-6000)
             entry.lastRenderedResponseId = id
+            entry.turn.resultCandidateRenderedPcmMs = (entry.turn.resultCandidateRenderedPcmMs || 0) + response.renderedPcmMs
             entry.lastDeliveryProgressMono = performance.now()
             const missing = entry.clarification?.missingFields || []
             entry.clarificationMatched ||= (missing.includes('city')
