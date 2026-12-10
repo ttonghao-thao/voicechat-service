@@ -322,7 +322,9 @@ export function createAiBackend({ run, getContext, timeoutMs, dependencyHealth }
       const taskSignal = AbortSignal.any([controller.signal, deadline, context.signal, ...(signal ? [signal] : [])])
       const completion = Promise.withResolvers()
       running.set(id, { ownerId, controller, completion: completion.promise })
-      const rootId = randomUUID()
+      // TaskManager scopes activity IDs to the task. Its Web view uses this
+      // status item to distinguish a business failure from runner completion.
+      const rootId = 'voicechat-query'
       const activity = value => {
         const event = backendEvent(BackendEventType.ACTIVITY, { ownerId, taskId: id, activity: value })
         for (const listener of [onEvent, ...listeners]) {
@@ -340,7 +342,8 @@ export function createAiBackend({ run, getContext, timeoutMs, dependencyHealth }
           businessStatus: result.status, sources: result.sources, answer: result.answer, errorCode: result.errorCode,
           metrics: result.metrics,
         })
-        activity({ id: rootId, kind: 'status', status: 'completed', label: '后台查询' })
+        const failed = ['unauthorized', 'unsupported', 'timeout', 'error'].includes(result.status)
+        activity({ id: rootId, kind: 'status', status: failed ? 'failed' : 'completed', label: '后台查询' })
         return { content: [...result.answer].slice(0, 2600).join(''), artifacts: [] }
       } catch (error) {
         const stable = [controller.signal, context.signal, signal].some(value => value?.aborted)

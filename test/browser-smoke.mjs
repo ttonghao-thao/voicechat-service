@@ -534,6 +534,89 @@ test('Chrome plays the quiet end of both a direct Live answer and a delegated se
   t.diagnostic(`Quiet PCM rendered by Chrome: direct ${directTail.toFixed(3)} s, search ${searchTail.toFixed(3)} s`)
 })
 
+test('Chrome shows weather and news results when Live misses them and marks rejected news failed', async t => {
+  const upstream = await externalFixture(t)
+  const config = fixtureConfig(t, upstream, { TAVILY_API_KEY: 'tavily-fixture', SOPHON_LIVE_RESULT_TTL_MS: '2000' })
+  let weatherRequests = 0
+  const newsRequests = []
+  const app = await createService(config, {
+    logger: silentLogger,
+    clock: { now: () => new Date('2026-12-10T07:14:33Z') },
+    async fetchImpl(input, options) {
+      if (String(input) === config.tools.tavily.url) {
+        newsRequests.push(JSON.parse(options.body))
+        return Response.json({ results: [{ title: '受控科技新闻标题', url: 'https://example.com/today',
+          content: '来源摘要。', published_date: '2026-12-10T01:00:00Z' }] })
+      }
+      if (new URL(input).pathname.startsWith('/weather/v1/current/')) {
+        weatherRequests++
+        return Response.json({ metadata: { attributions: ['https://www.qweather.com/'] },
+          validTime: '2026-12-10T15:00:00+08:00', condition: { text: '多云' }, temperature: { value: 5, unit: '°C' } })
+      }
+      return fetch(input, options)
+    },
+  })
+  const server = app.start()
+  await once(server, 'listening')
+  let browser
+  t.after(async () => {
+    await browser?.close()
+    await app.close()
+  })
+  browser = await chromium.launch({
+    channel: process.env.VOICECHAT_CHROME_CHANNEL || 'chrome',
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+  })
+  const origin = `http://127.0.0.1:${server.address().port}`
+
+  for (const [index, { tool, args, objective, transcript, outcome, phase }] of [
+    { tool: 'get_weather', args: { city: '北京', date: '今天' }, objective: '查询今天北京天气',
+      outcome: '实况气温5摄氏度', phase: 'completed' },
+    { tool: 'web_search', args: { query: '今日发布的科技圈要闻', publication: { kind: 'today' } }, objective: '查询今天科技圈新闻',
+      transcript: '今天科技圈有什么新闻？', outcome: '受控科技新闻标题', phase: 'completed' },
+    { tool: 'web_search', args: { query: '今日汽车要闻' }, objective: '查询今天科技圈新闻',
+      transcript: '今天科技圈有什么新闻？', outcome: '没能核对本轮公开搜索的查询词', phase: 'failed' },
+  ].entries()) {
+    upstream.setModel(() => planQueries(tool === 'get_weather' ? 'WEATHER' : 'WEB_SEARCH', { tool, args }))
+    const page = await browser.newPage({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai', permissions: ['microphone'] })
+    const received = []
+    page.on('websocket', socket => socket.on('framereceived', ({ payload }) => received.push(JSON.parse(payload.toString()))))
+    await page.goto(`${origin}/c#d.${ownerA.token}`)
+    await page.getByRole('button', { name: 'Connect' }).click()
+    await page.waitForURL(`${origin}/`)
+    const voice = page.frameLocator('iframe[title="Qwen 实时语音对话"]')
+    await voice.getByRole('button', { name: /开启麦克风|Enable microphone/i }).first().click()
+    const native = await eventually(() => upstream.connections[index], 'browser Live connection')
+    await eventually(() => received.find(event => event.type === 'voice.ready'), 'browser voice ready')
+    const id = `field-case-${index}`
+    if (transcript) native.send({ type: 'session.input_transcript.delta', event_id: `${id}-transcript`,
+      start_ms: 100, end_ms: 720, delta: transcript })
+    native.send({ type: 'session.delegation.created', event_id: id, offset_ms: 800,
+      delegation: { id, type: 'delegation', target: 'client', task: objective } })
+    const commentary = await eventually(() => native.wire.find(event => event.delegation_id === id), 'same-delegation commentary')
+    assert.ok(commentary.content.includes(outcome), commentary.content)
+    if (tool === 'get_weather') {
+      const loud = toneFrame(16000, 2200, 440)
+      const silence = audio(16000, false)
+      native.send({ type: 'session.output_audio.delta', delta: loud })
+      native.send({ type: 'session.output_transcript.delta', delta: '我查一下。' })
+      for (const delta of [loud, loud, silence, silence, silence]) {
+        await delay(95)
+        native.send({ type: 'session.output_audio.delta', delta })
+      }
+    }
+    await voice.locator(`.agent-task.${phase}`).filter({ hasText: outcome }).waitFor()
+    await voice.locator('article.assistant').filter({ hasText: outcome }).filter({ hasText: '未能确认播报' }).waitFor()
+    if (tool === 'get_weather') {
+      const turn = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === id)
+      assert.equal(turn.deliveryFailureReason, 'result_alignment_unconfirmed')
+    }
+    await page.close()
+  }
+  assert.equal(weatherRequests, 1)
+  assert.deepEqual(newsRequests.map(request => [request.query, request.topic]), [['科技圈', 'news']])
+})
+
 test('Chrome keeps stable question and answer bubbles and stops the active output without stopping the microphone', async t => {
   const upstream = await externalFixture(t)
   const app = await createService(fixtureConfig(t, upstream), { logger: silentLogger })

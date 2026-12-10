@@ -1200,7 +1200,7 @@ test('Live records failed delivery if commentary has no matching ACK or produces
       assert.equal(row.deliveryFailureReason, ack ? 'no_followup_audio' : 'ack_unconfirmed')
       const notice = await client.wait('voice.message', event => event.status === 'failed' && event.taskId === row.taskId)
       assert.match(notice.content, /查询结果已返回，语音未能确认播报/u)
-      assert.doesNotMatch(notice.content, /TCP/u)
+      assert.ok(notice.content.startsWith(`${commentary.content}\n`))
       assert.equal(native.wire.filter(event => event.delegation_id === 'missing-playback').length, 1)
       native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
       await eventually(() => app.monitor.detail(ownerA.owner_id, row.id).events.some(event =>

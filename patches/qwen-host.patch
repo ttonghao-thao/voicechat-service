@@ -2192,3 +2192,26 @@ index da14458..af16194 100644
 +    livePlaying,
      visualState: visualVoiceState(state),
      inputReady,
+diff --git a/web/src/task-view.js b/web/src/task-view.js
+--- a/web/src/task-view.js
++++ b/web/src/task-view.js
+@@ -4,6 +4,11 @@
++function voicechatQueryFailed(task) {
++  return task.activity?.some(item => item?.id === 'voicechat-query' && item.status === 'failed')
++}
++
+ export function phaseForTask(task) {
+   if (task.status === 'scheduled') return 'scheduled'
+   if (task.status === 'completed') {
++    if (voicechatQueryFailed(task)) return 'failed'
+     return ['pending', 'delivering'].includes(task.notificationStatus)
+       ? 'responding'
+       : 'completed'
+@@ -97,6 +102,7 @@
+   }
+   if (task.phase === 'scheduled') return taskScheduleDetail(task)
+   if (task.error) return task.error
++  if (task.phase === 'failed' && voicechatQueryFailed(task) && task.result) return task.result
+   if (task.phase === 'cancelled') return t('这项工作已停止')
+   if (task.phase === 'queued') return task.objective
+   if (task.phase === 'finalizing') return t('项目结果已返回，协调 Agent 正在整理')

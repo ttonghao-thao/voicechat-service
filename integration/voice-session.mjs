@@ -534,19 +534,18 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
     function failDelivery(g, entry, reason) {
       if (closedDelivery.has(entry.delivery)) return
       const previousDelivery = entry.delivery
+      const answer = clip(entry.turn.answer || entry.answer, 2600)
       setDelivery(entry, 'delivery_failed')
       entry.turn.deliveryFailureReason = reason
       closeDelivery(g, entry)
       record(entry.turn, 'backend.delivery.failed', { taskId: entry.taskId, delegationId: entry.id,
         resultId: entry.resultId, previousDelivery, reason })
       if (generation !== g || g.signal.aborted || !isActive() || getFrontend() !== g.frontend) return
-      const previous = g.assistantMessages.get(entry.turn.id)
-      const message = previous && !terminalMessage.has(previous.status) ? previous
-        : newMessage(entry.turn, 'assistant', clock.now().valueOf())
+      const message = newMessage(entry.turn, 'assistant', clock.now().valueOf())
       const notice = ['success', 'partial'].includes(entry.turn.businessStatus)
-        ? '查询结果已返回，语音未能确认播报。可以查看本次任务记录。'
-        : '本次查询的反馈未能确认播报，可以查看本次任务记录。'
-      publishMessage(g, entry.turn, message, { content: previous === message && message.content ? message.content + '\n' + notice : notice,
+        ? '查询结果已返回，语音未能确认播报。'
+        : '本次查询的反馈未能确认播报。'
+      publishMessage(g, entry.turn, message, { content: answer ? `${answer}\n${notice}` : notice,
         status: 'failed', reason, taskId: entry.taskId, delegationId: entry.id })
     }
 
@@ -936,6 +935,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       entry.execution = task.status
       turn.status = { completed: 'success', failed: 'error', cancelled: 'cancelled' }[task.status]
       if (task.status === 'completed' && ['error', 'timeout'].includes(turn.businessStatus)) turn.status = 'error'
+      if (task.status === 'failed') turn.answer ??= task.error
       turn.finishedAt = Date.now()
       if (task.status === 'failed' || entry.searchStopped) g.closedSearch = entry
       record(turn, `backend.task.${task.status}`, { taskId: task.id, errorCode: turn.errorCode })

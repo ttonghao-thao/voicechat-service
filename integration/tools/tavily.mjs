@@ -20,7 +20,7 @@ const timePrefix = new RegExp(
 // Keep the topic before the output instruction and verify it against each input.
 const newsOutputInstruction = /[，,。；;]\s*(?:并|再)?\s*(?:请)?(?:告诉我|给我|说出|列出|简述|总结|说明)(?:[一二两三四五\d]+条)?(?:新闻|报道|(?:其|这些|它的)?(?:内容|来源|标题|要点|摘要))/u
 const newsSubjectPrefix = /^(?:(?:新闻|报道)\s*)?(?:(?:有什么|有哪些|发生了什么|有啥|关于|有关)\s*)+/u
-const newsSubjectSuffix = /(?:(?:的\s*)?(?:相关|有关)\s*)?(?:的\s*)?(?:新闻(?:报道)?|要闻|头条|快讯|资讯|报道|消息)(?:\s*[吗呢])?$/u
+const newsSubjectSuffix = /(?:(?:有什么|有哪些|有啥)\s*|(?:(?:的\s*)?(?:相关|有关)\s*)?(?:的\s*)?)(?:新闻(?:报道)?|要闻|头条|快讯|资讯|报道|消息)(?:\s*[吗呢])?$/u
 const daysByRange = { day: 1, week: 7, month: 30, year: 365 }
 const countedWindow = new RegExp(
   `(?:最近|过去|近)\\s*(${spokenCountPattern})\\s*(?:个)?(小时|自然日|天)|\\b(?:past|last) (\\d+) (hours?|(?:calendar )?days?)\\b`, 'iu',

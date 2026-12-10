@@ -44,6 +44,8 @@ export SOPHON_PROBE_PCM_FILE=/absolute/private/live-output.pcm
 node --env-file=/absolute/private/authorized-live.env scripts/probe-sophon.mjs live /absolute/private/input.pcm delegation
 ```
 
+比较固定结果的回传时机时，复用同一输入和同一结果，分别使用默认立即回传和 `SOPHON_PROBE_COMMENTARY_DELAY_MS=8500`。延时从首条原生委派开始计算，只回传一次。每次使用新的 trace 和 PCM 路径，核对真实发出时间、对应 ACK 和原始语音中的事实。
+
 自主探索使用独立本机模型，向其提供用户已说的话与独立 ASR 的播放结果，评审预期留在用例清单。下列示例要求本机 Ollama 已监听且模型已存在。
 
 ```sh

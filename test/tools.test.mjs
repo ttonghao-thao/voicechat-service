@@ -326,6 +326,39 @@ test('news paraphrases must agree on the complete subject before public search',
   assert.equal(requests.length, 1)
 })
 
+test('Tavily aligns spoken news questions and preserves the requested local calendar day', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: [
+      { title: '当天的报道', url: 'https://example.com/today', content: '来源摘要。', published_date: '2026-12-10T01:00:00Z' },
+      { title: '昨天的报道', url: 'https://example.com/yesterday', content: '来源摘要。', published_date: '2026-12-09T11:00:00Z' },
+    ] })
+  } })
+  const scoped = { ...context(), now: new Date('2026-12-10T07:16:36Z'), publicSearch: true,
+    originalTask: '查询今天科技圈新闻', transcript: '今天科技圈有什么新闻？' }
+  const args = { query: '今日发布的科技圈要闻', publication: { kind: 'yesterday' } }
+  const result = await tools.execute('web_search', args, scoped)
+  assert.equal(result.status, 'ok')
+  assert.deepEqual(result.sources.map(source => source.title), ['当天的报道'])
+  assert.equal(requests[0].query, '科技圈')
+  assert.equal(requests[0].topic, 'news')
+  assert.deepEqual(result.data.publicationRange, {
+    kind: 'today', start: '2026-12-09T16:00:00.000Z', end: '2026-12-10T07:16:36.000Z', timezone: 'Asia/Shanghai',
+  })
+
+  for (const overrides of [
+    { publicSearch: false }, { privateKnowledge: true },
+    { transcript: '今天法国科技圈有什么新闻？' },
+    { transcript: '今天内部科技圈有什么新闻？' },
+  ]) {
+    assert.equal((await tools.execute('web_search', args, { ...scoped, ...overrides })).errorCode, 'PUBLIC_SEARCH_RESTRICTED')
+  }
+  assert.equal((await tools.execute('web_search', { ...args, query: '今日发布的互联网要闻' }, scoped)).errorCode,
+    'PUBLIC_SEARCH_RESTRICTED')
+  assert.equal(requests.length, 1)
+})
+
 test('Tavily normalizes a public stock or history request without adding subjects or treating a quote as verified', async () => {
   const requests = []
   const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_url, init) => {

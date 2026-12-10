@@ -16,11 +16,17 @@ if (!['live', 'realtime'].includes(mode) || !file || !['direct', 'delegation', '
   process.exit(2)
 }
 
+const commentaryDelayMs = Number(process.env.SOPHON_PROBE_COMMENTARY_DELAY_MS ?? 0)
+if (!Number.isSafeInteger(commentaryDelayMs) || commentaryDelayMs < 0 || commentaryDelayMs > 15_000) {
+  console.error('SOPHON_PROBE_COMMENTARY_DELAY_MS must be an integer from 0 to 15000')
+  process.exit(2)
+}
 const stats = {
   mode, expected, stage: 'configuration', events: {}, trace: [], callCount: 0, completeTasks: 0,
-  receiptCount: 0, nonSilentFrames: 0, nonSilentAfterResult: 0, inputTranscript: false,
+  receiptCount: 0, nonSilentFrames: 0, nonSilentAfterResult: 0, inputTranscript: false, commentaryDelayMs,
 }
-const timeout = AbortSignal.timeout(45_000)
+const captureLimitMs = 45_000 + commentaryDelayMs
+const timeout = AbortSignal.timeout(captureLimitMs)
 const tracePath = process.env.SOPHON_PROBE_TRACE_FILE
 const outputPath = process.env.SOPHON_PROBE_PCM_FILE
 const commentaryPath = process.env.SOPHON_PROBE_COMMENTARY_FILE
@@ -35,9 +41,10 @@ const alias = value => {
   return identifiers.get(value)
 }
 let socket
+let commentaryTimer
 
 function capture(direction, event, ms, rate) {
-  if (!tracePath || wireTrace.length >= 800) return
+  if (!tracePath || wireTrace.length >= 800 + Math.ceil(commentaryDelayMs / 100) * 2) return
   const row = { direction, ms, type: event.type, fields: Object.keys(event), event_id: alias(event.event_id) }
   for (const key of ['start_ms', 'end_ms', 'offset_ms']) if (Number.isFinite(event[key])) row[key] = event[key]
   if (event.client_event_id) row.client_event_id = alias(event.client_event_id)
@@ -70,6 +77,7 @@ try {
   if (commentaryPath && (expected !== 'delegation' || !fixedCommentary || [...fixedCommentary].length > 2600)) {
     throw new Error('A fixed commentary file requires Live delegation and 1–2600 characters')
   }
+  if (commentaryDelayMs && !fixedCommentary) throw new Error('A commentary delay requires a fixed Live commentary file')
   if (factsPath) {
     if (!fixedCommentary || !tracePath || !outputPath) throw new Error('Fixed fact review requires commentary, trace and PCM files')
     const facts = JSON.parse(await readFile(factsPath, 'utf8'))
@@ -100,6 +108,7 @@ try {
   const receipts = new Set()
   const pendingResponses = new Set()
   let sent = false
+  let commentaryScheduled = false
   const addTrace = (type, fields = {}) => {
     if (stats.trace.length < 250) stats.trace.push({ type, ms: elapsed(), ...fields })
   }
@@ -129,14 +138,20 @@ try {
       if (hasTask) stats.completeTasks++
       callIds.set(delegation.id, seq)
       addTrace(type, { seq, target: delegation.target, hasTask })
-      if (expected === 'delegation' && (!fixedCommentary || !sent)) {
-        const id = 'probe_' + randomUUID()
-        receipts.add(id)
-        if (stats.contentReview) stats.contentReview.pcmOffsetAtSend = outputBytes
-        send({ type: 'session.commentary.append', event_id: id, delegation_id: delegation.id,
-          content: hasTask ? fixedCommentary || '这是一条协议测试结果，查询结果是晴天。' : '没有收到完整查询任务，请重新说明。' })
-        addTrace('session.commentary.append', { seq })
-        sent = true
+      if (expected === 'delegation' && (!fixedCommentary || !commentaryScheduled)) {
+        commentaryScheduled = true
+        const submitCommentary = () => {
+          if (timeout.aborted || socket.readyState !== WebSocket.OPEN) return
+          const id = 'probe_' + randomUUID()
+          receipts.add(id)
+          if (stats.contentReview) stats.contentReview.pcmOffsetAtSend = outputBytes
+          send({ type: 'session.commentary.append', event_id: id, delegation_id: delegation.id,
+            content: hasTask ? fixedCommentary || '这是一条协议测试结果，查询结果是晴天。' : '没有收到完整查询任务，请重新说明。' })
+          addTrace('session.commentary.append', { seq })
+          sent = true
+        }
+        if (commentaryDelayMs) commentaryTimer = setTimeout(submitCommentary, commentaryDelayMs)
+        else submitCommentary()
       }
     } else if (type === 'session.commentary.appended' && receipts.delete(event.client_event_id)) {
       stats.receiptCount++
@@ -168,7 +183,7 @@ try {
     } else if (['session.output_audio.delta', 'response.output_audio.delta', 'response.audio.delta'].includes(type)) {
       if (outputPath && typeof event.delta === 'string') {
         const pcm = Buffer.from(event.delta, 'base64')
-        if (outputBytes + pcm.length <= rate * 2 * 45) {
+        if (outputBytes + pcm.length <= rate * 2 * captureLimitMs / 1000) {
           output.push(pcm)
           outputBytes += pcm.length
         }
@@ -215,7 +230,7 @@ try {
     addTrace('probe.barge_audio')
     await stream(barge)
   }
-  await stream(Buffer.alloc(rate * 2 * 10))
+  await stream(Buffer.alloc(rate * 2 * (10 + Math.ceil(commentaryDelayMs / 1000))))
   if (stats.contentReview && sent) await stream(Buffer.alloc(rate * 2 * 10))
   if (live) {
     send({ type: 'session.close' })
@@ -230,6 +245,7 @@ try {
   stats.error ??= error.code || error.name
   process.exitCode = 1
 } finally {
+  clearTimeout(commentaryTimer)
   socket?.close()
   if (socket && outputPath) {
     await writeFile(outputPath, Buffer.concat(output), { mode: 0o600, flag: 'wx' })
