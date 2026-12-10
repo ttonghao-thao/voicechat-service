@@ -1,5 +1,17 @@
 # Sophon Live 委派结果归属与播报完整性
 
+## V2 公开源码与生产证据
+
+2026-12-10 使用生产门户观察到伦敦日期和星期完整播放，科技新闻仍只有进度提示。显式停止自我介绍后，浏览器在另一响应 ID 收到包含旧自我介绍和新算术答案的 PCM。读取本人任务详情可证实新闻任务有搜索活动和 28 秒分析超时。现有账号缺少同轮原生委派、commentary ACK、Sophon 原始音轨及服务日志。可以把停播后旧话题重现定位到浏览器播放之前，内部首个失败环节仍待验证。 [本轮基线](acceptance.md#2026-12-10-sophon-v2-live-委派专项)
+
+| 公开 V2 源码证据 | 可核对的服务端整改与联合验证 |
+| --- | --- |
+| 固定模型包 `fcb44b6` 的 `serve.sh` 设置 `SOPHON_LIVE_ENGINE=v2`，但 Live `LiveSession.on_start` 直接构造 `VllmOmniAdapter`。其 `tool_result` 发 HTTP Bridge 请求。包内 `V2Adapter` 的回传走引擎现有的调用回执通道。公开包的装配差异可静态确认，生产是否使用这条路径未知。 | 先取部署进程的实际包 SHA、Adapter 类、回传状态及同一 `call_id`。如果实际配置命中错误 Adapter，按现有 V2 协议接入能提交原等待槽的适配器，先用已知调用和单条确定结果确认消费。 [启动脚本](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/serve.sh) · [Live Gateway](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py) · [V2Adapter](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/adapter_v2.py) |
+| `LiveSession.on_event` 在校验委派前发送 ACK。模型模式的 `_idle_update` 和最终 `_post_update` 都可向同一调用提交内容。V2 `thinker_tools` 为每个调用只保留一个 Future，完成/过期后移除，结果处理分支对未知或已消费 ID 不会再次完成 Future。只有确认生产采用该通道时，才能验证进度抢占或过期丢弃。 | 为同一原生会话关联 Live 收件、委派查找、Adapter 发送、等待槽消费、最终 Thinker 结论、TTS 起止和音轨。隔离环境用同源 WAV 注入快速结果和晚于进度消息的结果。若证实抢占，进度和最终结果使用独立内部语义，最终结果只消费一次，过期/无效/重复分别记录。不得用增大客户端观察窗、重复 commentary 或 ACK 代替结果。 [Live 结果处理](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py#L260) · [V2 引擎](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/gateway.py#L268) |
+| Live `_drop_playback` 处理 VAD 或引擎打断。线路 PCM 没有稳定的原生 response ID 与语义取消归属，新的本地播放 ID 无法证明旧引擎内容已结束。 | 同一输入对照引擎取消、历史保留、Talker/Decoder 输出、Live 队列和浏览器渲染。核查是否为旧帧迟到，或 Thinker/Talker 在新响应中重新生成旧主题。若证实前者，应按原响应归属清理队列并拒收迟到帧；若证实后者，应修正切题和历史拼接，用最小同源样本与真实外放复验。 [Live PCM 及打断处理](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py#L430) |
+
+以下保留 V1.6.3 历史记录。
+
 参考源码为 Sophon-Realtime `v1.6.3`，Git 指向 `f0fe89c52f7112e4b7779c75d9713c31ab82b354`。目标环境应先核对实际 Gateway、Adapter、Flash plugin 及权重版本。2026-12-07 生产门户在语音注入前失去 Live 连接，同次生产样本没有 Bridge、Thinker 或 Talker 内部证据。历史已授权隔离 Sophon WSS 证书在北京时间 18:59:59 到期，使用原 TLS 验证直连返回 `CERT_HAS_EXPIRED`。恢复连接时在运行中的 Gateway 容器核对实际目标、证书链、主机名和时钟，再重做同源对照。 [本轮验收](acceptance.md#2026-12-07-生产播报联合诊断)
 
 2026-12-08 恢复后，历史 Sophon WSS 直连收到 `session.started`。使用真实 Sophon 与隔离 VoiceChat 重放原伦敦日期 WAV，同一轮可信时钟给出 2026 年 12 月 8 日星期二，commentary ACK 在发出后约 412 ms 到达。Sophon 随后的字幕开始输出日期，2.0 秒回复 PCM 却重复查询提示。该段在 Sophon 到 VoiceChat 的输入和浏览器接收端 SHA-256 一致，浏览器回执记录了 2.0 秒的完整渲染。已排除该样本在 VoiceChat 转发或浏览器播放时被截断，待用服务端内部同会话的 Thinker、Talker/Decoder 和 Gateway 队列事件精确定位。 [恢复后的复验记录](acceptance.md#2026-12-08-sophon-恢复后的生产复验)

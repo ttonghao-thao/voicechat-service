@@ -2,6 +2,22 @@
 
 规范见 [生产验证方案](docs/production-validation-plan.md)。历史结果见 [验收记录](docs/acceptance.md) 和 [2026-12-05 Live 复验](docs/live-retest-2026-12-05.md)。
 
+## 2026-12-10 Sophon V2 Live Client Delegation
+
+专项分支 `feat/sophon-v2-live` 从 `ffc1da42c1a9d043821c89ca48b355dedd218fec` 创建，包含前一轮已发布的整改。远端 `main` 为 `a8777e4`。以 V2 Live 原生委派为唯一验证协议。
+
+| 阶段 | 进展 |
+| --- | --- |
+| P0-A · 真实旧部署基线 | 证书在 11:17:04 到期，11:29:45 公网验证恢复。补跑两条中断用例并扩展覆盖，总计 16 项尝试，3 通过、8 失败、3 证据不足、2 次 TLS 阻塞。同一账号 Monitor 403，权重、部署 SHA、原生上游轨和内部日志待授权核验。 |
+| P0-B · C01–C05 | `04dac9a`。配置矩阵、无 LLM 受控反馈、握手格式、重复/迟到 ACK、结果 TTL、已确认切题和连接代次隔离受控通过。实际无 LLM 自主语音与候选原生握手待验。 |
+| P0-C / P0-D · C06–C08 | 旧版受控复现新闻二次整理、原生时间窗丢失、长停顿拆气泡及旧任务未取消，候选回归通过。源码保留静音帧与低振幅尾音。线上录音有天气事实变更和新播放 ID 重播旧主题，尚需候选及上游联调。 |
+| P1-E · C09–C11 | 独立转录、授权 Monitor ID 和 PCM 元数据、固定结果 Live 探针及可恢复浏览器评估就绪。固定结果受控探针协议通过，事实状态仍为证据不足。上游归档和固定补丁应用通过。 |
+| P0-F · C12 | 规范、部署、回滚、专项和验收文件已同步。候选本地提交 `04dac9ad0e0ad91b9d1d0f1059121cf3829938fc` 已提供 Git bundle，等候隔离候选门户与实际镜像修订。生产准入受阻。 |
+
+候选受控验证使用 Node 22.22.2。Live 与共用模块 88 项、Chrome 5 项、Web 构建、语法及差异检查通过。首次以排除正则误用了 `--test-name-pattern`，带入本地 Realtime 和 A/B 夹具。最终批次改用 `--test-skip-pattern` 明确排除这些用例，生产接入只使用 Live。
+
+证据目录 `state/voice-evaluation/2026-12-10-sophon-v2/`。收到候选链接后以只读镜像标签核验修订，并设 `VOICE_EVAL_REQUIRE_LIVE=1`，使用 `VOICE_EVAL_INPUT_DIR=state/voice-evaluation/2026-12-08-sophon-restored/inputs` 和 `VOICE_EVAL_SCENARIOS=voice-evaluation/realtime-interaction.json` 重放 TIME-ZONE、TIME-NEWS-DAYS、W01、REG-ANALYSIS、INT-STOP。候选证据使用新批次，不与旧门户混算。 [本轮验收](docs/acceptance.md#2026-12-10-sophon-v2-live-委派专项)
+
 ## 2026-12-08 Sophon 恢复后的生产复验
 
 沿用 `codex/voicechat-native-agent-loop` 的 `04f797f`。继续复用原新闻、天气、知识分析 WAV，补做真实 Sophon 候选对照和独立转录。
