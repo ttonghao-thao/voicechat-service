@@ -2,6 +2,16 @@
 
 规范见 [生产验证方案](docs/production-validation-plan.md)。历史结果见 [验收记录](docs/acceptance.md) 和 [2026-12-05 Live 复验](docs/live-retest-2026-12-05.md)。
 
+## 2026-12-10 部署后查询与播报回归
+
+| 阶段 | 进展 |
+| --- | --- |
+| 生产复现 | Chrome 三项和桌面 WebKit 同源天气一项均失败。新闻有搜索完成活动后超时。地点和 WebKit 天气在出站前路由错配。Chrome 天气任务成功，但接收和播放轨都缺最终实况。 |
+| 候选修复 | 默认 legacy 增加一次受预算和权限约束的错配重规划。查询或整理耗尽执行预算后保留已核实结果。Live 清理字幕中的 `<wait>` 标记，区分后台结果返回和播报未确认。 |
+| 验证与阻塞 | Node 22.22.2 测试 96/96、Chrome 烟测 5/5、Web 构建和差异检查通过。候选留在本地。生产播报仍未通过，需同一委派的 VoiceChat 发送及 ACK、Sophon Adapter 消费和原始音轨，再用同源 WAV 验收。 |
+
+证据及判定见 [部署后验收](docs/acceptance.md#2026-12-10-部署后查询与播报复现)。
+
 ## 2026-12-10 Sophon V2 Live Client Delegation
 
 专项分支 `feat/sophon-v2-live` 从 `ffc1da42c1a9d043821c89ca48b355dedd218fec` 创建，包含前一轮已发布的整改。远端 `main` 为 `a8777e4`。以 V2 Live 原生委派为唯一验证协议。

@@ -118,11 +118,93 @@ test('query compatibility and permission checks prevent incorrect or unlicensed 
   const input = { instruction: '查天气', context, signal: new AbortController().signal }
   fixture.setModel(() => planQueries('WEATHER', { tool: 'web_search', args: { query: '天气预报' } }))
   await assert.rejects(run(input), { code: 'AGENT_TOOL_MISMATCH' })
+  assert.equal(fixture.counts.llm, 2)
   fixture.setModel(() => planQueries('WEATHER', { tool: 'get_weather', args: { city: '北京', date: '今天' } }))
   const result = await run({ ...input, context: { ...context, enabledTools: [] } })
   assert.equal(result.status, 'unauthorized')
   assert.equal(result.processingRoute, 'tool_query')
   assert.equal(result.llmCalls, 1)
+})
+
+test('legacy repairs a mismatched public location plan before the first tool request', async t => {
+  const fixture = await externalFixture(t)
+  const query = '海滨展览馆在哪里'
+  const originalTask = `查一下${query}`
+  const requests = []
+  fixture.setModel(body => {
+    if (!routingRequest(body)) return complete('公开来源称展览馆位于海滨大道。')
+    if (body.messages.at(-1).content.includes('必须使用 web_search')) {
+      return planQueries('WEB_SEARCH', { tool: 'web_search', args: { query } })
+    }
+    return planQueries('WEB_SEARCH', { tool: 'get_current_datetime', args: {} })
+  })
+  const tools = createBusinessTools(loadToolConfig({ TAVILY_API_KEY: 'public-fixture' }), {
+    async fetchImpl(_url, { body }) {
+      requests.push(JSON.parse(body).query)
+      return Response.json({ results: [{ url: 'https://example.test/venue', title: '地点信息', content: '展览馆位于海滨大道。' }] })
+    },
+  })
+  const result = await createSdkRunner(configFor(fixture), tools)({ instruction: originalTask,
+    context: { ...context, originalTask, enabledTools: ['get_current_datetime', 'web_search'], publicSearch: true },
+    signal: new AbortController().signal })
+  assert.equal(result.status, 'success')
+  assert.equal(result.llmCalls, 3)
+  assert.deepEqual(requests, [query])
+  assert.equal(result.sources[0].url, 'https://example.test/venue')
+  assert.match(result.answer, /海滨大道/u)
+})
+
+test('legacy reserves time to return verified sources after result composition times out', async t => {
+  const fixture = await externalFixture(t)
+  const finished = Promise.withResolvers()
+  fixture.setModel(async body => {
+    if (routingRequest(body)) return planQueries('WEB_SEARCH', { tool: 'web_search', args: { query: '展览馆地址' } })
+    await finished.promise
+    return complete('晚到的整理不能覆盖已交付的结果。')
+  })
+  t.after(() => finished.resolve())
+  const source = { title: '展览馆地址', url: 'https://example.test/venue' }
+  const timeoutMs = 1200
+  const safety = []
+  const backend = createAiBackend({
+    run: createSdkRunner(configFor(fixture, { timeoutMs, resultReserveMs: 600 }), {
+      async execute() { return { ok: true, status: 'ok', data: {}, sources: [source] } },
+    }),
+    getContext: () => ({ ...context, originalTask: '查询展览馆地址', enabledTools: ['web_search'],
+      signal: new AbortController().signal, record: (...args) => safety.push(args) }),
+    timeoutMs,
+  })
+  await backend.start()
+  const result = await backend.submit({ id: 'task_composition', ownerId: context.ownerId, instruction: '查询展览馆地址' })
+  assert.equal(fixture.counts.llm, 2)
+  assert.match(result.content, /example\.test.*整理超时/u)
+  const [, details] = safety.find(([event]) => event === 'backend.result.ready')
+  assert.equal(details.businessStatus, 'partial')
+  assert.deepEqual(details.sources, [source])
+})
+
+test('legacy retains a completed news result when a subsequent tool exhausts the query budget', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(() => planQueries('WEB_SEARCH',
+    { tool: 'web_search', args: { query: '科技新闻' } },
+    { tool: 'get_current_datetime', args: {} },
+  ))
+  const originalTask = '查今天的科技新闻'
+  const source = { title: '已核对的科技报道', url: 'https://example.test/news', publishedAt: '2026-12-10' }
+  const attempted = []
+  const result = await createSdkRunner(configFor(fixture, { timeoutMs: 1200, resultReserveMs: 600 }), {
+    async execute(name, _args, { signal }) {
+      attempted.push(name)
+      if (name === 'get_current_datetime') await delay(3000, undefined, { signal })
+      return { ok: true, status: 'ok', data: { topic: 'news' }, sources: [source] }
+    },
+  })({ instruction: originalTask, context: { ...context, originalTask, enabledTools: ['web_search', 'get_current_datetime'] },
+    signal: AbortSignal.timeout(1200) })
+  assert.deepEqual(attempted, ['web_search', 'get_current_datetime'])
+  assert.equal(result.status, 'partial')
+  assert.match(result.answer, /已核对的科技报道.*部分查询超时/u)
+  assert.deepEqual(result.sources, [source])
+  assert.equal(fixture.counts.llm, 1)
 })
 
 test('an unambiguous clock task stays grounded when a transcript repeats a connective', async t => {

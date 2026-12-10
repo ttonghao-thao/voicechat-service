@@ -49,6 +49,24 @@ test('Live requires a configured Live URL', t => {
   assert.throws(() => fixtureConfig(t, { origin: '127.0.0.1' }, { SOPHON_LIVE_URL: '' }), /SOPHON_LIVE_URL is required/u)
 })
 
+test('Live keeps fragmented Sophon wait markers out of playback captions', () => {
+  const protocol = createLiveProtocol(16000)
+  protocol.setDiagnosticObserver(() => true)
+  const caption = delta => protocol.normalizeIncoming({ type: 'session.output_transcript.delta', delta })
+  const frame = voiced => protocol.normalizeIncoming({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
+  assert.deepEqual(caption('<wa').map(event => event.type), ['sophon.output.caption'])
+  assert.equal(caption('it>')[0].delta, 'it>')
+  assert.equal(frame(true).filter(event => event.type === 'response.output_audio.delta').length, 1)
+  assert.equal(caption('我查一下。<w').at(-1).delta, '我查一下。')
+  assert.deepEqual(caption('ait').map(event => event.type), ['sophon.output.caption'])
+  frame(false)
+  frame(false)
+  const closed = frame(false).find(event => event.type === 'response.output_audio_transcript.done')
+  assert.equal(closed.transcript, '我查一下。')
+  frame(true)
+  assert.equal(caption('a < b <water').at(-1).delta, 'a < b <water')
+})
+
 test('Gateway reports authorized passive dependency health separately from adapter readiness', async t => {
   const { upstream, origin, request } = await create(t, { AGENT_EXECUTION_MODE: 'native' })
   const route = '/api/voicechat/health'
@@ -1181,7 +1199,7 @@ test('Live records failed delivery if commentary has no matching ACK or produces
       assert.equal(row.businessStatus, 'success')
       assert.equal(row.deliveryFailureReason, ack ? 'no_followup_audio' : 'ack_unconfirmed')
       const notice = await client.wait('voice.message', event => event.status === 'failed' && event.taskId === row.taskId)
-      assert.match(notice.content, /未能确认播报/u)
+      assert.match(notice.content, /查询结果已返回，语音未能确认播报/u)
       assert.doesNotMatch(notice.content, /TCP/u)
       assert.equal(native.wire.filter(event => event.delegation_id === 'missing-playback').length, 1)
       native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })

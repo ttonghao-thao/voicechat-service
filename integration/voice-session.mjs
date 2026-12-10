@@ -543,7 +543,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const previous = g.assistantMessages.get(entry.turn.id)
       const message = previous && !terminalMessage.has(previous.status) ? previous
         : newMessage(entry.turn, 'assistant', clock.now().valueOf())
-      const notice = '本次查询的反馈未能确认播报，可以查看本次任务记录。'
+      const notice = ['success', 'partial'].includes(entry.turn.businessStatus)
+        ? '查询结果已返回，语音未能确认播报。可以查看本次任务记录。'
+        : '本次查询的反馈未能确认播报，可以查看本次任务记录。'
       publishMessage(g, entry.turn, message, { content: previous === message && message.content ? message.content + '\n' + notice : notice,
         status: 'failed', reason, taskId: entry.taskId, delegationId: entry.id })
     }

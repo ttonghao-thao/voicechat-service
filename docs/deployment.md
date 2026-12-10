@@ -463,10 +463,10 @@ Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可�
 | `AGENT_EXECUTION_MODE` | `legacy` | `legacy` 使用已发布的结构化查询计划，`native` 候选由 SDK 执行 Function Calling。切换需要重启 Gateway。单任务使用开始时的模式。 |
 | `AGENT_MAX_STEPS` | `5` | 单次 Agent 任务的步骤上限，接受 `1`–`12` 的整数。 |
 | `AGENT_MAX_TOOL_CALLS` | `6` | 单次 Agent 任务的工具调用上限，接受 `1`–`24` 的整数。Native 按串行工具尝试计数，重试和任务内缓存命中也占用尝试数。 |
-| `AGENT_MAX_REPAIRS` | `1` | Native 的工具参数及决策纠正上限，接受 `0`–`2` 的整数。 |
+| `AGENT_MAX_REPAIRS` | `1` | 工具参数及决策纠正上限，接受 `0`–`2` 的整数。legacy 只尝试一次错配重规划，设为 `0` 可关闭。 |
 | `AGENT_MAX_TOOL_RETRIES` | `1` | Native 的只读工具临时故障重试上限，接受 `0`–`2` 的整数。 |
 | `AGENT_TIMEOUT_MS` | `30000` | 单次 Agent 任务超时，单位毫秒，接受 `1000`–`120000` 的整数。 |
-| `AGENT_RESULT_RESERVE_MS` | `2000` 与总超时一半的较小值 | Native 的结果封装和交付调度预留毫秒。接受从 0 到 `AGENT_TIMEOUT_MS - 100` 的整数。 |
+| `AGENT_RESULT_RESERVE_MS` | `2000` 与总超时一半的较小值 | 结果封装和交付调度预留毫秒。legacy 的查询计划纠正、工具执行和结果整理使用扣除预留后的时间。接受从 0 到 `AGENT_TIMEOUT_MS - 100` 的整数。 |
 | `TOOL_TIMEOUT_MS` | `8000` | 单次工具请求超时，单位毫秒，接受 `100`–`60000` 的整数。 |
 | `QWEATHER_API_BASE_URL` | 空 | 账号专属的 HTTP(S) API 根 URL。启用天气须同时配置 Key 或 Bearer Token。 |
 | `QWEATHER_API_KEY` | 空 | QWeather API Key，在 `QWEATHER_BEARER_TOKEN` 为空时使用。 |

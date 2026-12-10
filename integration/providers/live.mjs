@@ -3,6 +3,8 @@ import { openAiCompatibleProtocol } from 'qwen-audio-agent/realtime-provider'
 import { pcmActivity } from './audio.mjs'
 
 const playbackIdleMs = 300
+const waitMarker = '<wait>'
+const waitMarkerPrefix = /<(?:w(?:a(?:i(?:t)?)?)?)?$/u
 export const sophonLiveMedia = Symbol('Sophon Live media')
 const localEvent = Symbol('Sophon Live local event')
 
@@ -21,10 +23,18 @@ export function createLiveProtocol(rate, { emit } = {}) {
   let silenceMs = 0
   let hold = null
   let earlyText = ''
+  let captionPrefix = ''
   let diagnosticEnabled
   let pcmSequence = 0
   let closed = false
   const outputIds = new Set()
+
+  function captionDelta(delta) {
+    // Sophon can stream its silence marker one token at a time.
+    const text = (captionPrefix + delta).replaceAll(waitMarker, '')
+    captionPrefix = text.match(waitMarkerPrefix)?.[0] || ''
+    return captionPrefix ? text.slice(0, -captionPrefix.length) : text
+  }
 
   function repeated(event) {
     const id = event.event_id
@@ -40,6 +50,7 @@ export function createLiveProtocol(rate, { emit } = {}) {
     const { id, transcript, frames, pcmMs, lowLevelMs } = segment
     segment = null
     earlyText = ''
+    captionPrefix = ''
     return [
       ...(transcript && status === 'completed'
         ? [{ type: 'response.output_audio_transcript.done', response_id: id, transcript }] : []),
@@ -113,6 +124,7 @@ export function createLiveProtocol(rate, { emit } = {}) {
       silenceMs = 0
       hold = { reason, hasNewInput: false, discardedFrames: 0 }
       earlyText = ''
+      captionPrefix = ''
       for (const event of finish(reason, 'cancelled')) emit?.({ ...event, [localEvent]: true })
       return null
     },
@@ -152,12 +164,14 @@ export function createLiveProtocol(rate, { emit } = {}) {
             startMs: event.start_ms, endMs: event.end_ms, discarded: Boolean(hold),
           }] : []
           if (hold) return events
+          const delta = captionDelta(event.delta)
+          if (!delta) return events
           if (!segment) {
-            earlyText = (earlyText + event.delta).slice(-256)
+            earlyText = (earlyText + delta).slice(-256)
             return events
           }
-          segment.transcript = (segment.transcript + event.delta).slice(0, 3000)
-          events.push({ type: 'response.output_audio_transcript.delta', response_id: segment.id, delta: event.delta.slice(0, 256) })
+          segment.transcript = (segment.transcript + delta).slice(0, 3000)
+          events.push({ type: 'response.output_audio_transcript.delta', response_id: segment.id, delta: delta.slice(0, 256) })
           return events
         }
         case 'response.done':

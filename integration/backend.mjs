@@ -5,9 +5,11 @@ import { z } from 'zod'
 import { BackendEventType, backendEvent, defineBackendAdapter } from 'qwen-audio-agent/backend-adapter-sdk'
 import { toolDefinitions, toolFailure, toolNames } from './tools/index.mjs'
 import { currentDateTimeOnly, timeContext } from './time.mjs'
-import { businessStatus, canonicalWeather, isNewsOutcome, newsDetailLimit, newsHeadlines, outcomeMessage,
-  resultSources, runError } from './agent/result.mjs'
+import { businessStatus, canonicalFacts, canonicalWeather, isNewsOutcome, newsDetailLimit, newsHeadlines, outcomeMessage,
+  resultSources, runError, sourceSummary } from './agent/result.mjs'
 import { createNativeRunner } from './agent/runner.mjs'
+import { executionBudget } from './agent/budget.mjs'
+import { requestProfile } from './agent/policy.mjs'
 
 const intentTool = {
   DATETIME: 'get_current_datetime', WEATHER: 'get_weather',
@@ -27,6 +29,8 @@ const routingInput = z.strictObject({
   ]),
 })
 const routingOutput = Output.object({ name: 'voice_task_decision', schema: routingInput })
+const mismatchedPlan = ({ route, intent, calls }) => route === 'tool_query' && intentTool[intent]
+  && !calls.some(call => call.tool === intentTool[intent])
 const planInstructions = `你负责判断语音委派的当前用户意图。返回一个 JSON 对象，其中 decision 是本次唯一的处理决定。
 普通知识、闲聊和无需外部数据的推理选择 knowledge_analysis，在 answer 中直接给出简洁可播报的结论。
 必要条件语义不明且不能从最近已确认的会话补全时选择 clarification，给出一个具体问题。天气城市必需，未指定日期可按城市当地今天。日期、城市或主题被修改时保留仍适用的条件。
@@ -45,6 +49,20 @@ export function createSdkRunner(config, business, options = {}) {
 function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, observeLlm } = {}) {
   return async function run({ instruction, context, signal, activity = () => {} }) {
     signal.throwIfAborted()
+    const budget = executionBudget(config, context, signal)
+    async function withinQueryBudget(operation) {
+      signal.throwIfAborted()
+      if (budget.expired()) return null
+      try {
+        const value = await operation(budget.signal)
+        signal.throwIfAborted()
+        return budget.signal.aborted ? null : value
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!budget.expired()) throw error
+        return null
+      }
+    }
     const time = timeContext(context)
     context.record?.('backend.time.context', time)
     const enabled = context.enabledTools || []
@@ -66,16 +84,18 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
           })
           return response
         } catch (error) {
-          if (!signal.aborted || signal.reason?.name === 'TimeoutError') observeLlm?.('degraded')
+          const requestSignal = init.signal || signal
+          if (!requestSignal.aborted || requestSignal.reason?.name === 'TimeoutError') observeLlm?.('degraded')
           context.record?.('backend.llm.completed', {
-            call, status: signal.aborted ? 'cancelled' : 'error', durationMs: Math.round(performance.now() - start),
+            call, status: requestSignal.aborted ? 'cancelled' : 'error', durationMs: Math.round(performance.now() - start),
           })
           throw error
         }
       },
     }
     async function executeTool({ tool: name, args }, privateKnowledge) {
-      signal.throwIfAborted()
+      const toolSignal = budget.signal
+      toolSignal.throwIfAborted()
       if (!enabled.includes(name)) {
         const result = toolFailure('TOOL_FORBIDDEN', '当前会话没有启用这项查询。')
         context.record?.('backend.tool.rejected', { tool: name, errorCode: result.errorCode })
@@ -86,11 +106,11 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
       context.record?.('backend.tool.started', { tool: name, callId: id })
       activity({ id, kind: 'tool', label: name, status: 'running' })
       const result = await business.execute(name, args, {
-        ...context, signal, privateKnowledge: privateKnowledge || context.isPrivate?.(),
+        ...context, signal: toolSignal, privateKnowledge: privateKnowledge || context.isPrivate?.(),
         record: (event, details) => context.record?.(event, { ...details, callId: id }),
       })
-      const status = signal.aborted ? 'cancelled' : result.ok ? result.status : 'error'
-      const outcome = signal.aborted ? 'cancelled' : businessStatus(result)
+      const status = toolSignal.aborted ? 'cancelled' : result.ok ? result.status : 'error'
+      const outcome = toolSignal.aborted ? 'cancelled' : businessStatus(result)
       context.record?.('backend.tool.completed', {
         tool: name, callId: id, status, businessStatus: outcome,
         durationMs: Math.round(performance.now() - start), errorCode: result.errorCode,
@@ -102,16 +122,16 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
           forecastDate: result.data.date, sourceCount: result.sources.length,
         } : {}),
       })
-      activity({ id, kind: 'tool', label: name, status: result.ok && !signal.aborted ? 'completed' : 'failed' })
-      signal.throwIfAborted()
+      activity({ id, kind: 'tool', label: name, status: result.ok && !toolSignal.aborted ? 'completed' : 'failed' })
+      toolSignal.throwIfAborted()
       return result
     }
 
     const model = createOpenAICompatible({ ...compatible, supportsStructuredOutputs: true })(config.model)
-    const runStep = async (settings, prompt) => {
+    const runStep = async (settings, prompt, abortSignal = signal) => {
       const result = await new ToolLoopAgent({
         model, maxRetries: 0, stopWhen: stepCountIs(1), ...settings,
-      }).generate({ prompt, abortSignal: signal })
+      }).generate({ prompt, abortSignal })
       observeLlm?.('ready')
       return result
     }
@@ -121,7 +141,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     if (clockOnly.length && clockOnly.every(currentDateTimeOnly)) {
       decision = { route: 'tool_query', intent: 'DATETIME', calls: [{ tool: 'get_current_datetime', args: {} }] }
     } else {
-      const routingSettings = {
+      let routingSettings = {
         instructions: [planInstructions,
           toolNames.map(name => `${name} (${enabled.includes(name) ? '已启用' : '未启用'}) ${toolDefinitions[name].description}`).join('\n'),
           `可信时间上下文仅供识别参数 ${JSON.stringify(time)}`, style].filter(Boolean).join('\n'),
@@ -133,11 +153,24 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
           // JSON mode remains schema-validated locally for providers that
           // reject the structured response-format field.
           context.record?.('backend.llm.structured_fallback', { httpStatus: error.statusCode })
-          return runStep({ ...routingSettings, model: createOpenAICompatible(compatible)(config.model),
+          routingSettings = { ...routingSettings, model: createOpenAICompatible(compatible)(config.model),
             instructions: `${routingSettings.instructions}\n必须符合这个 JSON Schema，经程序校验：${JSON.stringify(z.toJSONSchema(routingInput))}`,
-          }, instruction)
+          }
+          return runStep(routingSettings, instruction)
         })
         decision = planned.output.decision
+        if (mismatchedPlan(decision) && llmCalls < config.maxSteps && budget.take('repairs')) {
+          context.record?.('backend.agent.correction', { reason: 'AGENT_TOOL_MISMATCH', intent: decision.intent,
+            plannedTools: decision.calls.map(call => call.tool) })
+          const requiredTools = [...requestProfile(context).required]
+          const expected = requiredTools.length === 1 ? requiredTools[0] : null
+          const correction = ['上一个计划的意图与所选工具不一致。根据本轮请求重新选择意图、工具和参数。',
+            expected && `条件齐全时必须使用 ${expected}，缺少必要条件时澄清。`].filter(Boolean).join(' ')
+          const corrected = (await withinQueryBudget(abortSignal =>
+            runStep(routingSettings, `${instruction}\n\n${correction}`, abortSignal)))?.output.decision
+          if (corrected && (!expected || corrected.route === 'clarification' || corrected.route === 'unsupported'
+            || corrected.calls?.some(call => call.tool === expected))) decision = corrected
+        }
       } catch (error) {
         if (NoObjectGeneratedError.isInstance(error)) throw runError('AGENT_ROUTE_INVALID', '后台未能确定处理方式，请重新描述一下需要。')
         throw error
@@ -145,6 +178,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
       signal.throwIfAborted()
     }
     const { intent: intentName, route } = decision
+    const english = context.locale?.toLowerCase().startsWith('en')
     const processingRoute = route === 'unsupported' ? 'knowledge_analysis' : route
     const branch = route === 'tool_query' ? 'tool_calls' : 'direct_text'
     context.record?.('backend.decision', { intent: intentName, processingRoute,
@@ -162,8 +196,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     if (route === 'clarification') return { ...result('need_clarification', decision.question),
       clarification: { missingFields: [decision.missing === 'location' ? 'city' : decision.missing] } }
     if (route === 'unsupported') return result('unsupported', '当前语音助手不支持这个请求。')
-    const mainTool = intentTool[intentName]
-    if (mainTool && !decision.calls.some(call => call.tool === mainTool)) {
+    if (mismatchedPlan(decision)) {
       throw runError('AGENT_TOOL_MISMATCH', '后台未能选择符合请求的查询工具，请重试。')
     }
     if (intentName === 'REASONING' && decision.calls.every(call => call.tool === 'get_current_datetime')
@@ -179,9 +212,14 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     if (privateKnowledge) context.markPrivate?.()
     const outcomes = []
     let stoppedSearch = false
+    let collectionTimedOut = false
     for (const call of unique.values()) {
       if (call.tool === 'web_search' && stoppedSearch) continue
-      const value = await executeTool(call, privateKnowledge)
+      const value = await withinQueryBudget(() => executeTool(call, privateKnowledge))
+      if (!value) {
+        collectionTimedOut = true
+        break
+      }
       const status = businessStatus(value)
       outcomes.push({ tool: call.tool, args: call.args, value, status })
       if (call.tool === 'web_search' && status !== 'success') stoppedSearch = true
@@ -189,7 +227,9 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     const verified = outcomes.filter(({ status }) => status === 'success' || status === 'partial')
     const missing = outcomes.filter(({ status }) => status !== 'success')
     const messages = [...new Set(missing.map(({ value, status }) => outcomeMessage(value, status)))]
+    if (collectionTimedOut) messages.push(english ? 'Part of the query timed out.' : '部分查询超时。')
     if (!verified.length) {
+      if (collectionTimedOut) throw runError('AGENT_TIMEOUT', '后台查询超时，请稍后重试。', 'timeout')
       const [outcome] = missing
       const answer = messages.join(' ')
       if (['error', 'timeout', 'cancelled'].includes(outcome.status)) {
@@ -206,10 +246,9 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
       answer = verified.map(({ value }) => value.data.spoken).join(' ')
     } else if (verified.every(({ tool, value }) => tool === 'get_weather' && value.data.place
       && (value.data.temperature || value.data.high || value.data.forecasts?.length))) {
-      answer = canonicalWeather(verified, context.locale?.toLowerCase().startsWith('en'))
+      answer = canonicalWeather(verified, english)
     } else if (verified.every(isNewsOutcome)) {
       const request = { text: context.transcript || instruction, nativeTask: context.originalTask }
-      const english = context.locale?.toLowerCase().startsWith('en')
       const headlines = newsHeadlines(verified, request, english)
       const limitation = headlines ? newsDetailLimit(request, english) : '本轮未取得可核对刊发日期的新闻标题。'
       if (limitation) messages.push(limitation)
@@ -218,18 +257,28 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     } else {
       if (llmCalls >= config.maxSteps) throw runError('AGENT_INCOMPLETE', '查询结果已返回，但本轮未完成整理。')
       const evidence = verified.map(({ tool, value }) => ({ tool, data: value.data, sources: value.sources }))
-      const composed = await runStep({ instructions: [answerInstructions, style].filter(Boolean).join('\n') },
-        `${instruction}\n\n本轮已经验证的工具证据\n${JSON.stringify(evidence)}`)
+      const composed = await withinQueryBudget(abortSignal => runStep({
+        instructions: [answerInstructions, style].filter(Boolean).join('\n'),
+      }, `${instruction}\n\n本轮已经验证的工具证据\n${JSON.stringify(evidence)}`, abortSignal))
       signal.throwIfAborted()
+      if (!composed) {
+        const profile = requestProfile(context)
+        const facts = canonicalFacts(verified, profile, english)
+        const headlines = newsHeadlines(verified, profile, english)
+        const sources = sourceSummary(verified.filter(outcome => !isNewsOutcome(outcome)), english)
+        const notice = !collectionTimedOut && (english ? 'The query returned results, but the analysis timed out.' : '查询已返回，但结果整理超时。')
+        return result('partial', [facts, headlines, sources, notice, ...messages].filter(Boolean).join(' '),
+          verified.map(({ value }) => value))
+      }
       if (composed.finishReason !== 'stop' || composed.toolCalls.length) {
         throw runError('AGENT_INCOMPLETE', '查询结果已返回，但本轮未完成整理。')
       }
       answer = composed.text.trim()
       if (!answer) throw runError('AGENT_EMPTY_ANSWER', '后台没有生成可用答复。')
     }
-    if (missing.length) answer = `已查到部分信息。${answer} ${messages.join(' ')}`
+    if (messages.length) answer = `已查到部分信息。${answer} ${messages.join(' ')}`
     const confirmedWeather = verified.filter(({ tool, value }) => tool === 'get_weather' && value.sources.length)
-    return { ...result(missing.length ? 'partial' : 'success', answer, verified.map(({ value }) => value)),
+    return { ...result(messages.length ? 'partial' : 'success', answer, verified.map(({ value }) => value)),
       ...(confirmedWeather.length === 1 && { confirmedWeather: { city: confirmedWeather[0].args.city } }) }
   }
 }

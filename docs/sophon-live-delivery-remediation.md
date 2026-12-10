@@ -4,6 +4,8 @@
 
 2026-12-10 使用生产门户观察到伦敦日期和星期完整播放，科技新闻仍只有进度提示。显式停止自我介绍后，浏览器在另一响应 ID 收到包含旧自我介绍和新算术答案的 PCM。读取本人任务详情可证实新闻任务有搜索活动和 28 秒分析超时。现有账号缺少同轮原生委派、commentary ACK、Sophon 原始音轨及服务日志。可以把停播后旧话题重现定位到浏览器播放之前，内部首个失败环节仍待验证。 [本轮基线](acceptance.md#2026-12-10-sophon-v2-live-委派专项)
 
+部署后南京天气样本在后台终态前就收到并播出未经查询结果支持的高低温。Chrome 样本后续获得实况 7.01°C，收件和播放都没有这条结果。四次现场复现的第二段音频集中在任务运行后约 8 秒。核对同一次 `sophon.result.sent` 和 `sophon.result.acknowledged`，再比较 Sophon 的 `_idle_update`、`_post_update` 对应的 `tool_result` 回执、等待槽消费和原始音轨。若确认空进度先消费调用，隔离环境用同源 WAV 分别在默认进度定时器前后提交同一条固定结果，对照禁止进度写入该调用槽后的终态消费及音轨。 [部署后复现](acceptance.md#2026-12-10-部署后查询与播报复现) · [公开 V2 默认计时与回传](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py#L78)
+
 | 公开 V2 源码证据 | 可核对的服务端整改与联合验证 |
 | --- | --- |
 | 固定模型包 `fcb44b6` 的 `serve.sh` 设置 `SOPHON_LIVE_ENGINE=v2`，但 Live `LiveSession.on_start` 直接构造 `VllmOmniAdapter`。其 `tool_result` 发 HTTP Bridge 请求。包内 `V2Adapter` 的回传走引擎现有的调用回执通道。公开包的装配差异可静态确认，生产是否使用这条路径未知。 | 先取部署进程的实际包 SHA、Adapter 类、回传状态及同一 `call_id`。如果实际配置命中错误 Adapter，按现有 V2 协议接入能提交原等待槽的适配器，先用已知调用和单条确定结果确认消费。 [启动脚本](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/serve.sh) · [Live Gateway](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py) · [V2Adapter](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/adapter_v2.py) |
