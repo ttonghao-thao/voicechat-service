@@ -1,7 +1,7 @@
 # 固定上游与补丁
 
 - **qwen-audio-agent** 使用 Git 提交 `e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5`，对应源码版本 2.1.0。该提交包含 `concurrentVoicePlayback`、`pacedOutputAudio` 和 `toolOutputsBeforeResponse`。开发环境从 Git 取完整提交。Docker 从仓库内的源码归档装配 Gateway 和 Web，使用同一份上游 `package-lock.json` 构建。运行镜像包含上游许可证、NOTICE 和第三方许可信息。 [固定源码](https://github.com/QwenAudio/qwen-audio-agent/tree/e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5)
-- **Sophon-Realtime** 的协议参考提交为 `dda9d97a963e4efb407a6843c75f042c603578a3`。上游模型服务和其权重独立部署。服务侧版本需由真实验收环境提供。 [Live Gateway](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/gateway.py) · [Realtime Gateway](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/realtime.py)
+- **Sophon V2 Live** 的公开源码参考模型包 `fcb44b637ba4b5be839af89ba353efdbf3759879`。上游服务和权重独立部署，实际版本由验收环境确认。 [V2 Live Gateway](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py) · [历史协议源码](https://github.com/adventists-ai/sophon-realtime/tree/dda9d97a963e4efb407a6843c75f042c603578a3/live)
 - **AI SDK** `ai@6.0.339`，`@ai-sdk/openai-compatible@2.0.96`，`zod@4.6.6`，依赖由 npm lock 固定。 [ToolLoopAgent](https://ai-sdk.dev/docs/reference/ai-sdk-core/tool-loop-agent) · [OpenAI-compatible provider](https://ai-sdk.dev/providers/openai-compatible-providers)
 - **业务接口** CueKB `30970e9` 的 `cuekb.evidence/2.1` 和旧语音项目 `fbef819` 的消费约束。QWeather 使用 v1 实况/预报和 GeoAPI，Tavily 使用 Search API。 [QWeather GeoAPI](https://dev.qweather.com/en/docs/api/geoapi/city-lookup/) · [QWeather 预报](https://dev.qweather.com/en/docs/api/weather/weather-daily-forecast/) · [Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search)
 
@@ -35,3 +35,5 @@ openssl dgst -sha256 vendor/qwen-audio-agent-source.tar.gz
 - SQLite 保存角色设置、运维事件与评估。TaskStore 和上游 Journal 保留任务状态元数据。对话正文驻留在当前 Gateway 进程，监控正文采用独立开关和有界脱敏。
 
 升级上游时核对 Provider、Gateway Access、TaskOperations 和 BackendPort 真实签名，检查补丁并运行验收记录中的测试。
+
+V2 专项继续使用上面固定的补丁。归档校验和补丁应用已通过。Chrome 验证了协商采样率、首帧缓冲、低振幅尾音、按响应 ID 清队列及稳定逻辑消息。公开 V2 Live 仍发送空闲零 PCM 且不提供稳定的语义响应 ID，保留本地分段、停止后的音频隔离、字幕偏移和回声过滤。删除其中任何一项需要目标 V2 的同源前后证据。 [本轮验收记录](acceptance.md#2026-12-10-sophon-v2-live-委派专项)

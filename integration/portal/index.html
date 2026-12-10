@@ -29,6 +29,8 @@
           <option value="live">Live · 后台委派</option>
           <option value="realtime">Realtime · 原生工具</option>
         </select></label>
+        <p id="mode-notice" hidden>已保存的 Realtime 偏好在当前部署不可用。新会话使用 Live，原偏好仍保留。</p>
+        <p id="backend-notice" hidden>当前部署未启用后台查询。Live 自主问答仍可使用。</p>
         <label>角色名称<input name="name" required maxlength="50" autocomplete="off"></label>
         <label>角色 instructions<textarea name="instructions" required maxlength="1600" rows="4"></textarea></label>
         <label>语言风格<input name="style" maxlength="160"></label>

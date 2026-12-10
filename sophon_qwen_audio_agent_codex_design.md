@@ -2,22 +2,15 @@
 
 ## 当前架构与实施状态
 
-2026-12-05，源码基线 `a596d62`。应用容器装配固定版 qwen-audio-agent Gateway 和同进程 Vercel AI SDK。Sophon 语音服务、OpenAI-compatible 增强 LLM 和业务 API 通过配置接入。Web 使用 Gateway 提供的登录、会话、麦克风和播放链路。注册的 Provider 有默认 Live 和对照 Realtime 两种模式，切换在新会话生效。 [装配入口](integration/service.mjs) · [Provider 注册](integration/providers/index.mjs) · [部署方式](docs/deployment.md)
+当前专项面向 Sophon-Realtime V2 29B-4bit，使用 GPT-Live Client Delegation。应用继续装配固定版 qwen-audio-agent 和同进程 Vercel AI SDK。Sophon 独立负责全双工音频理解、接话、自主回答、委派与语音生成。后台保留现有 TaskManager、BackendPort、业务工具及 SQLite。Live 部署的增强模型配置可以为空，完整业务验收须启用增强模型。历史模式偏好在 Live 部署仅影响已保存记录，新会话仍使用 Live。 [生产验证规范](docs/production-validation-plan.md) · [部署方式](docs/deployment.md)
 
-| 路径 | 当前行为 | 验收范围 |
-| --- | --- | --- |
-| Live | Sophon 发出 `session.delegation.created` 后，Gateway 将任务提交给复用的 TaskManager。BackendPort 运行 `ToolLoopAgent`，纯时间委派走服务端时钟直达分支。Gateway 核对 owner、连接代次与结果有效期后通过 `session.commentary.append` 回传。完整原生 task 可在没有 ASR 文字时执行。 | 真实短会话已验证委派、时钟和 ACK。可听工具事实、真实 ASR 关闭及长会话待验。 |
-| Realtime | Sophon 原生选择已注册工具。Gateway 校验并执行工具，发送 `function_call_output` 后请求续答。时钟、QWeather、Tavily 和可选 CueKB 的适配器与 Live 共用。 | 原生调用、结果续答和 Chrome 模式切换受控通过。真实工具播报和双模式 A/B 待验。 |
-| 问答与播放 | Gateway 为 Live 发布带代次与 revision 的 `voice.message`。ASR 批次回退和显式停播后的新输入在 Gateway 判定。浏览器按消息 ID 渲染，按播放 ID 清理 Web Audio。 | 连问顺序和停播后新问分轮已有实测证据。完整答复仍受 Sophon 抢答、漏答和新 ID 重说旧主题影响。 |
-| 状态与观测 | qwen TaskStore 持久化任务元数据，Gateway 的 SQLite 记录轮次、配置和验收标注。对齐 `turnId`、委派 ID、任务 ID、ACK 与播放 ID，按账户限制运维访问。 | 受控回归通过。Live ACK 表示服务端收到回传，最终可听性由独立接收轨和播放轨核对。 |
-
-受控 Node 46/46、固定 qwen 上游 171/171、Chrome 5/5 和 Web 构建已通过。真实 Live 已跑通普通闲聊、600 ms 停顿和部分打断场景。上线验收尚未通过。 [逐项复验报告](docs/live-retest-2026-12-05.md)
-
-## 后续验收顺序
-
-1. 固定隔离与目标环境的 Gateway 镜像、Sophon 构建和实际模型，先用原 WAV 闭环时钟可听结果、两问对应完整回答、停播和切题。
-2. 在有授权工具的同版本隔离环境补测天气、检索、增强分析与旧任务取消、续答。短时钟用例达到可听门槛后测 `TIME-30MIN`。
-3. 补齐真实 ASR 开关、Realtime 同源 A/B、iPhone Safari 与外放声学。目标云主机按部署指南执行镜像构建、来源核对、升级和回滚验收。 [待验收清单与通过条件](docs/acceptance.md#待验收与顺序)
+| 路径 | 当前设计 |
+| --- | --- |
+| 委派 | 原生 `session.delegation.created` 是提交入口。原生 task 为主，可信同轮 ASR 用于参考。Gateway 按 owner、session、generation、delegation ID 关联。 |
+| 工具 | 现有授权与严格参数校验，复用增强模型的知识、澄清和工具三分支。时钟及可确定的已验证天气或新闻事实直接根据数据组织播报内容。 |
+| 交付 | 一次发送有效 commentary。ACK、候选音频、浏览器渲染与内容完整性独立取证。切题、取消、断开及过期后禁止旧结果继续投递。 |
+| 音频与显示 | 保留连续 PCM、已有浏览器播放控制、逻辑消息 ID 和 revision。原生输出缺少语义响应 ID 时，以本地播放分段记录音频。 |
+| 专项验收 | 先采集当前部署，后做受控回归及实际 V2 候选复验。上游内部归因、设备、长会话与生产准入以运行证据为准。 |
 
 ## V1.0 历史实施规格
 

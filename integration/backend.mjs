@@ -5,7 +5,8 @@ import { z } from 'zod'
 import { BackendEventType, backendEvent, defineBackendAdapter } from 'qwen-audio-agent/backend-adapter-sdk'
 import { toolDefinitions, toolFailure, toolNames } from './tools/index.mjs'
 import { currentDateTimeOnly, timeContext } from './time.mjs'
-import { businessStatus, canonicalWeather, outcomeMessage, resultSources, runError } from './agent/result.mjs'
+import { businessStatus, canonicalWeather, isNewsOutcome, newsDetailLimit, newsHeadlines, outcomeMessage,
+  resultSources, runError } from './agent/result.mjs'
 import { createNativeRunner } from './agent/runner.mjs'
 
 const intentTool = {
@@ -206,6 +207,14 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     } else if (verified.every(({ tool, value }) => tool === 'get_weather' && value.data.place
       && (value.data.temperature || value.data.high || value.data.forecasts?.length))) {
       answer = canonicalWeather(verified, context.locale?.toLowerCase().startsWith('en'))
+    } else if (verified.every(isNewsOutcome)) {
+      const request = { text: context.transcript || instruction, nativeTask: context.originalTask }
+      const english = context.locale?.toLowerCase().startsWith('en')
+      const headlines = newsHeadlines(verified, request, english)
+      const limitation = headlines ? newsDetailLimit(request, english) : '本轮未取得可核对刊发日期的新闻标题。'
+      if (limitation) messages.push(limitation)
+      return result(messages.length ? 'partial' : 'success', [headlines, ...messages].filter(Boolean).join(' '),
+        verified.map(({ value }) => value))
     } else {
       if (llmCalls >= config.maxSteps) throw runError('AGENT_INCOMPLETE', '查询结果已返回，但本轮未完成整理。')
       const evidence = verified.map(({ tool, value }) => ({ tool, data: value.data, sources: value.sources }))
@@ -230,20 +239,22 @@ export function createAiBackend({ run, getContext, timeoutMs, dependencyHealth }
   const listeners = new Set()
   let closed = false
   let started = false
+  const configured = typeof run === 'function'
+  const availability = () => closed ? 'closed' : !started ? 'starting' : configured ? 'ready' : 'unconfigured'
 
   const adapter = defineBackendAdapter({
-    describe: () => ({ protocol: 'ai-sdk', label: 'Private ToolLoopAgent', configured: true, capabilities: {} }),
+    describe: () => ({ protocol: 'ai-sdk', label: 'Private ToolLoopAgent', configured, capabilities: {} }),
     async start() {
       if (closed) return { ok: false, status: 'closed' }
       started = true
       return { ok: true }
     },
     async health() {
-      return { ok: started && !closed, status: closed ? 'closed' : started ? 'ready' : 'starting',
+      return { ok: started && !closed, status: availability(), configured,
         ...(dependencyHealth && { dependencies: dependencyHealth() }) }
     },
     status(taskId, { ownerId } = {}) {
-      if (!taskId) return { state: closed ? 'closed' : started ? 'ready' : 'starting', active: running.size }
+      if (!taskId) return { state: availability(), active: running.size }
       const entry = running.get(taskId)
       return { taskId, state: entry && (!ownerId || ownerId === entry.ownerId) ? 'working' : 'not_found' }
     },
@@ -252,6 +263,7 @@ export function createAiBackend({ run, getContext, timeoutMs, dependencyHealth }
       if (!id || !ownerId || !instruction?.trim()) throw new Error('Backend requires task id, owner and input')
       if (running.has(id)) throw new Error('Backend task already active')
       if (closed) throw new Error('Backend is closed')
+      if (!configured) throw runError('AGENT_NOT_CONFIGURED', '当前会话未启用后台查询。', 'unsupported')
       const context = getContext(id, ownerId)
       if (!context) throw runError('LIVE_DELEGATION_REQUIRED', '后台任务需要当前语音连接的原生委派。')
       const controller = new AbortController()

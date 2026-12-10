@@ -1,30 +1,16 @@
-# VoiceChat 原生 Agent Loop 重构、问题整改与生产验证实施规范
+# VoiceChat Sophon V2 Live 委派专项整改与生产验证规范
 
-> 文档版本：2026-12-06 修订版
->
-> 设计基线：voicechat-service `a8777e49901bb508ad32efb3dffe06280fe603c1`（2026-12-06 16:36 北京时间）；qwen-audio-agent `e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5`；AI SDK 6.0.339；OpenAI Compatible SDK 2.0.96；Zod 4.6.6；Node.js ≥22.22.2、<23。
->
-> 文档定位：替换仓库 `docs/production-validation-plan.md` 的合并修订版。保留原 T01–T08 测试范围、生产准入门槛和整改闭环；涉及 Backend 执行、工具选择、异常恢复、结果交付的旧设计以本文为准。本文是待实施设计，不是已完成的代码或验收报告。实际版本、模型能力、参数和性能须复核。
+> 2026-12-10。候选分支从 `ffc1da4` 建立，使用固定 qwen-audio-agent `e43cf3f3a4c9c89c2f3cc211fe26ebf27a171da5`、AI SDK 6.0.339、OpenAI Compatible SDK 2.0.96、Zod 4.6.6 和 Node 22.22.2。执行状态见 [PLANS.md](../PLANS.md) 和 [验收记录](acceptance.md#2026-12-10-sophon-v2-live-委派专项)。
 
 ## 1. 背景、问题及总体目标
 
 ### 1.1 现状
 
-用户报告 Sophon 服务已升级至 v1.6.3，并更新 2026-12-02 Flash Talker 权重；模型为 Sophon-Realtime-32B-Flash-4bit，独立双 RTX 4090 推理服务器。Web 门户与 qwen-audio-agent 在现有 Docker Compose 环境运行，Gateway 通过 Live WSS 连接 Sophon；增强 LLM 通过现有 API 接入，业务工具包括可信时钟、QWeather、Tavily 和可选 CueKB。生产镜像、实际加载插件、权重指纹、资源分配仍须以运行证据核实。
+本轮唯一协议为 GPT-Live `/v1/live/sessions`，使用 `delegation.type=client`。目标为 `adventists-ai/Sophon-Realtime-v2-29B-4bit`。用户已升级 Sophon，运行中的镜像、源代码、权重及 ASR 状态以实际指纹核对。Native/GA Realtime 历史实现留存，本轮评估排除其接口适配、探针、功能和 A/B 验证。
 
-2026-12-06 生产 DEBUG 日志（UTC 09:26–09:28）确认天气查询成功（用户实测说明），英伟达股票和公司历史查询失败。两次委派进入 Backend，但均在工具调用前失败：
+V2 通过 DuplexJev-27B 直接理解音频、判断轮次及生成回复文本，经独立 Sophon-TTS-Flash 合成。Live 额外转写供应用辅助，不能代替原始语音真值。公开 V2 源码支持双向单声道 PCM16，Live 会话格式可为 16 kHz 或 24 kHz，握手必须匹配。先保持部署实际的 TH、TURN_THRS、ASR、委派和缓冲设置，参数实验限经授权的隔离环境。 [V2 模型卡](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit) · [固定 Live Gateway 源码](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py)
 
-| 项目 | task_79 | task_80 |
-|---|---|---|
-| Sophon 原生委派 | 09:27:32.390 | 09:28:12.199 |
-| 增强 LLM HTTP 请求耗时 | 19472 ms | 16312 ms |
-| 意图 / 处理分支 | PRODUCT_KNOWLEDGE / tool_query | DATETIME / tool_query |
-| 计划工具 | web_search | web_search |
-| 失败码 | AGENT_TOOL_MISMATCH | AGENT_TOOL_MISMATCH |
-| 实际工具调用 | 未执行 | 未执行 |
-| 结果交付 | awaiting_resume，约30秒后 delivery_expired | awaiting_resume，连接断开后 forbidden |
-
-两个任务原始委派文本未出现在普通日志中，不推定哪个 task 对应股票或历史。HTTP 耗时不是完整生成耗时或纯推理时延。音频日志显示大量 partial turn、playback_overlap、playback_echo、native_silence_after_overlap 等；真实用户打断与回音误触发仍须用录音对照确定。历史真实复验还发现 ACK 后仅播出查询提示、长回答不完整及连问归属问题。原 `PLANS.md` 两批线上基线 41 项（3 通过、27 失败、11 证据不足）不是新版本当前通过率。
+既往 V1/32B-Flash 证据及历史对照按原部署留存。 [2026-12-06 规范快照](https://github.com/ttonghao-thao/voicechat-service/blob/ffc1da42c1a9d043821c89ca48b355dedd218fec/docs/production-validation-plan.md) · [历次验收](acceptance.md)
 
 ### 1.2 必须吸取的历史整改经验
 
@@ -32,7 +18,7 @@
 
 ### 1.3 目标与边界
 
-- 对标 GPT-Live-1 公开 Client Delegation 的架构理念（不声称其内部实现或效果等价）。Sophon 持续监听、自然接话、直接回答、原生委派、生成语音；后台查询与语音交互解耦。
+- Sophon 优先自主处理闲聊、常识和一般推理。实时事实、授权企业资料及明确要求后台处理的任务走原生委派。Gateway 保留持续音频，后台复用既有三条业务分支。
 - 增强 LLM 意图理解后保留三个处理分支：知识分析、条件不足、工具查询。原生工具循环、真实证据、有限恢复及完整结果交付。
 - 时间、日期、天气、新闻、公开信息及内部知识查询正确；失败、超时、无结果均明确反馈，不编造。
 - 实际编码、定位、复验、性能、安全及生产准入，不只是报告。
@@ -77,35 +63,24 @@ flowchart TD
 
 ## 3. 代码基线及文件整改清单
 
-以仓库实际最新版为准；以下路径已在设计基线确认，新增路径为建议模块划分，不强制形式化拆分小文件。
+按 C01–C12 核对代码与真实验证证据。
 
-| 文件 | 整改 |
-|---|---|
-| `integration/backend.mjs` | 保留 `createAiBackend()`、BackendPort 生命周期及取消；重构 `createSdkRunner()` |
-| `integration/service.mjs` | 保留 `createGatewayApplication`、`createBackendAgentHost`、`executionContexts`、TaskStore/Monitor；装配 Runner，维护权限及清理 |
-| `integration/agent/runner.mjs`（建议新增） | 原生 ToolLoopAgent，复用 Provider；每任务独立上下文 |
-| `integration/agent/instructions.mjs`（新增） | 单一业务指令及可信上下文，避免重复决策字段 |
-| `integration/agent/policy.mjs`（新增） | 工具包装、语义/权限/参数/信息流校验 |
-| `integration/agent/budget.mjs`（新增） | 统一 deadline、步数、调用及恢复预算 |
-| `integration/agent/result.mjs`（新增） | 证据账本、结果规范化、终态及确定性格式化 |
-| `integration/voice-session.mjs` | 交付状态及交互解耦；澄清续接；保留原生委派关联 |
-| `integration/providers/live.mjs`、`audio.mjs` | 保留 PCM、协议映射；验证音频分段和打断推断 |
-| `integration/providers/realtime.mjs` | 保持 Realtime 对照路径，不作为主架构 |
-| `integration/tools/index.mjs`、`http.mjs` | 复用 `toolDefinitions`、`createBusinessTools()`、`enabledToolNames()`、现有超时及异常封装 |
-| `integration/tools/datetime.mjs`、`integration/time.mjs` | 保留可信时间与日历计算 |
-| `integration/tools/weather.mjs` | 保留地点、日期及能力边界校验 |
-| `integration/tools/tavily.mjs` | 改善公开搜索主题核验、时间范围及证据 |
-| `integration/tools/cuekb.mjs` | 保留用户知识库范围和私有信息隔离 |
-| `integration/config.mjs`、`.env.example` | 验证新增预算及候选模式配置、默认值兼容 |
-| `integration/monitor.mjs`、`http-routes.mjs` | 受控语义诊断、业务健康、交付失败可见性（按现有接口评估） |
-| `patches/qwen-host.patch` | 审查已有扩展和上游可复用能力；与 Backend 改造分批进行 |
-| `scripts/probe-llm.mjs` | 独立真实 Function Calling 探针 |
-| `scripts/probe-sophon.mjs`、`scripts/probe-tools.mjs` | 复用原生协议和工具探针 |
-| `test/backend.test.mjs`、`test/gateway.test.mjs`、`test/tools.test.mjs`、`test/time.test.mjs` | 增加原生调用、异常、权限、交付、时间回归 |
-| `voice-evaluation/`、`test/browser-smoke.mjs` | 复用真实音轨、转录、浏览器、消息及评估体系 |
-| `PLANS.md`、`docs/acceptance.md`、`docs/deployment.md` | 更新进度、证据、生产状态及配置，不重复建总体方案 |
+| ID | 文件/模块 | 编码要求 | 完成证据 |
+|---|---|---|---|
+| C01 | `config.mjs`、`.env.example`、部署说明 | Realtime URL/LLM 配置组可空、配置校验、Live 默认 | 上述 Live 配置矩阵自动测试与启动证据 |
+| C02 | `service.mjs`、BackendPort | 无增强 LLM 受控初始化、能力状态、真实委派失败反馈 | 无 LLM 不发外部请求且门户正常问答 |
+| C03 | `providers/index.mjs` | V2 Live 能力与提示词；仅开放本轮 Live；音频格式核验 | 实际握手与合法/缺配置验证 |
+| C04 | `providers/live.mjs` | 按真实事件修订归一化、ACK 关联、媒体分段；区分推断边界 | 原生 fixture、去重、连续静音/迟到事件回归 |
+| C05 | `voice-session.mjs` | 任务及交付生命周期、幂等、TTL、取消、代次隔离 | 重复、迟到、超时、改查、断连等自动测试 |
+| C06 | `voice-session.mjs`、现有 Web/上游补丁 | 稳定消息 ID、转写修订、逻辑轮次与播放分离 | DOM 与真实播放轨同源复验 |
+| C07 | `backend.mjs`、`tools/` | 审计并修复已证实的语义、路由、参数、真实调用、事实组织缺陷 | 独立样本、HTTP 真值及失败注入证据 |
+| C08 | `providers/audio.mjs`、现有音频链路 | 实际 Live 采样率、连续帧、播放队列；仅修复已证实问题 | 字节/采样率核对及音轨对照 |
+| C09 | `monitor.mjs`、现有运维入口 | 贯穿委派、工具、结果及实际播放；脱敏与权限 | 同轮可追踪证据，INFO/DEBUG 测试 |
+| C10 | `scripts/probe-sophon.mjs`、`voice-evaluation/`、现有 Playwright 测试 | 仅 Live；增加固定结果、真实工具、独立转录及可恢复执行 | 机器可读结果、音轨、人工判定记录 |
+| C11 | 现有 `patches/`（如存在）、上游集成层 | 审计 V1 补偿逻辑，逐项证明保留/删除理由 | 同源前后复验、回退路径 |
+| C12 | 文档、`PLANS.md`、部署/验收记录 | 更新现行方案，保留历史证据，记录进展及阻塞 | 单一现行规范、明确下一执行点 |
 
-当前 `service.mjs` 显式使用 `AGENT_PROTOCOL=none`，禁用上游通用前台工具，并用 `createAiBackend({run:createSdkRunner(...)})` 接入 Backend Host；继续保持此装配和最小权限。TaskStore 仅持久化元数据，Monitor 正文受授权控制，不能为迁移放开上游默认工具或记忆能力。
+当前 `service.mjs` 显式使用 `AGENT_PROTOCOL=none`，禁用上游通用前台工具，并用 `createAiBackend({run:createSdkRunner(...)})` 接入 Backend Host；继续保持此装配和最小权限。Live URL 必填，Realtime URL 可空。`LLM_BASE_URL` 和 `LLM_MODEL` 同空表示未配置，完整业务验收需要两者，Key 按服务要求。Live 部署对旧账号的 Realtime 偏好执行会话级回退，保存其他个人设置时保留原偏好。TaskStore 仅持久化元数据，Monitor 正文受授权控制，不能为迁移放开上游默认工具或记忆能力。
 
 ## 4. Backend 详细设计
 
@@ -359,9 +334,9 @@ interface PendingClarification {
 
 ## 7. 原生委派、任务生命周期及结果交付
 
-### 7.1 当前根因与整改边界
+### 7.1 Live 协议与整改边界
 
-`voice-session.mjs` 的 `advanceInput(g)` 在音频活动达到约120ms后递增 `g.inputSequence`，清除 `g.liveResult` 与 `g.lastLiveOutputMono`。`scheduleDelivery()` 又以 `sameInput`、`benignThrough`、`pausedAtSequence`、`resumeSequence` 决定交付资格，导致音频活动与任务交付资格耦合。task_79 的失败结果进入 pending 后被 `awaiting_resume` 持有，约30秒后 `delivery_expired`；task_80 因断开未交付。噪声、回音、短确认、真实切题均可能引起输入变化，需通过原音证据区分。
+发送 `session.start`，以 `session.started` 核对 PCM 和 Client Delegation。上行连续 PCM 包含静音。收到合法 `session.delegation.created` 后，使用原生 task 执行，同轮可信转写仅补充或核对。需要澄清的实体、时间范围和地点不得补造。最终结果一次通过 `session.commentary.append` 回传，以原生 delegation ID 和客户端 event ID 建立关联。ACK 对应 `client_event_id`，出现顺序与音频无强依赖。非静音、字幕和回执只作为各自链路证据。
 
 当前 `onDelegation()` 已有原生 ID 校验、去重、容量保护、对齐转写、`closedSearch` 抑制、忙碌与替换逻辑；`submitDelegation()` 通过上游任务提交、`executionContexts` 和订阅关联任务，当前每会话单 active，服务级并发上限由上游设置（当前 8、每 owner 1）。不得因新 Agent Loop 引入第二套 TaskManager。校验任务提交与上下文登记的时序，避免同步任务启动时上下文尚未建立；如发现竞态，按上游接口修复并添加测试。
 
@@ -389,7 +364,7 @@ interface PendingClarification {
 | `scheduleDelivery()` | 未取消的终态结果自动在安全窗口重新调度；禁止普通音频活动导致永久 awaiting_resume |
 | `queueResult()` | 成功、部分成功、失败、无结果、超时、澄清统一进入交付；以真实业务终态封装 |
 | `sendCommentary()` / Live Provider 回传 | 保持协议、内容长度及 ID 约束；发送前重核 owner、session、generation、delegation、task 状态；保持原生事件契约 |
-| `forbidResult()` | 仅取消、替换、失效连接或明确安全限制；交付过期作为可观测失败处理，不静默删除 |
+| `forbidResult()` | 取消、明确新问题、替换、失效连接或明确安全限制；交付过期作为可观测失败处理，不静默删除 |
 | `ignoreTaskEvents`（现有 taskManager 订阅） | 保持上游终态关联，区分运行失败与业务状态；对重放事件幂等，清理上下文和定时器 |
 
 具体函数名称以当前版本为准。先写受控失败复现，再修改上述条件；避免通过增大 TTL、强制静音或无限追加特例掩盖逻辑缺陷。
@@ -437,7 +412,7 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 | 安静等待、噪声、回音、嗯/好的 | 继续 | 安全窗口自动交付 |
 | 补充条件 | 更新或重新提交有效任务 | 仅最新有效结果 |
 | 停止当前播放 | 默认保留查询 | 不立即强行恢复被停止的旧语音；后续安全窗口按策略提示/交付 |
-| 新问题、临时切题 | 保留或按既有容量明确反馈 | 不抢占当前话题；明确可恢复状态，不静默丢弃 |
+| 确认新问题、明确切题 | 取消被替换的旧任务；声学重叠和短确认继续保留 | 禁止旧结果跨轮投递；已发送的内容需追踪上游是否仍生成 |
 | 明确取消 | 实际取消 | 禁止旧结果 |
 | 明确替换 | 取消旧任务并提交新任务 | 只交付新结果 |
 | 断线/代次变更 | 按当前策略取消或安全终止 | 不投递旧连接；不无授权跨会话恢复 |
@@ -448,11 +423,11 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 
 ### 7.7 Sophon 服务端问题定位
 
-`session.commentary.appended` ACK 只能表示观测到回执，不证明结果已被 Thinker 消费或 Talker 完整生成。固定同源输入和已知结果，使用 `scripts/probe-sophon.mjs` 原生 Live 直连，比较实际发送、ACK、Sophon 原始音轨、Gateway 转发、浏览器实际播放及独立转录；定位首个缺失事实的环节。若直连仍失败，提供 Sophon Gateway、Adapter、Tool Bridge、Thinker/Talker 的实际版本、日志、涉及源码及具体修改/联合验证建议。仅评估已验证的 Realtime 原生 say 能力，不直接向 Live 发 Realtime say 事件，不默认新增 TTS 或修改模型权重。无法访问独立服务时保留阻塞，不虚构根因。
+`session.commentary.appended` ACK 只能表示观测到回执，不证明结果已被 Thinker 消费或 Talker 完整生成。固定同源输入和已知结果，使用 `scripts/probe-sophon.mjs` 原生 Live 直连，比较实际发送、ACK、Sophon 原始音轨、Gateway 转发、浏览器实际播放及独立转录；定位首个缺失事实的环节。若直连仍失败，提供 Sophon Gateway、Adapter、Tool Bridge、Thinker/Talker 的实际版本、日志、涉及源码及具体修改/联合验证建议。Live 仅发送已确认的 Live 客户端事件。本轮不引入 say、额外 TTS 或模型权重修改。无法访问独立服务时保留阻塞，不虚构根因。
 
 ## 8. 全双工语音、消息及回音整改
 
-当前 Live Provider 使用 `playbackIdleMs=300`、`overlapEvidenceMs=650` 等本地推断，对连续 PCM 建应用 `responseId`。这些分段不等于语义回答边界。先保留有效机制并建立基线，不盲目调大 VAD/静音阈值。`responseCancel()` 的能力须按实际协议确认，当前 Live 路径不能把本地停止播放认定为上游停止生成。
+当前 Live Provider 使用 `playbackIdleMs=300` 的 PCM 空闲边界，对连续 PCM 建应用 `responseId`。这些分段不等于语义回答边界。先保留有效机制并建立基线，不盲目调大 VAD/静音阈值。`responseCancel()` 的能力须按实际协议确认，当前 Live 路径不能把本地停止播放认定为上游停止生成。
 
 ### 8.1 三类标识与消息归属
 
@@ -460,7 +435,7 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 - `messageId`：UI 逻辑消息；一个逻辑助手回答可关联多个 `responseId`（查询提示、最终业务事实、补充内容），明确分段证据；不得把无关旧结果合并。
 - `responseId`：实际原生响应或本地推断的音频分段；标明来源，不能把推断 ID 当模型原生 ID。
 
-测试200/600/1200ms句中停顿、连续独立问题、输出早到与用户继续同一句话、字幕偏移回退和多个片段。禁止隐藏消息气泡来掩盖轮次错误。
+测试200/300/600/1200/2000 ms句中停顿、连续独立问题、输出早到与用户继续同一句话、字幕偏移回退和多个片段。禁止隐藏消息气泡来掩盖轮次错误。
 
 ### 8.2 打断及回音
 
@@ -472,7 +447,7 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 
 ### 9.1 先改探针再切换架构
 
-`scripts/probe-llm.mjs` 当前调用旧 `createSdkRunner()` 并模拟天气结果，不能证明原生 Function Calling 兼容。扩展独立探针，使用实际增强模型 API、固定 SDK 和无副作用合成工具，记录原生 tool_calls、参数、finishReason、回传消息、执行证据、耗时和 usage；不发送真实隐私或生产故障注入。
+`scripts/probe-llm.mjs` 使用实际增强模型 API、固定 SDK 和无副作用合成工具，记录原生 tool_calls、参数、finishReason、回传消息、执行证据、耗时和 usage；不发送真实隐私或生产故障注入。
 
 | 编号 | 验证 |
 |---|---|
@@ -522,7 +497,7 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 
 额外记录首个有效语音/过渡提示、模型 HTTP 开始及响应头、首 Token（可观测时）、完整响应结束、模型 usage、网络/排队/推理可观测耗时。HTTP 200 的 16–19 秒不能直接当纯推理耗时。非工具分支缺失时间点标 N/A；重叠说话可能出现早到首声，单独统计而非错误归零。P50/P95/P99、样本数、失败率按相同版本及环境统计。无法直接观测的服务端排队或 GPU 推理时间标未知。
 
-建议 P95 优化目标（非已测性能或强制凭空判定的容量）：普通知识/闲聊有效首声≤1s；时间/日期首个有效事实≤2s；简单天气≤3s；单次 CueKB≤5s；新闻及公开检索≤8s。普通工具决策 P95 争取≤3s。实际双4090和增强模型部署能否达成需实测；不能以查询提示替代业务事实时延。
+建议 P95 优化目标（非已测性能或强制凭空判定的容量）：普通知识/闲聊有效首声≤1s；时间/日期首个有效事实≤2s；简单天气≤3s；单次 CueKB≤5s；新闻及公开检索≤8s。普通工具决策 P95 争取≤3s。目标 GPU 和增强模型部署能否达成需实测；不能以查询提示替代业务事实时延。
 
 ## 10. INFO/DEBUG、Monitor 与健康检查
 
@@ -567,15 +542,15 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 
 ### 10.3 健康检查及部署
 
-现有 Backend `health()` 只反映 `!closed`。改为分别报告 Adapter 自身状态、增强 LLM、Sophon、QWeather、Tavily、CueKB 的配置/近期实际请求/低频轻量探针结果，区分 unknown、unconfigured、degraded、ready 等实际状态；未探测不假装健康。可选 CueKB 不影响基本服务启动。不要在高频 `/api/health` 执行付费查询或推理；认证与健康接口不暴露密钥/私有配置。
+Backend `health()` 分别报告 Adapter 自身状态、增强 LLM、Sophon、QWeather、Tavily、CueKB 的配置/近期实际请求/低频轻量探针结果，区分 unknown、unconfigured、degraded、ready 等实际状态；未探测不假装健康。可选 CueKB 不影响基本服务启动。不要在高频 `/api/health` 执行付费查询或推理；认证与健康接口不暴露密钥/私有配置。
 
-部署保留 Compose、HTTPS/WSS、现有目录和服务。`AGENT_EXECUTION_MODE` 为过渡候选配置，发布前验证旧 `.env` 兼容、新旧镜像回滚及资源清理。基线 legacy 与候选 native 共享 Business Tools，分别构建/部署、测试同源输入；不运行中途自动降级。稳定验收后删除旧 Runner 与冲突文档，不长期维护双架构。上游版本升级作为独立阶段。未经授权不部署到生产。
+部署保留 Compose、HTTPS/WSS、现有目录和服务。`AGENT_EXECUTION_MODE` 为过渡候选配置，发布前验证旧 `.env` 兼容、新旧镜像回滚及资源清理。基线 legacy 与候选 native 共享 Business Tools，分别构建/部署、测试同源输入；不运行中途自动降级。旧 Runner 的清理在通过替代验收后独立评估。上游版本升级作为独立阶段。未经授权不部署到生产。
 
 ## 11. 测试环境、版本及取证基线
 
 ### 11.1 实际运行版本核验（全部适用项）
 
-记录 voicechat-service Git commit、镜像 ID/digest、qwen-audio-agent 版本及 patch、AI SDK/Provider 版本、增强模型/API/配置；Sophon v1.6.3 实际源码与进程加载路径、Live Gateway、Adapter、Tool Bridge、插件、Thinker 量化、Talker 权重完整 SHA256 和对应发布源/修订、实际 max_model_len/会话 max_tokens、Talker/Decoder、ASR；QWeather/Tavily/CueKB 配置及授权（不记录密钥）；宿主机及容器时钟、NTP 同步及时区；双4090 Stage 分配、显存、KV Cache、并发及实际资源限制。不能仅凭 Git、metadata 或用户描述判断运行版本；缺证据明确标记。新版 Talker 仍须核对目标权重来源及指纹，不把“已下载”当作实际加载。
+记录 voicechat-service Git commit、镜像 ID/digest、qwen-audio-agent 版本及 patch、AI SDK/Provider 版本、增强模型/API/配置；Sophon V2 实际源码与进程加载路径、Live Gateway、Adapter、Tool Bridge、插件、Thinker 量化、Talker 权重完整 SHA256 和对应发布源/修订、实际 max_model_len/会话 max_tokens、Talker/Decoder、ASR；QWeather/Tavily/CueKB 配置及授权（不记录密钥）；宿主机及容器时钟、NTP 同步及时区；目标 GPU 阶段分配、显存、KV Cache、并发及实际资源限制。不能仅凭 Git、metadata 或用户描述判断运行版本；缺证据明确标记。新版 Talker 仍须核对目标权重来源及指纹，不把“已下载”当作实际加载。
 
 ### 11.2 环境与资产
 
@@ -587,7 +562,7 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 | 自动化浏览器 | 音频注入、浏览器实际播放采集、DOM 与控制回归 |
 | 真实设备 | 真麦克风、外放、远近收音、回音、iPhone Safari 等 |
 
-优先复用 `scripts/probe-sophon.mjs`、`scripts/probe-llm.mjs`、`scripts/probe-tools.mjs`、`scripts/evaluate-ab.mjs`、`voice-evaluation/`、`realtime-interaction.json`、`test/`、`docs/acceptance.md`、`docs/live-retest-2026-12-05.md`、`docs/realtime-interaction-remediation.md`。使用同源语音、同工具、同时间口径和相同模型配置比较 legacy/native；Backend 变更、交付变更和上游升级分别建立基线与提交。所有测试证据按版本、环境、批次分开，不混算成功率。
+优先复用 `scripts/probe-sophon.mjs`、`scripts/probe-llm.mjs`、`scripts/probe-tools.mjs`、`voice-evaluation/`、`realtime-interaction.json`、`test/`、`docs/acceptance.md`、`docs/live-retest-2026-12-05.md`、`docs/realtime-interaction-remediation.md`。使用同源语音、同工具、同时间口径和相同模型配置比较 legacy/native；Backend 变更、交付变更和上游升级分别建立基线与提交。所有测试证据按版本、环境、批次分开，不混算成功率。
 
 ## 12. 自动化回归设计
 
@@ -722,7 +697,7 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 
 **T06-A 完整性**：核对升级后 Talker 的实际效果；短回答、10/30/60/120秒回答，时间/日期/数字/地点/单位、多事实、多查询结果、长篇工具结果、错误/超时/澄清均验证完整播报。独立排查 Thinker 输出限制/上下文、Talker 提前结束、Tool Bridge、Gateway、浏览器播放器。字幕正确但语音缺失仍失败。
 
-**T06-B 自然对话及消息**：用户/助手气泡区分，同一句多片段、200/600/1200ms停顿、自然思考停顿、独立连问、补充上一句、多轮追问；不得隐藏气泡或将不相关回答强行合并。回归 12/05 的 MSG-200/600/1200/FAST、REG-DIRECT/ANALYSIS 及 TIME-NOW/ZONE 等既有用例。
+**T06-B 自然对话及消息**：用户/助手气泡区分，同一句多片段、200/300/600/1200/2000 ms停顿、自然思考停顿、独立连问、补充上一句、多轮追问；不得隐藏气泡或将不相关回答强行合并。回归 12/05 的 MSG-200/600/1200/FAST、REG-DIRECT/ANALYSIS 及 TIME-NOW/ZONE 等既有用例。
 
 **T06-C 打断及生命周期**：主动语音打断、停止按钮、短确认、自然接话、查询中切题、取消、修改/替换、后台继续、迟到结果、取消主题重新播报；分别验证本地停播及上游生成、任务保留/取消、逻辑轮次、结果交付；不能把新 responseId 当旧主题已停止的证据。
 
@@ -743,11 +718,11 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 | 稳定性 | 至少24小时持续运行 |
 | 日志 | INFO/DEBUG 同口径对照 |
 
-按第9章时延事件定义统计 P50/P95/P99、样本量、失败率及首声/首事实区别；收集 GPU/显存、Thinker/Talker/Decoder、KV Cache、CPU/内存、网络、会话/任务/工具数量、资源回收及24小时趋势。不以 H100 官方性能代替实际双4090环境。验证后端变更不影响实时音频线程或会话稳定性。真实容量不足/无法取证记录阻塞，不凭空承诺生产并发。
+按第9章时延事件定义统计 P50/P95/P99、样本量、失败率及首声/首事实区别；收集 GPU/显存、Thinker/Talker/Decoder、KV Cache、CPU/内存、网络、会话/任务/工具数量、资源回收及24小时趋势。以目标部署的实际资源和时延为准。验证后端变更不影响实时音频线程或会话稳定性。真实容量不足/无法取证记录阻塞，不凭空承诺生产并发。
 
 ### T08 生产运维与安全
 
-覆盖 HTTPS/WSS、用户认证/会话权限、工具授权/禁用、用户隔离、任务隔离、认证信息保护、异常重连及资源回收、Sophon/Gateway故障恢复、健康探针、时钟同步/时区、INFO/DEBUG、轮转/监控/告警、版本追踪、配置管理、部署/回滚、外部工具降级、浏览器及目标设备兼容性。关闭 CueKB 后其他能力仍可独立运行。Live 为主，真实 Live 后做 Realtime 对照和目标客户端兼容测试；真实外放、回音、iPhone Safari、目标 GPU 长期容量等无法完成时注明阻塞及具体联合验证方法。未获授权不修改生产部署或进行破坏性测试。
+覆盖 HTTPS/WSS、用户认证/会话权限、工具授权/禁用、用户隔离、任务隔离、认证信息保护、异常重连及资源回收、Sophon/Gateway故障恢复、健康探针、时钟同步/时区、INFO/DEBUG、轮转/监控/告警、版本追踪、配置管理、部署/回滚、外部工具降级、浏览器及目标设备兼容性。关闭 CueKB 后其他能力仍可独立运行。在真实 Live 上验证目标客户端兼容性；真实外放、回音、iPhone Safari、目标 GPU 长期容量等无法完成时注明阻塞及具体联合验证方法。未获授权不修改生产部署或进行破坏性测试。
 
 ## 14. 验收指标、样本量与准入门禁
 
@@ -782,6 +757,19 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 
 状态统一：受控测试通过、真实端到端通过、真实端到端失败、证据不足、环境阻塞、已整改待复验。关键功能没有真实证据、日期事实系统性错误、分支/真实工具不稳定、失败编造、语音不完整、取消后迟到播报、跨用户/任务串扰、未解决安全或不可接受稳定性问题，均阻止生产准入。不能以单元测试、合成音频、ACK 或字幕替代真实业务通过。
 
+### Live V2 专项计分
+
+| 指标 | 门槛 |
+| --- | --- |
+| 自主问答正确且完整，普通闲聊 | ≥95%，≥98% |
+| 非必要委派，原生 task 完整性 | ≤5%，≥95% |
+| 完整业务语音交付、时间敏感委派、工具与参数、轮次归属 | 采用上表更严格的既有门槛 |
+| 普通首声 P50/P95 | ≤1.2 s / ≤2.0 s，同时报告第 9 节优化目标 |
+| commentary 至首个业务事实 P95 | ≤3 s，单独记录查询提示 |
+| 有效打断至旧音轨停止 P95 | ≤1.5 s，同时核对确认至停止 ≤300 ms |
+
+B/G/L 与 T01–T08 用例继续有效。增补 1/3/5 条固定结果、无 LLM 的直接与受控委派、字幕偏移重置、同一句 300/600/1200/2000 ms 的停顿、原生 ACK 重复/乱序和长会话。所有指标从用户输入出发保留实际分母，BLOCKED 与 INSUFFICIENT_EVIDENCE 单列。已完成任务和收到 ACK 分开计数。候选完整准入仍以 [验收记录](acceptance.md#2026-12-10-sophon-v2-live-委派专项) 为准。
+
 ## 15. 实施阶段、编码与持续恢复
 
 按阶段执行而非简单列 P0/P1；每阶段独立基线、提交、验收、证据。发现缺陷即时整改，不必等全部测试完成。每次变更核对实际版本，不重复已有证据有效的测试，受变更影响的回归必须重跑。
@@ -810,33 +798,10 @@ ACK 与音频事件可能乱序，应独立记录观测事实，并根据实际�
 - 文档：复用 `PLANS.md`、`docs/acceptance.md`、`docs/deployment.md` 和已有专项报告。脱敏报告可入 Git，原始语音、日志、截图和凭据在受控目录；禁止提交秘密。避免产生长期冲突的总体规范。
 - 最终报告：明确是否具备生产准入、已解决/未解决问题、实际容量、遗留风险、后续整改；受控通过与真实通过分开。不能预先承诺通过。
 
-## 17. Codex 启动及恢复指令
+## 17. 中断恢复与证据
 
-首次启动或更新规范后继续执行（选择已有等效文件，不重复创建）：
-
-```text
-继续执行 VoiceChat 原生 Agent Loop 重构、问题整改及生产验证任务。
-以最新版 docs/production-validation-plan.md 为完整实施规范，结合 AGENTS.md（如存在）、PLANS.md、docs/acceptance.md、实际 Git 状态及测试证据开展工作。先核对部署版本和已完成事项，再从尚未完成的位置开始实际编码。
-保留 Sophon + qwen-audio-agent + Client Delegation + Vercel AI SDK 架构。先验证实际增强 LLM 的原生 Function Calling 兼容性，再实施有界 ToolLoopAgent；保留知识分析、条件不足、工具查询三个分支及权限、证据和安全校验。重点修复 AGENT_TOOL_MISMATCH、查询主题校验、慢响应、awaiting_resume、delivery_expired 和失败反馈无法交付等问题。独立验证语音轮次、打断、回音及完整播报，保持 ASR 可选。
-按文档阶段自主推进：发现问题→定位→实际编码→自动化回归→真实端到端复验→更新 PLANS.md 和验收记录。复用已有资产，不重复有效工作，不降低验收要求，不做无关重构。不经授权不修改生产环境。若存在外部阻塞，提供证据和明确整改方法并继续其余任务。不得仅输出分析或计划后停止；最终按真实证据给出生产准入结论。
-现在开始执行。
-```
-
-中断恢复（只在中断或新会话需恢复时使用）：
-
-```text
-继续执行 VoiceChat 原生 Agent Loop 重构、问题整改及生产验证任务。
-重新读取最新版 docs/production-validation-plan.md、AGENTS.md（如存在）、PLANS.md、docs/acceptance.md 和实际 Git 状态、最新测试证据。核对代码与进度一致性，从未完成阶段继续；不重复已完成且证据仍有效的工作，不遗漏设计约束及验收条件。继续实际编码、回归、真实语音复验及生产准入评估。
-```
-
-## 18. 源码依据与待验证事项
-
-- 当前仓库固定快照：https://github.com/ttonghao-thao/voicechat-service/tree/a8777e49901bb508ad32efb3dffe06280fe603c1
-- 原规范（合并来源）：https://github.com/ttonghao-thao/voicechat-service/blob/a8777e49901bb508ad32efb3dffe06280fe603c1/docs/production-validation-plan.md
-- 历史整改记录：https://github.com/ttonghao-thao/voicechat-service/blob/a8777e49901bb508ad32efb3dffe06280fe603c1/PLANS.md
-- Backend：https://github.com/ttonghao-thao/voicechat-service/blob/a8777e49901bb508ad32efb3dffe06280fe603c1/integration/backend.mjs
-- Voice Session：https://github.com/ttonghao-thao/voicechat-service/blob/a8777e49901bb508ad32efb3dffe06280fe603c1/integration/voice-session.mjs
-- Tavily：https://github.com/ttonghao-thao/voicechat-service/blob/a8777e49901bb508ad32efb3dffe06280fe603c1/integration/tools/tavily.mjs
-- 上游候选委派运行时：https://github.com/QwenAudio/qwen-audio-agent/blob/5cadefd1b06ecf24b89bc96d5c2841fdef30722c/server/src/voice/native-delegation-runtime.mjs
-
-本合并版依据实际仓库原规范、源码核查及用户生产日志制定。接口、伪代码、配置建议、目标时延属于待实施设计；未编译、未部署、未运行目标服务器测试。实际增强模型的 Function Calling、Sophon 短答续接和最终语音事实交付、新版上游兼容性、生产镜像及 Talker 指纹、真实双4090容量仍是待验证条件。文档不宣称现系统已通过生产准入。
+1. 核对实际 Git 状态、[PLANS.md](../PLANS.md)、目标镜像与模型、已有评审及阻塞，优先复用同源 WAV。
+2. 以 `VOICE_EVAL_REQUIRE_LIVE=1` 启动 [浏览器评估器](../voice-evaluation/README.md)。账户授权后先验证 Live。已完成记录保留在原批次，补跑环境阻塞的用例时开启新批次。
+3. 三层分别取证。L1 直连以 1/3/5 条固定事实验证原始音轨；L2 通过 Gateway 固定证据再接实际工具；L3 经门户采集接收及独立渲染轨，并用 Whisper.cpp 转录与人工核对。每项保留首个失败环节、真实分母和终态。固定事实属于受控样本。
+4. 在 Git 忽略目录 `state/voice-evaluation/<run-id>/` 保存运行版本、权限、输入指纹、脱敏事件、输入/上游/接收/播放轨、独立转录、评审与报告。权限缺失时保留证据缺口。回归批次与旧门户结果独立。
+5. 同源核心缺陷至少 5 次真实复验，另做独立留出样本。继续按第 14 节的 340 条样本建议及旧生产门槛。覆盖至少 100 条独立业务、50 条全双工用例及每种关键停顿/打断 10 次。生产门户限授权的低频正常问答，容量与异常注入使用隔离入口。

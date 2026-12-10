@@ -98,8 +98,10 @@ export function resolvePublicQuery(args, ctx) {
       verification: matches(args.query) ? 'literal' : 'normalized' }
   }
 
-  const archive = historical.test(text) && !today.test(text) && !yesterday.test(text)
-  const news = !archive && (args.topic === 'news' || newsTerms.test(text))
+  const archive = inputs.some(input => historical.test(input)) && !inputs.some(input => today.test(input) || yesterday.test(input))
+  // ASR may contain the topic but omit "新闻". The native task can still
+  // establish the format; every outbound term must match the current inputs.
+  const news = !archive && (args.topic === 'news' || inputs.some(input => newsTerms.test(input)))
   let query = args.query
   let verification = 'literal'
   if (!matches(query) || (news && newsOutputInstruction.test(query))) {
@@ -119,7 +121,7 @@ export function resolvePublicQuery(args, ctx) {
   return { query, text, news, verification, fact: priceRequest.test(text) ? 'quote' : undefined }
 }
 
-function publicationIntent(args, text, news) {
+function requestedPublication(text) {
   const counted = text.match(countedWindow)
   if (counted) return { kind: /小时|hour/iu.test(counted[2] || counted[4]) ? 'last_hours' : 'last_calendar_days', count: spokenCount(counted[1] || counted[3]) }
   const dates = [...text.matchAll(/(\d{4})(?:年|-)(\d{1,2})(?:月|-)(\d{1,2})(?:日)?/gu)].map(match =>
@@ -135,12 +137,20 @@ function publicationIntent(args, text, news) {
   if (/上周|上星期|\blast week\b/iu.test(text)) return { kind: 'last_week' }
   if (/本月|这个月|\bthis month\b/iu.test(text)) return { kind: 'this_month' }
   if (/今年|\bthis year\b/iu.test(text)) return { kind: 'this_year' }
-  if (args.publication) return args.publication
   const rolling = /过去一周|最近一周|\bpast week\b/iu.test(text) ? 'week'
     : /过去一个月|最近一个月|\bpast month\b/iu.test(text) ? 'month'
-      : /过去一年|最近一年|\bpast year\b/iu.test(text) ? 'year'
-        : latest.test(text) ? 'day' : args.freshness || (news ? 'day' : null)
+      : /过去一年|最近一年|\bpast year\b/iu.test(text) ? 'year' : null
   return rolling ? { kind: 'last_hours', count: daysByRange[rolling] * 24 } : null
+}
+
+function publicationIntent(args, text, news, nativeTask) {
+  const primary = requestedPublication(nativeTask || '')
+  const reference = requestedPublication(text)
+  if (primary && reference && JSON.stringify(primary) !== JSON.stringify(reference)) {
+    throw new ToolError('SEARCH_RANGE_INVALID', '这次查询的发布时间范围不明确，请确认要查哪几天。')
+  }
+  const rolling = latest.test(text) || latest.test(nativeTask || '') ? 'day' : args.freshness || (news ? 'day' : null)
+  return primary || reference || args.publication || (rolling && { kind: 'last_hours', count: daysByRange[rolling] * 24 }) || null
 }
 
 function searchWindow(intent, anchor, timeZone) {
@@ -210,7 +220,7 @@ export async function searchWeb(args, ctx, config, fetchImpl) {
   const timeZone = requestedZone || 'UTC'
   // A company founding date or trading date is a requested fact. The
   // provider's published_date only describes the source page.
-  const intent = fact ? null : publicationIntent(args, text, news)
+  const intent = fact ? null : publicationIntent(args, text, news, ctx.originalTask)
   const window = searchWindow(intent, ctx.requestReceivedAt ?? now.valueOf(), requestedZone)
   const range = window ? {
     start: new Date(window.start).toISOString(), end: new Date(window.end).toISOString(), timezone: timeZone,

@@ -421,6 +421,27 @@ test('latest news defaults to dated recent results and archive searches retain b
   ])
 })
 
+test('Tavily retains the native publication window when the aligned transcript omits it', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: [
+      { title: '窗口外', published_date: '2026-11-25', url: 'https://example.test/older', content: '受控证据' },
+      { title: '窗口内', published_date: '2026-11-26', url: 'https://example.test/current', content: '受控证据' },
+    ] })
+  } })
+  const scoped = { ...context(), publicSearch: true, originalTask: '最近三个自然日发布的科技新闻，请说出一条来源。',
+    transcript: '科技' }
+  const result = await tools.execute('web_search', { query: '科技' }, scoped)
+  assert.equal(result.data.topic, 'news')
+  assert.deepEqual(result.sources.map(source => source.title), ['窗口内'])
+  assert.equal(requests[0].query, '科技')
+  assert.equal(result.data.publicationRange.kind, 'last_calendar_days')
+  const conflict = await tools.execute('web_search', { query: '科技' }, { ...scoped, transcript: '昨天发布的科技新闻。' })
+  assert.equal(conflict.errorCode, 'SEARCH_RANGE_INVALID')
+  assert.equal(requests.length, 1)
+})
+
 test('Tavily distinguishes rolling hours and local calendar days and rejects imprecise boundary dates', async () => {
   const tools = createBusinessTools(serviceConfig(), { fetchImpl: async () => Response.json({ results: [
     { title: '日期不足', published_date: '2026-03-29' },

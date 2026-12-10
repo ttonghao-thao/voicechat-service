@@ -6,7 +6,7 @@ import { toolDefinitions, toolFailure } from '../tools/index.mjs'
 import { completionSchema } from './completion.mjs'
 import { executionBudget } from './budget.mjs'
 import { createToolPolicy, requestProfile, substantiveAnalysis } from './policy.mjs'
-import { canonicalFacts, isNewsOutcome, newsHeadlines, outcomeMessage, resultSources,
+import { canonicalFacts, isNewsOutcome, newsDetailLimit, newsHeadlines, outcomeMessage, resultSources,
   sourceSummary, verifiedOutcome, weatherFacts } from './result.mjs'
 
 const instructions = `你是实时语音助手的后台任务执行智能体。根据当前请求选择三条路径。
@@ -223,10 +223,8 @@ export function createNativeRunner(config, business, { fetchImpl = globalThis.fe
       const headlines = newsHeadlines(verified, request, isEnglish)
       const compositionOutcomes = verified.filter(outcome => !isNewsOutcome(outcome))
       if (!headlines && verified.some(isNewsOutcome)) notes.push('本轮未取得可核对刊发日期的新闻标题。')
-      if (headlines && /摘要|详述|详细|解读|(?:报道|新闻)(?:的)?(?:具体)?内容|\b(?:summari[sz]e|summary|details)\b/iu.test(request.text)) {
-        notes.push(isEnglish ? 'I could verify the published headlines. I have not verified the full articles.'
-          : '本轮核对了刊发标题，报道正文和细节还需要核实。')
-      }
+      const newsLimit = headlines && newsDetailLimit(request, isEnglish)
+      if (newsLimit) notes.push(newsLimit)
       const containsQuoteLimitation = verified.some(outcome => outcome.value.data?.quoteUnverified)
       const composition = containsQuoteLimitation || headlines ? '' : scopedEvidence(compositionOutcomes, generation)
       const needsComposition = request.complexWeather || compositionOutcomes.some(outcome =>

@@ -148,6 +148,7 @@ async function runCase(config, entry) {
 
 try {
   const config = loadAgentConfig()
+  if (!config.configured) throw Object.assign(new Error(), { code: 'LLM_NOT_CONFIGURED' })
   const selected = process.argv.slice(2).filter(arg => !['--union-completion', '--ollama-no-thinking'].includes(arg))
   if (selected.some(id => ![...cases.map(entry => entry.id), 'L10', 'L11'].includes(id))) {
     throw Object.assign(new Error(), { code: 'UNKNOWN_PROBE_CASE' })

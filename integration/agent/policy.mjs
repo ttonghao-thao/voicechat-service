@@ -60,7 +60,7 @@ export function requestProfile(context) {
   if (knowledge) required.add(knowledgeTool)
   if (publicQuery) required.add(publicTool)
   return {
-    text, clockOnly, required, knowledge, compareWeather: weather && comparison.test(combined),
+    text, nativeTask: context.originalTask || '', clockOnly, required, knowledge, compareWeather: weather && comparison.test(combined),
     warmer: warmComparison.test(combined), complexWeather: weather && complexWeather.test(combined),
     weatherDates: new Set(weatherDates.map(date => calendarDayOffset(date) ?? date)).size,
     hasWeatherLocation: Boolean(location && !nearbyWeather.test(location)),

@@ -4,6 +4,17 @@ import { pcmActivity } from './audio.mjs'
 
 const playbackIdleMs = 300
 export const sophonLiveMedia = Symbol('Sophon Live media')
+const localEvent = Symbol('Sophon Live local event')
+
+export function matchesLiveSession(session, rate) {
+  const format = session?.audio?.format
+  return typeof session?.id === 'string' && /^[\w.:-]{1,180}$/u.test(session.id)
+    && format?.type === 'audio/pcm' && format.rate === rate && session.delegation?.type === 'client'
+}
+
+export function validLiveDelegationId(value) {
+  return typeof value === 'string' && /^[\w.:-]{1,180}$/u.test(value)
+}
 
 export function createLiveProtocol(rate, { emit } = {}) {
   let segment = null
@@ -11,6 +22,8 @@ export function createLiveProtocol(rate, { emit } = {}) {
   let hold = null
   let earlyText = ''
   let diagnosticEnabled
+  let pcmSequence = 0
+  let closed = false
   const outputIds = new Set()
 
   function repeated(event) {
@@ -43,7 +56,7 @@ export function createLiveProtocol(rate, { emit } = {}) {
   function releaseHold() {
     const { reason, discardedFrames } = hold
     hold = null
-    return { type: 'sophon.playback.boundary', reason, discardedFrames, silenceMs }
+    return { type: 'sophon.playback.boundary', reason, discardedFrames, silenceMs, [localEvent]: true }
   }
 
   function output(delta) {
@@ -100,17 +113,18 @@ export function createLiveProtocol(rate, { emit } = {}) {
       silenceMs = 0
       hold = { reason, hasNewInput: false, discardedFrames: 0 }
       earlyText = ''
-      for (const event of finish(reason, 'cancelled')) emit?.(event)
+      for (const event of finish(reason, 'cancelled')) emit?.({ ...event, [localEvent]: true })
       return null
     },
     normalizeIncoming(event) {
+      if (closed) return null
       switch (event.type) {
         case 'session.started':
-          if (!event.session?.id || (event.session.audio?.format?.rate ?? rate) !== rate
-            || (event.session.delegation?.type ?? 'client') !== 'client') {
+          if (!matchesLiveSession(event.session, rate)) {
             return { type: 'error', error: { code: 'SOPHON_LIVE_SESSION_MISMATCH', message: 'Sophon Live 会话配置不匹配。' } }
           }
-          return { type: 'session.updated', session: { id: event.session.id } }
+          return { type: 'session.updated', session: { id: event.session.id },
+            __sophonLiveFormat: { sampleRate: rate, channels: 1, encoding: 'pcm_s16le', source: 'session.started' } }
         case 'session.delegation.created':
           return { type: 'sophon.delegation', eventId: event.event_id, delegation: event.delegation, offsetMs: event.offset_ms }
         case 'session.commentary.appended':
@@ -118,13 +132,15 @@ export function createLiveProtocol(rate, { emit } = {}) {
         case 'session.input_transcript.delta':
           return { type: 'sophon.input_transcript', delta: event.delta, startMs: event.start_ms, endMs: event.end_ms, eventId: event.event_id }
         case 'session.output_audio.delta': {
+          pcmSequence++
           const previousId = segment?.id
           const discarded = Boolean(hold)
           const duplicate = repeated(event)
           const events = duplicate ? [] : output(event.delta)
           if (diagnosticEnabled?.() && typeof event.delta === 'string') {
             const delta = events.find(item => item.type === 'response.output_audio.delta')
-            events.push({ type: 'sophon.output.pcm', pcm: event.delta, duplicate, forwarded: Boolean(delta),
+            events.push({ type: 'sophon.output.pcm', pcm: event.delta, sequence: pcmSequence,
+              nativeEventId: validLiveDelegationId(event.event_id) ? event.event_id : undefined, duplicate, forwarded: Boolean(delta),
               responseId: delta?.response_id || previousId, discarded })
           }
           return events
@@ -146,8 +162,9 @@ export function createLiveProtocol(rate, { emit } = {}) {
         }
         case 'response.done':
         case 'sophon.playback.boundary':
-          return event // Local completion on an explicit playback stop.
+          return event[localEvent] ? event : null
         case 'session.closed':
+          closed = true
           return finish('session_closed', 'cancelled')
         case 'error':
           return {

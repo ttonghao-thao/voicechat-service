@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { providerKey, validTimeZone } from './config.mjs'
+import { effectiveVoiceMode, providerKey, validTimeZone } from './config.mjs'
 import { pcmActivity } from './providers/audio.mjs'
-import { sophonLiveMedia } from './providers/live.mjs'
+import { sophonLiveMedia, validLiveDelegationId } from './providers/live.mjs'
 import { calendarDaysIn, systemClock } from './time.mjs'
 import { enabledToolNames, toolDefinitions, toolFailure, toolNames } from './tools/index.mjs'
 
@@ -26,8 +26,8 @@ const terminalMessage = new Set(['completed', 'interrupted', 'failed'])
 const observingDelivery = new Set(['sent', 'acknowledged', 'audio_observed'])
 const closedDelivery = new Set(['playback_completed', 'delivery_failed', 'forbidden'])
 const playbackPhaseOrder = { received: 1, queued: 2, started: 3, completed: 4, interrupted: 4 }
-const stopSpeech = /^(?:(?:请|先|麻烦你)?(?:停(?:一下|下|止)?|别说了|不要说了|等一下|等一等|等等)|(?:please)?(?:stop|wait|holdon)(?:please)?)$/iu
-const acknowledgement = /^(?:嗯+|哦+|啊|对|对的|是的|好的|好|明白|yeah|yes|okay|ok|mhm)$/iu
+const stopSpeech = /^(?:(?:请|先|麻烦你)?(?:停(?:一下|下|止(?:播报|播放)?)?|别(?:再)?说了|不要(?:再)?说了)|(?:please)?stop(?:please)?)$/iu
+const acknowledgement = /^(?:嗯|哦|啊|对的?|是的|好的?|明白|等一下|等一等|等等|yeah|yes|okay|ok|mhm|wait|holdon)+$/iu
 const dateCorrection = /^(?:[\p{Script=Han}\d ，,、-]{1,32})$/u
 const locationReply = /^(?:(?:查|是|就查|改查|换成|城市是)\s*)?[\p{Script=Han}]{2,12}$|^(?:(?:in|for|check|switch to)\s+)?[\p{Script=Latin}][\p{Script=Latin} .'-]{1,30}$/iu
 const weatherWords = /天气|预报|气温|\b(?:weather|forecast|temperature)\b/iu
@@ -155,12 +155,14 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       if (g.nativePcm && (g.nativePcm.turn !== turn || g.nativePcm.responseId !== event.responseId)) flushNativePcm(g)
       g.nativePcm ??= { turn, responseId: event.responseId, messageId: response?.message?.messageId, frames: [] }
       g.nativePcm.frames.push({ at: Date.now(), sinceReadyMs: Math.round(performance.now() - g.readyMono),
-        pcm: event.pcm, forwarded: event.forwarded, discarded: event.discarded, duplicate: event.duplicate })
+        pcm: event.pcm, sequence: event.sequence, nativeEventId: event.nativeEventId,
+        forwarded: event.forwarded, discarded: event.discarded, duplicate: event.duplicate })
       if (g.nativePcm.frames.length >= 10) flushNativePcm(g)
     }
 
     function newTurn(g, observation, { at = clock.now().valueOf(), mono = performance.now() } = {}) {
-      if (g.mode === 'live' && g.turn && g.active?.turn !== g.turn && g.frontend.protocol?.outputIdle?.() && !browserPlaying(g)) {
+      if (g.mode === 'live' && g.turn && !turnHasOutstandingDelivery(g, g.turn)
+        && g.frontend.protocol?.outputIdle?.() && !browserPlaying(g)) {
         finishAnswer(g, g.turn)
       }
       const turn = {
@@ -189,7 +191,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       clearTimeout(g.timers.get(turn))
       const timer = setTimeout(() => {
         g.timers.delete(turn)
-        if (generation !== g || g.active?.turn === turn || browserPlaying(g, turn)
+        if (generation !== g || turnHasOutstandingDelivery(g, turn) || browserPlaying(g, turn)
           || [...g.responses.values()].some(response => response.turn === turn && response.message && !response.outputClosed)) return
         if (g.caption?.turn === turn) finishCaption(g, { seal: true })
         finishAnswer(g, turn)
@@ -207,6 +209,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       }, turnIdleMs)
       timer.unref()
       g.timers.set(turn, timer)
+    }
+
+    function turnHasOutstandingDelivery(g, turn) {
+      return g.active?.turn === turn || [...g.deliveries.values(), ...g.resultTimers.keys()].some(entry => entry.turn === turn)
     }
 
     function newMessage(turn, role, createdAt) {
@@ -240,6 +246,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         g.asrObserved = true
         logger.debug('sophon.session.asr_observed', { ownerId, sessionId, connectionGeneration: g.id })
       }
+      if (acknowledgement.test(captionKey(text))) return
       publishMessage(g, turn, message, { content: text, status: caption.sealed ? 'completed' : 'streaming',
         pending: phase === 'delta', reason: caption.reason })
       if (caption.lastLegacy?.phase !== phase || caption.lastLegacy?.text !== text) {
@@ -284,7 +291,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           caption.commandHandled = true
           handleInteraction(g, intent)
         } else if (key && !acknowledgement.test(key)) {
-          advanceTopic(g, caption.turn)
+          // Only clear an older result on a confirmed new question. Acoustic
+          // activity and detached transcript fragments can be a continuation.
+          advanceTopic(g, caption.turn, /[？?]\s*$/u.test(caption.text))
         }
       }
     }
@@ -293,9 +302,21 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       g.inputSequence++
     }
 
-    function advanceTopic(g, turn) {
-      if (g.semanticTurn === turn) return
+    function advanceTopic(g, turn, confirmed = false) {
       g.semanticTurn = turn
+      if (!confirmed) return
+      const older = entry => entry && entry.turn !== turn && entry.inputSequence < g.inputSequence
+      for (const entry of [...g.deliveries.values(), ...g.resultTimers.keys()]) {
+        if (older(entry)) {
+          forbidResult(g, entry, 'new_confirmed_turn')
+          clearLivePlayback(g, 'new_confirmed_turn', entry.turn)
+        }
+      }
+      if (older(g.replacement)) {
+        forbidResult(g, g.replacement, 'new_confirmed_turn')
+        g.replacement = null
+      }
+      if (older(g.active)) cancelEntry(g, g.active, 'new_confirmed_turn')
       if (g.liveResult?.turn !== turn) g.liveResult = null
     }
 
@@ -368,12 +389,14 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const newAcousticSentence = prev && (prev.sealed || newAcousticInput) && separated
         && (sentenceEnd.test(prev.text) || prev.turn.audioObserved)
       const independent = nextQuestion || nextAfterStop || newAcousticSentence
+      const continuationGap = prev && !prev.sealed && !independent && !prev.turn.delegationId
+        && !prev.turn.audioObserved && !sentenceEnd.test(prev.text) && gap <= 2000
       const resetWatermark = restart && (nextQuestion || nextAfterStop)
       if (start < g.captionWatermark && !resetWatermark) {
         if (prev) record(prev.turn, 'voice.input.fragment_ignored', { startMs: start, endMs: end, reason: 'sealed_range' })
         return
       }
-      if (!prev || prev.sealed || gap > config.live.captionMergeMs || independent) {
+      if (!prev || prev.sealed || (gap > config.live.captionMergeMs && !continuationGap) || independent) {
         const reason = !prev ? 'first_caption' : prev.sealed || independent ? 'input_boundary' : 'caption_gap'
         finishCaption(g, { seal: true })
         if (resetWatermark) g.captionWatermark = start
@@ -468,9 +491,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const observationMs = Math.min(turnIdleMs, config.live.deliveryTtlMs)
       const observeDelivery = () => {
         if (generation !== g || !observingDelivery.has(entry.delivery)) return
-        const elapsed = performance.now() - (entry.lastDeliveryProgressMono ?? entry.turn.sentMono)
-        if (elapsed < observationMs) {
-          const timer = setTimeout(observeDelivery, observationMs - elapsed)
+        const now = performance.now()
+        const progress = entry.acknowledged ? entry.lastDeliveryProgressMono ?? entry.turn.sentMono : entry.turn.sentMono
+        const remaining = Math.min(progress + observationMs, entry.turn.sentMono + config.live.deliveryTtlMs) - now
+        if (remaining > 0) {
+          const timer = setTimeout(observeDelivery, remaining)
           timer.unref()
           g.resultTimers.set(entry, timer)
           return
@@ -494,15 +519,16 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
     function setDelivery(entry, state) {
       entry.delivery = entry.turn.deliveryState = state
       if (state === 'audio_observed' || state === 'playback_completed') entry.turn.deliveryAttribution = 'candidate'
+      if (state === 'sent') entry.turn.modelConsumption = 'unknown'
     }
 
     function closeDelivery(g, entry) {
       entry.answer = null
       g.deliveries.delete(entry.id)
       if (g.liveResult === entry) g.liveResult = null
-      if (entry.clientEventId) g.receipts.delete(entry.clientEventId)
       clearTimeout(g.resultTimers.get(entry))
       g.resultTimers.delete(entry)
+      if (generation === g) scheduleClose(g, entry.turn)
     }
 
     function failDelivery(g, entry, reason) {
@@ -514,8 +540,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       record(entry.turn, 'backend.delivery.failed', { taskId: entry.taskId, delegationId: entry.id,
         resultId: entry.resultId, previousDelivery, reason })
       if (generation !== g || g.signal.aborted || !isActive() || getFrontend() !== g.frontend) return
-      const message = newMessage(entry.turn, 'assistant', clock.now().valueOf())
-      publishMessage(g, entry.turn, message, { content: '本次查询的反馈未能确认播报，可以查看本次任务记录。',
+      const previous = g.assistantMessages.get(entry.turn.id)
+      const message = previous && !terminalMessage.has(previous.status) ? previous
+        : newMessage(entry.turn, 'assistant', clock.now().valueOf())
+      const notice = '本次查询的反馈未能确认播报，可以查看本次任务记录。'
+      publishMessage(g, entry.turn, message, { content: previous === message && message.content ? message.content + '\n' + notice : notice,
         status: 'failed', reason, taskId: entry.taskId, delegationId: entry.id })
     }
 
@@ -525,7 +554,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         setDelivery(entry, 'playback_completed')
         closeDelivery(g, entry)
         record(entry.turn, 'backend.delivery.playback_completed', { taskId: entry.taskId, delegationId: entry.id,
-          resultId: entry.resultId, responseId: entry.lastRenderedResponseId, attribution: 'candidate', textAlignment: 'caption_match' })
+          resultId: entry.resultId, responseId: entry.lastRenderedResponseId, attribution: 'candidate',
+          textAlignment: 'caption_match', spokenFacts: 'unverified' })
         if (entry.clarificationMatched && entry.clarification?.missingFields?.length) {
           g.pendingClarification = {
             originalTask: entry.weatherContinuation?.originalTask || entry.transcript || entry.task,
@@ -677,7 +707,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
 
     function onDelegation(g, event) {
       const delegation = event.delegation
-      if (!validId(delegation?.id) || delegation.type !== 'delegation' || delegation.target !== 'client' || !isActive()) return
+      if (!isActive()) return
+      if (!validLiveDelegationId(delegation?.id) || delegation.type !== 'delegation' || delegation.target !== 'client') {
+        const evidence = { reason: 'invalid_client_delegation', nativeEventId: validId(event.eventId) ? event.eventId : undefined }
+        if (g.turn) record(g.turn, 'sophon.delegation.rejected', evidence)
+        else logger.debug('sophon.delegation.rejected', { ownerId, sessionId, connectionGeneration: g.id, ...evidence })
+        return
+      }
       const id = delegation.id
       if (g.delegations.has(id)) {
         const { turn, taskId } = g.delegations.get(id)
@@ -688,7 +724,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         logger.warn('sophon.delegation.capacity')
         return
       }
-      const task = clip(delegation.task, 1600)
+      const taskTooLong = typeof delegation.task === 'string' && [...delegation.task.trim()].length > 1600
+      const task = taskTooLong ? '' : clip(delegation.task, 1600)
       const intent = interactionIntent(task)
       const caption = g.caption
       // Live has no stable input ID. A recent caption within the service offset
@@ -717,7 +754,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       record(turn, 'sophon.delegation.received', {
         delegationId: id, nativeEventId: validId(event.eventId) ? event.eventId : undefined,
         offsetMs: Number.isFinite(event.offsetMs) ? event.offsetMs : undefined,
-        hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript), taskChars: task.length,
+        hasTask: Boolean(task), hasAlignedCaption: Boolean(transcript), taskChars: task.length, taskTooLong,
       }, `delegation:${id}`)
       if (diagnosticEnabled()) capture(turn, 'delegation', { task: delegation.task, alignedTranscript: transcript },
         { delegationId: id, nativeEventId: validId(event.eventId) ? event.eventId : undefined })
@@ -732,12 +769,21 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         }
         return
       }
-      if (task || transcript) advanceTopic(g, turn)
-      if (!task && !transcript) {
+      if (!taskTooLong && (task || transcript)) advanceTopic(g, turn, !intent)
+      if (taskTooLong || (!task && !transcript)) {
         turn.status = 'error'
-        turn.errorCode = 'SOPHON_TASK_MISSING'
-        queueResult(g, entry, '我没有听清要查询的内容，可以具体说一下吗？')
+        turn.errorCode = taskTooLong ? 'SOPHON_TASK_TOO_LONG' : 'SOPHON_TASK_MISSING'
+        queueResult(g, entry, taskTooLong ? '这次的查询条件太长了，请先说最重要的查询内容。'
+          : '我没有听清要查询的内容，可以具体说一下吗？')
         record(turn, 'backend.task.rejected', { errorCode: turn.errorCode })
+        return
+      }
+      if (!config.agent.configured) {
+        turn.status = 'error'
+        turn.businessStatus = 'unsupported'
+        turn.errorCode = 'AGENT_NOT_CONFIGURED'
+        queueResult(g, entry, '当前会话未启用后台查询，无法替你核实这项信息。')
+        record(turn, 'backend.task.rejected', { errorCode: turn.errorCode, businessStatus: turn.businessStatus })
         return
       }
       if (intent === 'replace') {
@@ -750,6 +796,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (g.replacement === entry || g.active === entry) return
       }
       if (g.active) {
+        if (g.active.delivery === 'forbidden' && !g.replacement) {
+          g.replacement = entry
+          record(turn, 'backend.task.waiting_for_cancel', { delegationId: id })
+          return
+        }
         turn.status = 'error'
         turn.errorCode = 'SOPHON_TASK_BUSY'
         if (g.busySequence !== g.inputSequence) {
@@ -1140,7 +1191,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const profile = monitor.profile(ownerId, config.defaults)
         const savedZone = validTimeZone(profile.timeZone)
         const browserZone = validTimeZone(client.timeZone)
-        settings = { ...profile, timeZone: savedZone || browserZone, locale: client.locale,
+        settings = { ...profile, mode: effectiveVoiceMode(config, profile.mode), timeZone: savedZone || browserZone, locale: client.locale,
           timeZoneSource: savedZone ? 'profile' : browserZone ? 'browser' : 'unknown' }
         enabledTools = enabledToolNames(config.tools, ownerId, settings.publicSearch)
         return providerKey(settings.mode)
@@ -1155,7 +1206,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       },
       sessionOptions() {
         const { name, instructions, style } = settings
-        return { role: { name, instructions, style }, enabledTools, onWireSent }
+        return { role: { name, instructions, style }, enabledTools, backendConfigured: config.agent.configured, onWireSent }
       },
       onReady(frontend) {
         disconnected()
@@ -1174,6 +1225,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         observeSophon?.(generation.mode, 'ready')
         logger.info('voicechat.session.ready', { ownerId, sessionId, connectionGeneration: generation.id,
           nativeSessionId: generation.nativeSessionId, mode: generation.mode, model: config.sophon.model, inputSampleRate: frontend.provider.inputSampleRate,
+          outputSampleRate: frontend.provider.outputSampleRate,
           timeZone: settings.timeZone, timeZoneSource: settings.timeZoneSource, asr: 'unobserved', reconnect: ++readyCount > 1 })
       },
       onDisconnected: disconnected,
@@ -1233,7 +1285,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           if (frontend) nativeSessions.set(frontend, event.session.id)
           if (g && g.frontend === frontend) g.nativeSessionId = event.session.id
           logger.debug('sophon.session.observed', { ownerId, sessionId, connectionGeneration: frontend?.connectionId,
-            nativeSessionId: event.session.id, type: event.type })
+            nativeSessionId: event.session.id, type: event.type, liveFormat: event.__sophonLiveFormat })
         }
         if (!g) return event.type.startsWith('sophon.')
         if (g.mode === 'live' && event.type === 'sophon.delegation') {
@@ -1254,8 +1306,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           })
         } else if (g.mode === 'live' && event.type === 'sophon.commentary.ack') {
           const entry = g.receipts.get(event.clientEventId)
-          if (entry && observingDelivery.has(entry.delivery)) {
-            g.receipts.delete(event.clientEventId)
+          if (entry && !entry.acknowledged && observingDelivery.has(entry.delivery)) {
             entry.acknowledged = true
             entry.turn.resultAcknowledgedAt = Date.now()
             updateDeliveryObservation(g, entry)
@@ -1263,7 +1314,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               clientEventId: event.clientEventId, nativeEventId: validId(event.eventId) ? event.eventId : undefined,
               sinceSendMs: Math.round(performance.now() - entry.turn.sentMono) })
           } else if (entry) {
-            record(entry.turn, 'sophon.result.ack_after_invalidation', { delegationId: entry.id, taskId: entry.taskId })
+            const type = entry.acknowledged ? 'sophon.result.ack_duplicate' : 'sophon.result.ack_late'
+            record(entry.turn, type, { delegationId: entry.id, taskId: entry.taskId, clientEventId: entry.clientEventId }, type)
+          } else if (!g.unknownAckObserved) {
+            g.unknownAckObserved = true
+            const data = { nativeEventId: validId(event.eventId) ? event.eventId : undefined }
+            if (g.turn) record(g.turn, 'sophon.result.ack_unknown', data)
+            else logger.debug('sophon.result.ack_unknown', { ownerId, sessionId, connectionGeneration: g.id, ...data })
           }
         } else if (g.mode === 'realtime' && event.type === 'sophon.function.ack') {
           const entry = g.calls.get(event.callId)

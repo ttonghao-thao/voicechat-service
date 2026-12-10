@@ -14,6 +14,7 @@ const scenarios = JSON.parse(readFileSync(process.env.VOICE_EVAL_SCENARIOS
 const output = resolve(process.argv[2] || 'state/voice-evaluation')
 const selected = new Set(process.argv.slice(3))
 const cases = scenarios.filter(spec => !selected.size || selected.has(spec.id))
+const liveOnly = process.env.VOICE_EVAL_REQUIRE_LIVE === '1'
 if (!cases.length || [...selected].some(id => !cases.some(spec => spec.id === id))) {
   throw new Error('Select existing case IDs from scenarios.json')
 }
@@ -577,6 +578,9 @@ try {
   const check = await browser.newContext(setup)
   const auth = await accessCase(check)
   await check.close()
+  if (liveOnly && (auth.authenticated !== 200 || auth.mode !== 'live')) {
+    throw new Error('The authorized portal must report Live before any voice case runs')
+  }
   if (run.auth && JSON.stringify(run.auth) !== JSON.stringify(auth)) {
     throw new Error('Use a new result directory when the portal capabilities or preferences change')
   }
@@ -586,10 +590,26 @@ try {
   console.log(JSON.stringify({ chrome: run.chrome, auth: run.auth }))
   suite: for (const spec of cases) {
     const count = Number(process.env.VOICE_EVAL_REPEAT || spec.repeat || 1)
+    if (!Number.isSafeInteger(count) || count < 1) throw new Error('Repeat count must be a positive integer')
     for (let attempt = 1; attempt <= count; attempt++) {
-      const id = spec.id + '-' + String(attempt).padStart(2, '0')
+      const slot = spec.id + '-' + String(attempt).padStart(2, '0')
+      let id = slot
+      let recovery = 1
+      while (existsSync(join(output, id)) && !existsSync(join(output, id, 'case.json'))) {
+        id = slot + '-recovery-' + ++recovery
+      }
       const dir = join(output, id)
-      if (existsSync(join(dir, 'case.json'))) throw new Error('Case output already exists: ' + id)
+      if (existsSync(join(dir, 'case.json'))) {
+        const recorded = JSON.parse(readFileSync(join(dir, 'case.json'), 'utf8'))
+        if (recorded.scenario !== spec.id || JSON.stringify(recorded.required) !== JSON.stringify(spec.required)
+          || recorded.inputs?.some((input, index) =>
+            input.text !== spec.utterances?.[index]?.replace('|', `（停顿 ${spec.pauseMs ?? 2000}ms）`))) {
+          throw new Error('Use a new result directory after changing a case: ' + id)
+        }
+        if (!run.cases.includes(id)) run.cases.push(id)
+        console.log('SKIP ' + id + ' ' + recorded.state)
+        continue
+      }
       mkdirSync(dir, { mode: 0o700 })
       console.log('START ' + id)
       const context = await browser.newContext(setup)

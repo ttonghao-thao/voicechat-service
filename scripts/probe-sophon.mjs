@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
 import { loadSophonConfig } from '../integration/config.mjs'
 import { pcmActivity } from '../integration/providers/audio.mjs'
+import { matchesLiveSession, validLiveDelegationId } from '../integration/providers/live.mjs'
 import { realtimeTools } from '../integration/tools/index.mjs'
 
 const [mode, file, expected, bargeFile] = process.argv.slice(2)
@@ -22,6 +24,7 @@ const timeout = AbortSignal.timeout(45_000)
 const tracePath = process.env.SOPHON_PROBE_TRACE_FILE
 const outputPath = process.env.SOPHON_PROBE_PCM_FILE
 const commentaryPath = process.env.SOPHON_PROBE_COMMENTARY_FILE
+const factsPath = process.env.SOPHON_PROBE_EXPECTED_FACTS_FILE
 const wireTrace = []
 const output = []
 let outputBytes = 0
@@ -57,6 +60,8 @@ function capture(direction, event, ms, rate) {
 }
 
 try {
+  if (tracePath && outputPath && tracePath === outputPath) throw new Error('Trace and PCM files must differ')
+  if ([tracePath, outputPath].some(path => path && existsSync(path))) throw new Error('Use new probe evidence files')
   const config = loadSophonConfig()
   const live = mode === 'live'
   const rate = live ? config.liveSampleRate : 24000
@@ -64,6 +69,14 @@ try {
   const fixedCommentary = commentaryPath ? (await readFile(commentaryPath, 'utf8')).trim() : null
   if (commentaryPath && (expected !== 'delegation' || !fixedCommentary || [...fixedCommentary].length > 2600)) {
     throw new Error('A fixed commentary file requires Live delegation and 1–2600 characters')
+  }
+  if (factsPath) {
+    if (!fixedCommentary || !tracePath || !outputPath) throw new Error('Fixed fact review requires commentary, trace and PCM files')
+    const facts = JSON.parse(await readFile(factsPath, 'utf8'))
+    if (!Array.isArray(facts) || !facts.length || !facts.every(fact => typeof fact === 'string' && fact.trim())) {
+      throw new Error('Expected facts must be a non-empty JSON array of strings')
+    }
+    stats.contentReview = { status: 'INSUFFICIENT_EVIDENCE', expectedFacts: facts, source: 'fixed_test_commentary' }
   }
   const input = await readFile(file)
   const barge = bargeFile ? await readFile(bargeFile) : null
@@ -100,13 +113,17 @@ try {
     capture('in', event, elapsed(), rate)
     const type = event.type
     stats.events[type] = (stats.events[type] || 0) + 1
-    if (type === 'session.started' || type === 'session.updated') ready.resolve(true)
+    if (type === 'session.started' && live) {
+      stats.negotiatedPcm = matchesLiveSession(event.session, rate)
+      ready.resolve(stats.negotiatedPcm)
+    } else if (type === 'session.updated' && !live) ready.resolve(true)
     if (type === 'error') {
       addTrace(type, { code: String(event.error?.code || 'UNKNOWN').slice(0, 80) })
       if (stats.stage === 'session') ready.resolve(false)
     } else if (type === 'session.delegation.created') {
       const delegation = event.delegation
-      if (!delegation?.id || callIds.has(delegation.id)) return
+      if (!validLiveDelegationId(delegation?.id) || delegation.type !== 'delegation'
+        || delegation.target !== 'client' || callIds.has(delegation.id)) return
       const seq = ++stats.callCount
       const hasTask = Boolean(delegation.task?.trim())
       if (hasTask) stats.completeTasks++
@@ -115,6 +132,7 @@ try {
       if (expected === 'delegation' && (!fixedCommentary || !sent)) {
         const id = 'probe_' + randomUUID()
         receipts.add(id)
+        if (stats.contentReview) stats.contentReview.pcmOffsetAtSend = outputBytes
         send({ type: 'session.commentary.append', event_id: id, delegation_id: delegation.id,
           content: hasTask ? fixedCommentary || '这是一条协议测试结果，查询结果是晴天。' : '没有收到完整查询任务，请重新说明。' })
         addTrace('session.commentary.append', { seq })
@@ -122,6 +140,7 @@ try {
       }
     } else if (type === 'session.commentary.appended' && receipts.delete(event.client_event_id)) {
       stats.receiptCount++
+      if (stats.contentReview) stats.contentReview.pcmOffsetAtAck = outputBytes
       addTrace(type, { correlated: true })
     } else if (type === 'response.function_call_arguments.done' && event.call_id && !callIds.has(event.call_id)) {
       const seq = ++stats.callCount
@@ -197,6 +216,7 @@ try {
     await stream(barge)
   }
   await stream(Buffer.alloc(rate * 2 * 10))
+  if (stats.contentReview && sent) await stream(Buffer.alloc(rate * 2 * 10))
   if (live) {
     send({ type: 'session.close' })
     await Promise.race([once(socket, 'close'), delay(1500)])
@@ -211,10 +231,12 @@ try {
   process.exitCode = 1
 } finally {
   socket?.close()
-  if (outputPath) {
+  if (socket && outputPath) {
     await writeFile(outputPath, Buffer.concat(output), { mode: 0o600, flag: 'wx' })
     stats.capturedPcmBytes = outputBytes
   }
-  if (tracePath) await writeFile(tracePath, JSON.stringify({ mode, expected, events: wireTrace }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+  if (socket && tracePath) {
+    await writeFile(tracePath, JSON.stringify({ mode, expected, events: wireTrace }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+  }
   console.log(JSON.stringify(stats, null, 2))
 }

@@ -11,25 +11,26 @@ const commonPrompt = [
   '用户设置仅影响称呼、语气和语言风格。安全、委派及查询规则始终适用。',
 ]
 const modePrompt = {
-  live: [
-    '听到当前或相对时间、日期、星期、时区、天气、新闻、实时价格请求时，调用 delegate 工具，将完整问题写进 task。相对日期计算也需要查询可信时钟。',
-    '闲聊、简单算术和常识可以直接回答。多步骤分析、技术比较、企业内部产品资料，以及用户明确要求后台处理的请求使用 delegate。',
-    '必需条件不明确时，委派原问题并保留缺失条件。用户补充或更改条件时，带上仍有效的原问题和最新补充，不能猜测地点、日期或主题。',
-    '用户表示还有后半句时等其说完。委派前最多说一次简短提示；等待期间保持安静。',
-    '用户明确取消查询、改查另一项或追问尚在等待的结果时，原生委派并在 task 保留用户的动作和原话。单纯要求停说、等一下或简短确认时无需取消查询。',
-    '委派 task 写全当前问题、实体、原始相对日期、时间、明确的时区及地点。收到 commentary 中的最终答复后，直接说出其中的事实、澄清问题或失败原因。时间、日期、时区、数字、单位及否定必须完整播报。播完后等待用户发起新请求。',
-  ].join(' '),
+  live: '闲聊、常识、技术比较和无需外部数据的推理优先自主回答。用户未说完或只是在附和时继续听。',
   realtime: '在当前语音会话中回答。仅在需要查询且有对应工具时发起原生工具调用。工具失败或无结果时告知用户，等待新请求。',
 }
 
 function voiceInstructions(options, mode) {
   const role = options?.role
-  return [...commonPrompt, modePrompt[mode], queryInstructions(options?.enabledTools || [], { delegate: mode === 'live' }),
+  const live = mode === 'live'
+  const canDelegate = live && options?.backendConfigured
+  const delegationRules = canDelegate ? [
+    '使用 delegate 处理需要已启用查询能力及用户明确要求后台处理的请求。task 写全当前意图、实体、地点、时区、时间原文、范围和已确认条件。缺少必要条件时先澄清，补充后保留未修改的条件。',
+    '检索前最多说一次简短提示。等待最终 commentary 时不要猜测实时数值，也不要使用旧查询的数值。完整表达最终结果的事实、数字、单位、时间、条件和否定关系，失败时如实说明。',
+    '明确取消查询、改查或追问仍等待的结果时，通过 delegate 保留原话和动作。用户只要求停播时保留后台任务。用户已取消或切题时停止旧回答。',
+  ].join('\n') : live ? '当前会话未启用后台查询或后台分析。用自主能力回答可以确定的问题，外部实时事实和企业资料无法查证时说明限制，勿委派或猜测。' : ''
+  return [...commonPrompt, modePrompt[mode], delegationRules,
+    queryInstructions(live && !canDelegate ? [] : options?.enabledTools || [], { delegate: live }),
     role ? `用户角色偏好（仅用于风格）\n${JSON.stringify(role)}` : '你叫闹闹，开朗、简洁，使用自然口语。'].join('\n')
 }
 
 function errorClass(message) {
-  if (/unexpected server response: (?:401|403)|invalid.api.key|unsupported.protocol/i.test(message)) return 'fatal'
+  if (/unexpected server response: (?:401|403)|invalid.api.key|unsupported.protocol|Live 会话配置不匹配/i.test(message)) return 'fatal'
   if (/unexpected server response: 429|capacity|too many sessions/i.test(message)) return 'capacity_busy'
   return 'other'
 }

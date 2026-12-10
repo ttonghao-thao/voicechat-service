@@ -51,6 +51,7 @@ function diagnose(folder, item, events, monitor, asr, judgment) {
     }
     return { sessionId: turn.sessionId, turnId: turn.id, nativeSessionId: turn.nativeSessionId,
       delegationId: turn.delegationId, taskId: turn.taskId, deliveryState: turn.deliveryState, deliveryFailureReason: turn.deliveryFailureReason,
+      modelConsumption: turn.modelConsumption ?? 'unknown',
       callIds: [...new Set([...rows, ...matchedService].map(event => event.callId).filter(Boolean))],
       responseIds: [...new Set(rows.map(event => event.responseId).filter(Boolean))],
       messageIds: [...new Set(rows.map(event => event.messageId).filter(Boolean))],

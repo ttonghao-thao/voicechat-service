@@ -61,11 +61,10 @@ Let’s Encrypt 在签发和续期时始终从公网 TCP `80` 发起 HTTP-01 验
 | --- | --- |
 | `GATEWAY_AUTH_SECRET` | 填第一段随机值，至少 32 个字符。 |
 | `GATEWAY_ACCESS_KEYS` | 填 JSON 账号数组，例如 `GATEWAY_ACCESS_KEYS='[{"owner_id":"user_operator","token":"替换为第二段随机值"}]'`。每个账号使用各自的 `user_*` ID 和至少 24 个字符的随机 token。 |
-| `SOPHON_LIVE_URL`、`SOPHON_REALTIME_URL` | 两项均须填写，使用容器可访问的完整 WebSocket 地址，通常路径分别为 `/v1/live/sessions` 和 `/v1/realtime`。公网链路使用 `wss://`。 |
-| `SOPHON_MODEL` | 填 Sophon 实际部署的模型 ID。项目实机验收以目标 32B-4bit 为准。 |
-| `LLM_BASE_URL`、`LLM_MODEL` | 填增强模型的 OpenAI-compatible API 根路径及实际模型 ID，例如 `https://llm.example.internal/v1`。 |
+| `SOPHON_LIVE_URL` | 填容器可访问的完整 `/v1/live/sessions` WebSocket 地址。公网链路使用 `wss://`。 |
+| `SOPHON_MODEL` | 填目标 V2 部署接受的模型 ID，实际加载的权重由服务端指纹确认。 |
 
-按服务的鉴权要求填入 Sophon 和增强 LLM 的 API Key。QWeather、CueKB、Tavily 和运维管理员按需配置。模型和工具服务地址须从容器网络可达。每项默认值、格式和范围见 [`.env` 字段说明](#env-字段说明)。
+保持 `SOPHON_MODE=live`，`SOPHON_REALTIME_URL` 可留空。后台完整业务验收必须同时配置 `LLM_BASE_URL` 和 `LLM_MODEL`。自主语音部署可将两个字段及 `LLM_API_KEY` 一并留空。按服务的鉴权要求填入 Sophon 和增强模型的 API Key。QWeather、CueKB、Tavily 和运维管理员按需配置。模型和工具服务地址须从容器网络可达。 [`.env` 字段说明](#env-字段说明)
 
 保存 `.env` 后检查 Compose 配置。
 
@@ -306,6 +305,26 @@ git diff "$(cat "$backup_dir/revision")" HEAD -- .env.example
 
 如果发布包含不兼容的状态格式变化，按该版本的迁移说明从快照恢复到独立数据卷，并先验证旧版能读取。升级验收完成后再清理旧镜像和备份。
 
+### V2 Live 候选验证与回滚
+
+先将审核后的候选 SHA 放入独立 checkout，使用独立 Compose 项目名、镜像标签、端口、数据卷和测试账号。在候选 .env 中设置专用 `VOICECHAT_IMAGE_TAG`，例如 `v2-candidate-<短SHA>`。按第 3、4 步构建并启动，检查容器配置、实际镜像 SHA 以及经公信 TLS 到达的候选入口。
+
+```sh
+sudo docker compose -p voicechat-v2-candidate --env-file .env config --quiet
+sudo env VOICECHAT_REVISION="$(git rev-parse HEAD)" docker compose -p voicechat-v2-candidate --env-file .env build voice-agent
+sudo docker compose -p voicechat-v2-candidate --env-file .env up -d --no-build --wait
+candidate_id=$(sudo docker compose -p voicechat-v2-candidate --env-file .env ps -q voice-agent)
+sudo docker inspect --format '{{.Image}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{.State.Health.Status}}' "$candidate_id"
+```
+
+账号认证后确认状态为 Live。无增强模型时先验证独立问答，完整业务验收使用配置了实际增强模型和授权工具的候选。复跑同源语音及留出集，核对事实、音轨、工具真值与打断。此版本沿用既有 SQLite 表和 TaskStore 格式。回滚时保留升级前的原 `.env` 与旧镜像配对，旧版启动仍需要其必填依赖。回滚后验证角色数据、Live WSS 和同源关键语音。 [生产验证规范](production-validation-plan.md)
+
+证书续签后从公网核对入口实际提供的指纹。如果容器证书已更新而公网仍提供旧证书，先核对终止 TLS 的容器或前置代理，再用第 4 步的续期日志和重载命令定位。外网验证使用系统信任库。
+
+```sh
+openssl s_client -connect 122.51.233.77:8087 -servername 122.51.233.77 </dev/null 2>/dev/null | openssl x509 -noout -dates -fingerprint -sha256
+curl --noproxy '*' -fsS --max-time 10 -o /dev/null https://122.51.233.77:8087/c
+```
 ### 镜像源码权限错误
 
 如果 `voice-agent` 日志出现 `EACCES` 读取 `/app/integration/` 或 `/app/scripts/health.mjs`，检查部署目录里的源码权限。Docker 从本地构建上下文保留文件权限，旧镜像可能拷入在 `umask 077` 下创建的源码，导致容器中的 `node` 用户无法读取。新 Dockerfile 在构建时为应用源码和健康检查脚本补足读取权限。修复既有部署时，先执行下面的权限调整与镜像构建，再启动容器。 [Docker COPY 文件元数据](https://docs.docker.com/reference/dockerfile/#copying-from-the-build-context)
@@ -399,19 +418,19 @@ Compose 为 Gateway、HTTPS、ACME 和 Certbot 的标准流配置 `json-file` �
 
 | 字段 | 默认值 | 用途与可配置值 |
 | --- | --- | --- |
-| `SOPHON_MODE` | `live` | 新账号默认语音模式，接受 `live` 或 `realtime`。已有账号在「角色与模式」设置。 |
+| `SOPHON_MODE` | `live` | Live 部署新会话统一使用 Live，已有账号的历史模式值保留。历史部署显式设置 `realtime` 时沿用原模式选择。 |
 | `SOPHON_LIVE_URL` | 空，必填 | Sophon Live 的 `wss://` 或 `ws://` URL，通常路径为 `/v1/live/sessions`。 |
-| `SOPHON_REALTIME_URL` | 空，必填 | Sophon Realtime 的 `wss://` 或 `ws://` URL，通常路径为 `/v1/realtime`。 |
+| `SOPHON_REALTIME_URL` | 空 | 历史模式的 `wss://` 或 `ws://` URL，显式设置 `SOPHON_MODE=realtime` 时必填。 |
 | `SOPHON_MODEL` | 空，必填 | Sophon 部署实际接受的模型 ID。 |
 | `SOPHON_VOICE` | 空 | 服务端支持的音色 ID，空值使用服务端默认。 |
 | `SOPHON_API_KEY` | 空 | Sophon 共用 Key。专用 Key 为空时使用，共用与专用 Key 均为空时发送无鉴权请求。 |
 | `SOPHON_LIVE_API_KEY` | 空 | Live 专用 Key，空值使用 `SOPHON_API_KEY`。 |
 | `SOPHON_REALTIME_API_KEY` | 空 | Realtime 专用 Key，空值使用 `SOPHON_API_KEY`。 |
-| `SOPHON_LIVE_PCM_RATE` | `16000` | Live PCM 采样率，单位 Hz，按服务端配置选 `16000` 或 `24000`。 |
-| `SOPHON_LIVE_CAPTION_MERGE_MS` | `800` | Live 中相邻且尚未确认独立的转写片段合并间隔，接受 `120`–`1500` 整数毫秒。重启 Gateway 生效，只影响消息关联。 |
-| `SOPHON_LIVE_RESULT_TTL_MS` | `30000` | Live 任务完成后待交付结果的有效期，接受 `1000`–`120000` 整数毫秒。重启 Gateway 生效。 |
+| `SOPHON_LIVE_PCM_RATE` | `16000` | Live 双向单声道 PCM16 采样率，按服务端选 `16000` 或 `24000` Hz，须与握手回执一致。 |
+| `SOPHON_LIVE_CAPTION_MERGE_MS` | `800` | 常规字幕合并间隔，接受 `120`–`1500` 整数毫秒。尚未完整且无独立轮次证据的句段可继续合并。重启 Gateway 生效。 |
+| `SOPHON_LIVE_RESULT_TTL_MS` | `30000` | 待交付结果有效期和发送后观测的绝对上限，接受 `1000`–`120000` 整数毫秒。重启 Gateway 生效。 |
 
-Live ASR 与 Realtime 内置 back office 的开关由 Sophon 服务端管理。Realtime 对照部署使用关闭内置 back office 的配置。
+Live ASR 由 Sophon 服务端管理，原生委派可在没有 ASR 转写的情况下执行。
 
 ### 时间同步和专项升级
 
@@ -429,7 +448,7 @@ sudo docker compose --env-file .env exec -T voice-agent date '+%s %F %T %Z %z'
 
 使用 chrony 的主机可用 `chronyc tracking` 核对同步状态。两条 `date` 输出的 Unix 时间应只相差命令执行耗时，时区和 UTC 偏移应一致。会话时区在「角色与模式」保存，未填写时使用浏览器的有效 IANA 时区。
 
-Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可省略，现有 `.env`、SQLite 和数据卷可原样升级。升级前保存旧镜像标签和数据备份，先在隔离入口验证 Live、Realtime、麦克风、停止播报和真实工具。生产切换及镜像回滚使用[后续版本升级](#后续版本升级)的既有命令。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [专项验收记录](realtime-interaction-remediation.md)
+Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可省略。升级前保存旧镜像标签和数据备份，在隔离入口验证 Live 麦克风、停止播报和真实工具。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [V2 Live 候选验证与回滚](#v2-live-候选验证与回滚)
 
 `a596d62` 的真实 Live 证据来自隔离 Gateway。现有线上门户的 Web 指纹已记录，目标后端镜像与 Sophon 构建仍待核实。升级验收按待验清单记录镜像摘要、实际语音与回滚结果。 [待验收与顺序](acceptance.md#待验收与顺序)
 
@@ -437,9 +456,9 @@ Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可�
 
 | 字段 | 默认值 | 用途与可配置值 |
 | --- | --- | --- |
-| `LLM_BASE_URL` | 空，必填 | OpenAI-compatible API 根 URL，支持 `https://` 或 `http://`，例如 `https://llm.example.internal/v1`。 |
+| `LLM_BASE_URL` | 空 | OpenAI-compatible API 根 URL，支持 `https://` 或 `http://`，与 `LLM_MODEL` 同填或同空。 |
 | `LLM_API_KEY` | 空 | 增强模型服务的 API Key，空值发送无鉴权请求。 |
-| `LLM_MODEL` | 空，必填 | 增强模型服务实际接受的模型 ID。 |
+| `LLM_MODEL` | 空 | 增强模型服务实际接受的模型 ID。完全空配时，Live 保留直接语音，后台状态为 `unconfigured`。 |
 | `LLM_REASONING_EFFORT` | 空 | Native 模式可选的 Chat Completions `reasoning_effort`。接受 `none`、`low`、`medium`、`high`。空值遵循服务默认值，设置前用实际模型验证。 |
 | `AGENT_EXECUTION_MODE` | `legacy` | `legacy` 使用已发布的结构化查询计划，`native` 候选由 SDK 执行 Function Calling。切换需要重启 Gateway。单任务使用开始时的模式。 |
 | `AGENT_MAX_STEPS` | `5` | 单次 Agent 任务的步骤上限，接受 `1`–`12` 的整数。 |

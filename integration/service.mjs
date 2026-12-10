@@ -15,7 +15,7 @@ const upstreamImport = path => import(pathToFileURL(resolve(upstream, path)))
 function dependencyObservations(config) {
   const { agent, sophon, tools } = config
   const configured = {
-    llm: Boolean(agent.baseUrl && agent.model),
+    llm: agent.configured,
     sophon_live: Boolean(sophon.liveUrl && sophon.model),
     sophon_realtime: Boolean(sophon.realtimeUrl && sophon.model),
     clock: true,
@@ -91,7 +91,9 @@ export async function createService(config, { fetchImpl, clock = systemClock, lo
   const observeSophon = (mode, state) => dependencies.observe('sophon_' + mode, state)
   const business = createBusinessTools(config.tools, { fetchImpl, clock, observeService: dependencies.observe })
   const backend = createAiBackend({
-    run: createSdkRunner(config.agent, business, { fetchImpl, observeLlm: state => dependencies.observe('llm', state) }),
+    run: config.agent.configured
+      ? createSdkRunner(config.agent, business, { fetchImpl, observeLlm: state => dependencies.observe('llm', state) })
+      : null,
     dependencyHealth: dependencies.snapshot,
     getContext: (id, ownerId) => {
       const context = executionContexts.get(id)

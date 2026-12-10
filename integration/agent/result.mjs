@@ -103,6 +103,13 @@ const newsCount = new RegExp(`(${spokenCountPattern})\\s*(?:条|篇|则)\\s*(?:�
 const sourceCount = new RegExp(`(${spokenCountPattern})\\s*(?:条|个|家)\\s*(?:可靠|公开)?来源`, 'u')
 const englishNewsCount = /\b(\d+|one|two|three)\s+(?:news (?:items?|stories)|headlines?|reports?)\b/iu
 const englishSourceCount = /\b(\d+|one|two|three)\s+sources?\b/iu
+const requestedArticleDetails = /摘要|详述|详细|解读|(?:报道|新闻)(?:的)?(?:具体)?内容|\b(?:summari[sz]e|summary|details)\b/iu
+
+export function newsDetailLimit(request, english) {
+  if (![request.text, request.nativeTask].some(text => text && requestedArticleDetails.test(text))) return ''
+  return english ? 'I could verify the published headlines. I have not verified the full articles.'
+    : '本轮核对了刊发标题，报道正文和细节还需要核实。'
+}
 
 function newsCountValue(match) {
   const count = match?.[1]?.toLowerCase()
@@ -112,9 +119,12 @@ function newsCountValue(match) {
 
 export function newsHeadlines(outcomes, request, english) {
   // Sophon can insert a full stop between characters of a single phrase.
-  const text = request.text.normalize('NFKC').replaceAll('。', '')
-  const sourcesLimit = newsCountValue(text.match(sourceCount) || text.match(englishSourceCount)) ?? Infinity
-  const limit = newsCountValue(text.match(newsCount) || text.match(englishNewsCount)) ?? sourcesLimit
+  const inputs = [request.text, request.nativeTask].filter(Boolean).map(text => text.normalize('NFKC').replaceAll('。', ''))
+  const requestedLimit = (chinese, english) => Math.min(Infinity,
+    ...inputs.map(text => newsCountValue(text.match(chinese) || text.match(english)) ?? Infinity))
+  const sourcesLimit = requestedLimit(sourceCount, englishSourceCount)
+  const newsLimit = requestedLimit(newsCount, englishNewsCount)
+  const limit = Number.isFinite(newsLimit) ? newsLimit : sourcesLimit
   const seenTitles = new Set()
   const seenHosts = new Set()
   const reports = []

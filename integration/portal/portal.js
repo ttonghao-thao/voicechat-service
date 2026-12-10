@@ -7,6 +7,7 @@ let page = 1
 let selected = null
 let noticeTimer
 let loadGeneration = 0
+let availableModes
 
 function notice(message) {
   const element = get('notice')
@@ -40,13 +41,16 @@ nav.forEach(button => button.addEventListener('click', () => {
 }))
 
 function updateProfile(profile) {
+  const savedMode = profile.mode
+  const mode = availableModes.includes(savedMode) ? savedMode : availableModes[0]
   for (const [name, value] of Object.entries(profile)) {
     const field = profileForm.elements.namedItem(name)
     if (!field) continue
     if (field.type === 'checkbox') field.checked = value
-    else field.value = value
+    else field.value = name === 'mode' ? mode : value
   }
-  get('mode').textContent = profile.mode === 'live' ? '下次会话 · Live' : '下次会话 · Realtime'
+  get('mode').textContent = mode === 'live' ? '下次会话 · Live' : '下次会话 · Realtime'
+  get('mode-notice').hidden = savedMode === mode
 }
 
 profileForm.addEventListener('submit', event => {
@@ -195,10 +199,17 @@ evaluation.addEventListener('submit', event => {
 })
 guarded(async () => {
   const [profile, status] = await Promise.all([request('/profile'), request('/status')])
+  availableModes = status.availableModes
+  const mode = profileForm.elements.mode
+  for (const option of [...mode.options]) if (!availableModes.includes(option.value)) option.remove()
+  mode.disabled = availableModes.length === 1
   updateProfile(profile)
-  if (!status.configured.tavily) {
+  const liveWithoutBackend = status.mode === 'live' && !status.configured.llm
+  get('backend-notice').hidden = !liveWithoutBackend
+  if (liveWithoutBackend || !status.configured.tavily) {
     profileForm.elements.publicSearch.disabled = true
-    get('public-search-label').textContent = '公网检索未配置，本次部署无法使用 Tavily。'
+    get('public-search-label').textContent = liveWithoutBackend ? '启用后台后可使用已配置的公网检索。'
+      : '公网检索未配置，本次部署无法使用 Tavily。'
   }
   get('ops-nav').hidden = !status.canMonitor
 })()

@@ -65,7 +65,7 @@ export const profileSchema = z.strictObject({
 export function loadSophonConfig(env = process.env) {
   return {
     liveUrl: endpoint(env, 'SOPHON_LIVE_URL', ['wss:', 'ws:']),
-    realtimeUrl: endpoint(env, 'SOPHON_REALTIME_URL', ['wss:', 'ws:']),
+    realtimeUrl: endpoint(env, 'SOPHON_REALTIME_URL', ['wss:', 'ws:'], true),
     model: required(env, 'SOPHON_MODEL'),
     voice: text(env, 'SOPHON_VOICE'),
     liveKey: text(env, 'SOPHON_LIVE_API_KEY') || text(env, 'SOPHON_API_KEY'),
@@ -77,6 +77,12 @@ export function loadSophonConfig(env = process.env) {
 }
 
 export function loadAgentConfig(env = process.env) {
+  const baseUrl = endpoint(env, 'LLM_BASE_URL', ['https:', 'http:'], true)
+  const model = text(env, 'LLM_MODEL')
+  const key = text(env, 'LLM_API_KEY')
+  if (Boolean(baseUrl) !== Boolean(model) || (key && !baseUrl)) {
+    throw new Error('Configure LLM_BASE_URL and LLM_MODEL together; LLM_API_KEY is optional')
+  }
   const executionMode = text(env, 'AGENT_EXECUTION_MODE') || 'legacy'
   if (!['legacy', 'native'].includes(executionMode)) throw new Error('AGENT_EXECUTION_MODE must be legacy or native')
   const reasoningEffort = text(env, 'LLM_REASONING_EFFORT')
@@ -85,9 +91,7 @@ export function loadAgentConfig(env = process.env) {
   }
   const timeoutMs = integer(env, 'AGENT_TIMEOUT_MS', 30000, 1000, 120000)
   return {
-    baseUrl: endpoint(env, 'LLM_BASE_URL', ['https:', 'http:']),
-    model: required(env, 'LLM_MODEL'),
-    key: text(env, 'LLM_API_KEY'),
+    baseUrl, model, key, configured: Boolean(baseUrl),
     executionMode, reasoningEffort, timeoutMs,
     maxSteps: integer(env, 'AGENT_MAX_STEPS', 5, 1, 12),
     maxToolCalls: integer(env, 'AGENT_MAX_TOOL_CALLS', 6, 1, 24),
@@ -95,6 +99,10 @@ export function loadAgentConfig(env = process.env) {
     maxToolRetries: integer(env, 'AGENT_MAX_TOOL_RETRIES', 1, 0, 2),
     resultReserveMs: integer(env, 'AGENT_RESULT_RESERVE_MS', Math.min(2000, Math.floor(timeoutMs / 2)), 0, timeoutMs - 100),
   }
+}
+
+export function effectiveVoiceMode(config, savedMode) {
+  return config.voiceModes.includes(savedMode) ? savedMode : config.defaults.mode
 }
 
 export function loadToolConfig(env = process.env) {
@@ -136,6 +144,10 @@ export function loadConfig(env = process.env) {
     throw new Error('MONITOR_ADMIN_OWNERS must reference configured Gateway owners')
   }
   const tools = loadToolConfig(env)
+  const sophon = loadSophonConfig(env)
+  if (mode === 'realtime' && !sophon.realtimeUrl) {
+    throw new Error('SOPHON_REALTIME_URL is required when SOPHON_MODE is realtime')
+  }
   return {
     host: text(env, 'APP_HOST') || '127.0.0.1',
     port: loadAppPort(env),
@@ -143,7 +155,8 @@ export function loadConfig(env = process.env) {
     origins: text(env, 'APP_ALLOWED_ORIGINS').split(',').map(value => value.trim()).filter(Boolean),
     gatewaySecret: secret,
     accessKeys: access,
-    sophon: loadSophonConfig(env),
+    sophon,
+    voiceModes: mode === 'live' ? ['live'] : modes,
     live: {
       captionMergeMs: integer(env, 'SOPHON_LIVE_CAPTION_MERGE_MS', 800, 120, 1500),
       deliveryTtlMs: integer(env, 'SOPHON_LIVE_RESULT_TTL_MS', 30000, 1000, 120000),

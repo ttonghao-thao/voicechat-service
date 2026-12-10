@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import { ZodError } from 'zod'
-import { profileSchema } from './config.mjs'
+import { effectiveVoiceMode, profileSchema } from './config.mjs'
 import { configuredServices } from './tools/index.mjs'
 
 const asset = name => fileURLToPath(new URL(`./portal/${name}`, import.meta.url))
@@ -34,10 +34,11 @@ export function voicechatRoutes(config, monitor, backend) {
 
     app.get('/api/voicechat/status', wrap((req, res) => res.json({
       ready: true,
-      mode: monitor.profile(owner(req), config.defaults).mode,
+      mode: effectiveVoiceMode(config, monitor.profile(owner(req), config.defaults).mode),
+      availableModes: config.voiceModes,
       canMonitor: config.monitor.adminOwners.has(owner(req)),
       configured: {
-        live: true, realtime: true, llm: true,
+        live: Boolean(config.sophon.liveUrl), realtime: Boolean(config.sophon.realtimeUrl), llm: config.agent.configured,
         ...configuredServices(config.tools, owner(req)),
       },
     })))
@@ -47,7 +48,12 @@ export function voicechatRoutes(config, monitor, backend) {
     }))
     app.get('/api/voicechat/profile', wrap((req, res) => res.json(monitor.profile(owner(req), config.defaults))))
     app.put('/api/voicechat/profile', wrap((req, res) => {
-      const value = profileSchema.parse(req.body)
+      const saved = monitor.profile(owner(req), config.defaults)
+      const value = profileSchema.parse(req.body?.mode === undefined && req.body
+        ? { ...req.body, mode: saved.mode } : req.body)
+      if (!config.voiceModes.includes(value.mode) && value.mode !== saved.mode) {
+        return res.status(400).json({ error: '当前部署仅开放 Live 委派。' })
+      }
       monitor.saveProfile(owner(req), value)
       return res.json(value)
     }))

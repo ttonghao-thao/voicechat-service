@@ -11,7 +11,7 @@ import { audio, complete, eventually, externalFixture, fixtureConfig, ownerA, pl
 test('actual Chrome authenticates, starts browser voice, saves settings and displays owner operations', async t => {
   const upstream = await externalFixture(t)
   const config = fixtureConfig(t, upstream, {
-    TAVILY_API_KEY: 'tavily-fixture', SOPHON_MODEL: 'Sophon-Realtime-32B-Flash-4bit',
+    TAVILY_API_KEY: 'tavily-fixture', SOPHON_MODEL: 'fixture-sophon-live', SOPHON_REALTIME_URL: '',
   })
   const playbackCancellations = []
   const app = await createService(config, { logger: {
@@ -121,11 +121,12 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
   const publicSearch = page.getByRole('checkbox', { name: '允许向 Tavily 发送当前已核对的公开查询原文' })
   assert.equal(await publicSearch.isChecked(), true)
   await publicSearch.uncheck()
-  await page.getByLabel('语音模式').selectOption('realtime')
+  assert.equal(await page.getByLabel('语音模式').isDisabled(), true)
+  assert.deepEqual(await page.getByLabel('语音模式').locator('option').allTextContents(), ['Live · 后台委派'])
   await page.getByLabel('角色名称').fill('小兴')
   assert.equal(await page.getByLabel('开场白', { exact: true }).count(), 0)
   await page.getByRole('button', { name: '保存', exact: true }).click()
-  await page.getByText('下次会话 · Realtime', { exact: true }).waitFor()
+  await page.getByText('下次会话 · Live', { exact: true }).waitFor()
   assert.equal(upstream.connections.length, 1)
   await page.getByRole('button', { name: '对话', exact: true }).click()
   assert.equal(await originalLabel.innerText(), '闹闹')
@@ -157,20 +158,20 @@ test('actual Chrome authenticates, starts browser voice, saves settings and disp
     return id !== firstSessionId && id
   }, 'mute creates a different standby Gateway session')
   await turnOn.click()
-  const second = await eventually(() => upstream.connections[1], 'browser Realtime connection')
+  const second = await eventually(() => upstream.connections[1], 'browser Live connection')
   assert.equal(latestSessionId(), secondSessionId)
-  assert.equal(second.live, false)
-  const update = await eventually(() => second.wire.find(event => event.type === 'session.update'), 'browser profile')
+  assert.equal(second.live, true)
+  const update = await eventually(() => second.wire.find(event => event.type === 'session.start'), 'browser profile')
   assert.match(update.session.instructions, /小兴/)
-  assert.equal(update.session.tools.some(tool => tool.name === 'web_search'), false)
-  await eventually(() => second.wire.find(event => event.type === 'input_audio_buffer.append'), 'Realtime microphone frames')
+  assert.equal(update.session.tools, undefined)
+  assert.doesNotMatch(update.session.instructions, /最新新闻、会变化的公开事实/u)
+  await eventually(() => second.wire.find(event => event.type === 'session.input_audio.append'), 'Live microphone frames')
   await readyStatus.waitFor()
   const newReply = '你好，我是小兴。'
-  second.send({ type: 'response.created', response: { id: 'new-role-voice' } })
-  second.send({ type: 'response.output_audio.delta', response_id: 'new-role-voice', delta: audio(24000) })
-  second.send({ type: 'response.output_audio_transcript.done', response_id: 'new-role-voice', transcript: newReply })
-  second.send({ type: 'response.done', response: { id: 'new-role-voice', status: 'completed' } })
+  second.send({ type: 'session.output_audio.delta', delta: audio(16000) })
+  second.send({ type: 'session.output_transcript.delta', delta: newReply })
   const newLabel = voice.locator('article.assistant').filter({ hasText: newReply }).locator('label')
+  await newLabel.waitFor()
   assert.equal(await newLabel.innerText(), '小兴')
   await page.getByRole('button', { name: '运维', exact: true }).click()
   const row = page.getByRole('row').filter({ hasText: '委派' }).first()

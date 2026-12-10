@@ -32,6 +32,23 @@ function liveOutput(native, voiced = true) {
   native.send({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
 }
 
+test('Live rejects mismatched negotiated formats and marks idle boundaries as local media', () => {
+  const protocol = createLiveProtocol(16000)
+  const session = { id: 'fixture-live', audio: { format: { type: 'audio/pcm', rate: 16000 } }, delegation: { type: 'client' } }
+  const start = value => protocol.normalizeIncoming({ type: 'session.started', session: value })
+  assert.equal(start(session).__sophonLiveFormat.sampleRate, 16000)
+  for (const format of [{ type: 'audio/pcm', rate: 24000 }, { type: 'audio/opus', rate: 16000 }, undefined]) {
+    assert.equal(start({ ...session, audio: { format } }).error.code, 'SOPHON_LIVE_SESSION_MISMATCH')
+  }
+  assert.equal(protocol.normalizeIncoming({ type: 'response.done', response: { id: 'wire', status: 'completed' } }), null)
+  protocol.normalizeIncoming({ type: 'session.closed' })
+  assert.equal(protocol.normalizeIncoming(delegation('late-after-close', '查天气')), null)
+})
+
+test('Live requires a configured Live URL', t => {
+  assert.throws(() => fixtureConfig(t, { origin: '127.0.0.1' }, { SOPHON_LIVE_URL: '' }), /SOPHON_LIVE_URL is required/u)
+})
+
 test('Gateway reports authorized passive dependency health separately from adapter readiness', async t => {
   const { upstream, origin, request } = await create(t, { AGENT_EXECUTION_MODE: 'native' })
   const route = '/api/voicechat/health'
@@ -464,6 +481,22 @@ test('Live uses timed caption ranges for one logical input, rejects duplicates a
   assert.ok(!client.events.some(event => event.type === 'voice.message' && event.content.includes('旧内容')))
 })
 
+test('Live binds unfinished captions across 300, 600, 1200 and 2000 ms pauses', async t => {
+  const { upstream, origin } = await create(t)
+  for (const gap of [300, 600, 1200, 2000]) {
+    const client = await connectVoice(t, origin, ownerA, 'caption-pause-' + gap)
+    const native = upstream.connections.at(-1)
+    native.send({ type: 'session.input_transcript.delta', delta: '我想知道', start_ms: 100, end_ms: 500 })
+    const initial = await client.wait('voice.message', event => event.content === '我想知道')
+    native.send({ type: 'session.input_transcript.delta', delta: '为什么天空是蓝色的？',
+      start_ms: 500 + gap, end_ms: 1000 + gap })
+    const finished = await client.wait('voice.message', event => event.content === '我想知道为什么天空是蓝色的？')
+    assert.equal(finished.messageId, initial.messageId)
+    assert.ok(finished.revision > initial.revision)
+    client.ws.close()
+  }
+})
+
 test('Live keeps a second question in arrival order across restarted ASR ranges', async t => {
   let wall = Date.parse('2026-12-06T05:00:00Z')
   const { upstream, origin } = await create(t, undefined, undefined, { now: () => new Date(wall) })
@@ -761,9 +794,13 @@ test('Realtime uses native tool calls once, sends the matching result and contin
   assert.ok(row.resultAcknowledgedAt >= row.resultSentAt)
 })
 
-test('mode and persona change at the next connection, profiles persist, and ordinary speech remains observable', async t => {
+test('Live preserves an older mode preference and applies persona changes at the next connection', async t => {
   const { upstream, app, origin, request, config } = await create(t, { MONITOR_CONTENT_ENABLED: 'true' })
   const client = await connectVoice(t, origin, ownerA, 'settings')
+  app.monitor.saveProfile(ownerA.owner_id, { ...config.defaults, mode: 'realtime' })
+  const availability = await request('/api/voicechat/status').then(response => response.json())
+  assert.deepEqual(availability.availableModes, ['live'])
+  assert.equal(availability.mode, 'live')
   const profile = { ...config.defaults, mode: 'realtime', instructions: '简洁专业，称呼为 Listener。' }
   assert.equal((await request('/api/voicechat/profile', { method: 'PUT', body: profile })).status, 200)
   assert.equal((await authRequest(origin, ownerB)('/api/voicechat/profile').then(response => response.json())).mode, 'live')
@@ -781,12 +818,37 @@ test('mode and persona change at the next connection, profiles persist, and ordi
   client.send({ type: 'mute' })
   await eventually(() => first.wire.find(event => event.type === 'session.close'), 'closing first model session')
   client.send({ type: 'unmute' })
-  const second = await eventually(() => upstream.connections[1], 'new Realtime WebSocket')
-  const update = await eventually(() => second.wire.find(event => event.type === 'session.update'), 'Realtime settings')
-  assert.equal(second.live, false)
+  const second = await eventually(() => upstream.connections[1], 'next Live WebSocket')
+  const update = await eventually(() => second.wire.find(event => event.type === 'session.start'), 'Live settings')
+  assert.equal(second.live, true)
   assert.match(update.session.instructions, /Listener/)
   assert.equal(app.monitor.profile(ownerA.owner_id, config.defaults).mode, 'realtime')
   assert.ok(readFileSync(join(config.stateDir, 'voicechat.sqlite')))
+})
+
+test('Live-only service starts without an enhancement LLM and handles unexpected delegation without outbound work', async t => {
+  const { upstream, app, origin, request } = await create(t, {
+    SOPHON_REALTIME_URL: '', LLM_BASE_URL: '', LLM_MODEL: '', LLM_API_KEY: '',
+  })
+  const health = await request('/api/voicechat/health').then(response => response.json())
+  assert.equal(health.status, 'unconfigured')
+  assert.equal(health.configured, false)
+  const status = await request('/api/voicechat/status').then(response => response.json())
+  assert.equal(status.ready, true)
+  assert.equal(status.configured.realtime, false)
+  assert.equal(status.configured.llm, false)
+  const client = await connectVoice(t, origin, ownerA, 'live-without-llm')
+  const native = upstream.connections[0]
+  assert.match(native.wire[0].session.instructions, /当前会话未启用后台/u)
+  native.send(delegation('illegal/id', '查询天气'))
+  native.send(delegation('disabled-backend', '查询天气'))
+  const commentary = await eventually(() => native.wire.find(event => event.type === 'session.commentary.append'), 'disabled result')
+  assert.equal(commentary.delegation_id, 'disabled-backend')
+  assert.match(commentary.content, /未启用后台查询/u)
+  liveOutput(native)
+  assert.equal((await client.wait('audio.delta')).sampleRate, 16000)
+  assert.deepEqual(upstream.counts, { llm: 0, geo: 0, weather: 0 })
+  assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 0)
 })
 
 test('stored and cached profiles with a retired greeting still work without returning it', async t => {
@@ -801,8 +863,8 @@ test('stored and cached profiles with a retired greeting still work without retu
   assert.deepEqual(await request('/api/voicechat/profile').then(response => response.json()), current)
   await connectVoice(t, origin, ownerA, 'legacy-profile')
   const native = upstream.connections[0]
-  assert.equal(native.live, false)
-  assert.match(native.wire.find(event => event.type === 'session.update').session.instructions, /旧角色/)
+  assert.equal(native.live, true)
+  assert.match(native.wire.find(event => event.type === 'session.start').session.instructions, /旧角色/)
 
   const save = body => request('/api/voicechat/profile', { method: 'PUT', body })
   const updated = { ...current, name: '小兴' }
@@ -996,7 +1058,7 @@ test('Live stops failed web searches and new delegation IDs until the user speak
   assert.equal(requests[0].query, '比特币')
   const successful = app.monitor.list(ownerA.owner_id, {}).rows.find(turn => turn.delegationId === 'user-asked-again')
   assert.equal(successful.sources[0].publishedAt, publishedAt)
-  assert.equal(upstream.counts.llm, 3)
+  assert.equal(upstream.counts.llm, 2)
   const successfulEvents = () => app.monitor.detail(ownerA.owner_id, successful.id).events
   assert.equal(successfulEvents().find(event => event.type === 'sophon.delegation.received').hasAlignedCaption, true)
   await eventually(() => successfulEvents().find(event => event.type === 'sophon.result.acknowledged'), 'matched commentary receipt')
@@ -1123,9 +1185,41 @@ test('Live records failed delivery if commentary has no matching ACK or produces
       assert.doesNotMatch(notice.content, /TCP/u)
       assert.equal(native.wire.filter(event => event.delegation_id === 'missing-playback').length, 1)
       native.send({ type: 'session.commentary.appended', client_event_id: commentary.event_id })
+      await eventually(() => app.monitor.detail(ownerA.owner_id, row.id).events.some(event =>
+        event.type === (ack ? 'sophon.result.ack_duplicate' : 'sophon.result.ack_late')), 'ACK disposition')
       assert.equal(app.monitor.detail(ownerA.owner_id, row.id).deliveryState, 'delivery_failed')
     })
   }
+})
+
+test('Live short acknowledgements preserve running work while a confirmed new question fences the old result', async t => {
+  const { upstream, app, origin } = await create(t)
+  const client = await connectVoice(t, origin, ownerA, 'new-confirmed-topic')
+  const native = upstream.connections[0]
+  const gate = Promise.withResolvers()
+  upstream.setModel(() => gate.promise)
+  function input() {
+    for (const voiced of [true, true, false, false, false, false, false]) {
+      client.send({ type: 'audio.append', audio: audio(16000, voiced) })
+    }
+  }
+  input()
+  native.send(delegation('old-analysis', '请分析交换机的运行方式'))
+  await eventually(() => upstream.counts.llm === 1, 'original background work')
+  input()
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= 14, 'acknowledgement PCM')
+  native.send({ type: 'session.input_transcript.delta', delta: '嗯，对。', start_ms: 1600, end_ms: 2000 })
+  await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows.some(row =>
+    app.monitor.detail(ownerA.owner_id, row.id).events.some(event => event.type === 'voice.input.transcript')),
+  'short acknowledgement observed')
+  assert.equal(client.events.some(event => event.type === 'voice.message' && event.content === '嗯，对。'), false)
+  assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id })[0].status, 'running')
+  input()
+  await eventually(() => native.wire.filter(event => event.type === 'session.input_audio.append').length >= 21, 'new question PCM')
+  native.send({ type: 'session.input_transcript.delta', delta: '七加五等于多少？', start_ms: 3100, end_ms: 3600 })
+  await eventually(() => app.services.taskManager.list({ ownerId: ownerA.owner_id })[0].status === 'cancelled', 'old task fenced')
+  gate.resolve(answerKnowledge('迟到的旧结果'))
+  assert.equal(native.wire.some(event => event.delegation_id === 'old-analysis'), false)
 })
 
 test('Live pairs playback before ACK and resumes weather after the heard city clarification', async t => {

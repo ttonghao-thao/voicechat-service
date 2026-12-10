@@ -1,6 +1,6 @@
 # Sophon Voicechat Service
 
-基于固定版本的 qwen-audio-agent。默认使用 Sophon Live 的 Client Delegation。同进程的 Vercel AI SDK 处理知识分析、条件澄清和工具查询。默认配置保留结构化查询计划，隔离候选可选用原生 `ToolLoopAgent`，由 SDK 回传工具结果并限定执行步数。明确的当前时间委派直接读取服务端时钟。Realtime 由 Sophon 原生选择工具。两种模式共用时钟工具，并按部署配置与账号权限启用 QWeather、Tavily 和可选 CueKB。
+基于固定版本的 qwen-audio-agent，默认使用 Sophon Live Client Delegation。配置增强模型时，同进程的 Vercel AI SDK 处理知识分析、条件澄清和工具查询。明确的当前时间委派直接读取服务端时钟。QWeather、Tavily 和 CueKB 按配置和账号权限开放。增强模型可空配以运行自主语音。默认后台执行方式为结构化查询计划，原生 `ToolLoopAgent` 的生产切换需要真实增强模型验收。 [V2 Live 验证规范](docs/production-validation-plan.md)
 
 ## 云主机部署
 
@@ -29,7 +29,7 @@ docker compose down
 ```sh
 npm run bootstrap
 npm run build
-npm test
+node --disable-warning=ExperimentalWarning --test --test-skip-pattern='^(?:[Rr]ealtime |A/B evaluation)' test/*.test.mjs
 npm run test:browser
 npm start
 ```

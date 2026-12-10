@@ -213,6 +213,36 @@ test('native settings keep old deployments on legacy and enforce the deadline re
     /AGENT_RESULT_RESERVE_MS/u)
 })
 
+test('enhancement model configuration accepts an empty group and rejects incomplete settings', () => {
+  assert.equal(loadAgentConfig({}).configured, false)
+  assert.equal(loadAgentConfig({ LLM_BASE_URL: 'https://example.test/v1', LLM_MODEL: 'candidate' }).configured, true)
+  for (const env of [{ LLM_BASE_URL: 'https://example.test/v1' }, { LLM_MODEL: 'candidate' }, { LLM_API_KEY: 'unused-key' }]) {
+    assert.throws(() => loadAgentConfig(env), /LLM_BASE_URL and LLM_MODEL together/u)
+  }
+})
+
+test('legacy news replies with verified titles and source limits without a second enhancement request', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(body => {
+    assert.equal(routingRequest(body), true)
+    return planQueries('WEB_SEARCH', { tool: 'web_search', args: { query: '科技新闻' } })
+  })
+  const run = createSdkRunner(configFor(fixture), {
+    async execute() {
+      return { ok: true, status: 'ok', data: { topic: 'news' }, sources: [
+        { url: 'https://example.test/one', title: '首条报道', publishedAt: '2026-12-09' },
+        { url: 'https://second.test/two', title: '另一条报道', publishedAt: '2026-12-10' },
+      ] }
+    },
+  })
+  const originalTask = '查科技新闻，说出一条来源。'
+  const result = await run({ instruction: originalTask, context: { ...context, originalTask, enabledTools: ['web_search'] },
+    signal: new AbortController().signal })
+  assert.match(result.answer, /example\.test.*2026-12-09.*首条报道/u)
+  assert.doesNotMatch(result.answer, /另一条报道/u)
+  assert.equal(fixture.counts.llm, 1)
+})
+
 test('native completion keeps analysis, clarifies only the missing city and never calls an unnecessary tool', async t => {
   const fixture = await externalFixture(t)
   const run = nativeSetup(fixture)
