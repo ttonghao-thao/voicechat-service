@@ -53,7 +53,7 @@ function taskMetadata(task) {
   }
 }
 
-export async function createService(config, { fetchImpl, clock = systemClock, logger: customLogger } = {}) {
+export async function createService(config, { fetchImpl, publisherReader, clock = systemClock, logger: customLogger } = {}) {
   Object.assign(process.env, {
     QWAUDIO_CONFIG_DIR: config.stateDir,
     QWAUDIO_STATE_DIR: config.stateDir,
@@ -89,7 +89,7 @@ export async function createService(config, { fetchImpl, clock = systemClock, lo
   const executionContexts = new Map()
   const dependencies = dependencyObservations(config)
   const observeSophon = (mode, state) => dependencies.observe('sophon_' + mode, state)
-  const business = createBusinessTools(config.tools, { fetchImpl, clock, observeService: dependencies.observe })
+  const business = createBusinessTools(config.tools, { fetchImpl, publisherReader, clock, observeService: dependencies.observe })
   const backend = createAiBackend({
     run: config.agent.configured
       ? createSdkRunner(config.agent, business, { fetchImpl, observeLlm: state => dependencies.observe('llm', state) })

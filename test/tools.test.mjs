@@ -3,6 +3,9 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { loadToolConfig } from '../integration/config.mjs'
 import { createBusinessTools } from '../integration/tools/index.mjs'
+import { extractPublisherMetadata } from '../integration/tools/publisher.mjs'
+import { currentNewsArgs, currentPublicSearchArgs, resolvePublicQuery } from '../integration/tools/tavily.mjs'
+import { SafeUrlFetcher } from 'qwen-audio-agent/safe-url-fetcher'
 import { kbId } from './fixtures.mjs'
 
 const secondaryKb = '01234567-89ab-4def-8123-456789abcde0'
@@ -15,6 +18,109 @@ const serviceConfig = () => loadToolConfig({
 const context = () => ({
   ownerId: 'user_alpha', signal: new AbortController().signal, timeZone: 'Asia/Shanghai',
   locale: 'zh-CN', now: new Date('2026-11-28T13:00:00Z'),
+})
+
+function publisherDates(dates, key = url => Number(new URL(url).pathname.match(/\d+$/u)[0])) {
+  return async url => {
+    const value = dates()[key(url)]
+    const html = value ? `<head><meta name="PubDate" content="${value}"></head>` : '<head></head>'
+    return { url, ...extractPublisherMetadata(html, url) }
+  }
+}
+
+test('publisher dates come from article metadata and exclude modified and unrelated dates', () => {
+  const url = 'https://example.test/news'
+  const html = `<html><head><meta name="PubDate" content="2026-12-09 09:05">
+    <meta property="article:modified_time" content="2026-12-10T10:00:00+08:00">
+    <meta name="SiteName" content="新闻来源">
+    <script type="application/ld+json">{"@graph":[
+      {"@type":"NewsArticle","url":"/other","datePublished":"2026-12-10"},
+      {"@type":"NewsArticle","url":"/news","datePublished":"2026-12-09T09:05:00+08:00","headline":"原网页标题"}
+    ]}</script></head><body><p>活动在 2026 年 12 月 10 日举行。</p></body></html>`
+  assert.deepEqual(extractPublisherMetadata(html, url), {
+    dates: ['2026-12-09', '2026-12-09T01:05:00.000Z'], title: '原网页标题', publisher: '新闻来源',
+  })
+})
+
+test('publisher checks include a visibly labelled date without using the article event date', () => {
+  const url = 'https://example.test/news'
+  const html = `<head><meta property="article:published_time" content="2026-12-10T09:00:00+08:00"></head>
+    <body><nav>发布日期 2025-01-01</nav><article><h1>报道</h1>
+    <p>发布日期：<span>2026年12月09日</span></p><p>活动时间：2026年12月10日</p></article></body>`
+  assert.deepEqual(extractPublisherMetadata(html, url).dates, ['2026-12-10T01:00:00.000Z', '2026-12-09'])
+})
+
+test('Eastmoney article byline verifies its own visible publication date', () => {
+  const html = '<body><div id="topbox"><div class="infos"><div>2026年12月11日 08:06</div>'
+    + '<div>来源：财联社</div></div></div><article>事件发生于2026年12月10日</article></body>'
+  assert.deepEqual(extractPublisherMetadata(html, 'https://finance.eastmoney.com/a/202612113953027944.html').dates, ['2026-12-11'])
+  assert.deepEqual(extractPublisherMetadata(html, 'https://test.example/a/202612113953027944.html').dates, [])
+  assert.deepEqual(extractPublisherMetadata(html.replace('来源：', '活动：'), 'https://finance.eastmoney.com/a/123.html').dates, [])
+})
+
+test('newspaper edition indexes do not provide individual article publication dates', () => {
+  const html = '<head><meta name="publishdate" content="2026年12月11日"></head>'
+  assert.deepEqual(extractPublisherMetadata(html, 'https://zqb.cyol.com/pc/layout/202612/11/node_08.html'),
+    { dates: [], article: false })
+  assert.deepEqual(extractPublisherMetadata(html, 'https://zqb.cyol.com/pc/content/202612/11/content_123456.html').dates,
+    ['2026-12-11'])
+})
+
+test('Sohu article URL supplies the site name when the original page omits publisher metadata', () => {
+  const html = '<head><meta name="publishdate" content="2026-12-11"></head>'
+  assert.equal(extractPublisherMetadata(html, 'https://www.sohu.com/a/1113181553_122542964').publisher, '搜狐')
+  assert.equal(extractPublisherMetadata(html, 'https://www.sohu.com/news/').publisher, undefined)
+})
+
+test('publisher HTML reader limits article URLs to standard public HTTPS domains', async () => {
+  const reader = new SafeUrlFetcher()
+  for (const url of ['http://example.test/article', 'https://example.test:7443/article', 'https://127.0.0.1/article']) {
+    await assert.rejects(reader.fetch(url, { rawHtml: true }), { code: 'unsupported_article_url' })
+  }
+  await assert.rejects(reader.fetch('https://localhost/article', { rawHtml: true }), { code: 'private_network_forbidden' })
+})
+
+test('dated news with conflicting publisher dates or failed reads yields no headline', async () => {
+  const tools = createBusinessTools(serviceConfig(), {
+    async publisherReader(url) {
+      if (url.endsWith('/missing')) throw new Error('unavailable')
+      return { url, dates: ['2026-12-09', '2026-12-10'] }
+    },
+    fetchImpl: async () => Response.json({ results: ['conflict', 'missing'].map(path => ({
+      title: path, content: '受控摘要', url: `https://example.test/${path}`, published_date: '2026-12-10',
+    })) }),
+  })
+  const result = await tools.execute('web_search', { query: '科技新闻' }, { ...context(), publicSearch: true,
+    originalTask: '今天的科技新闻', now: new Date('2026-12-10T07:16:36Z') })
+  assert.equal(result.status, 'not_found')
+  assert.deepEqual(result.sources, [])
+  assert.match(result.data.message, /新闻原网页/u)
+})
+
+test('Live single-report verification stops unfinished reads only after accepting a publisher date', async () => {
+  const reads = []
+  const events = []
+  const tools = createBusinessTools(serviceConfig(), {
+    async publisherReader(url, { signal }) {
+      reads.push(url)
+      if (url.endsWith('/slow')) {
+        await delay(500, undefined, { signal })
+        assert.fail('the unrelated publisher should no longer be awaited')
+      }
+      return { url, dates: [url.endsWith('/old') ? '2026-12-08' : '2026-12-10'] }
+    },
+    fetchImpl: async () => Response.json({ results: ['old', 'slow', 'verified'].map(path => ({
+      title: path, url: `https://example.test/${path}`, content: '受控摘要',
+    })) }),
+  })
+  const result = await tools.execute('web_search', { query: '科技新闻' }, { ...context(),
+    originalTask: '今天的科技新闻', now: new Date('2026-12-10T07:16:36Z'),
+    publicSearch: true, preferFirstNewsSource: true, record: (type, payload) => events.push({ type, ...payload }),
+  })
+  assert.deepEqual(result.sources.map(source => source.title), ['verified'])
+  assert.equal(reads.length, 3)
+  assert.deepEqual(events.find(event => event.type === 'backend.tool.news_publication').counts,
+    { outside_window: 1, not_needed: 1, verified: 1 })
 })
 
 test('QWeather resolves the forecast date in the city timezone and preserves attribution and weather facts', async () => {
@@ -252,15 +358,19 @@ test('Tavily sends an independent public query and blocks private, ungrounded an
 
 test('today news uses a shared verbatim topic and excludes stale, undated and future sources in the session timezone', async () => {
   const requests = []
+  const publisherDatesForResults = ['2025-12-03', '2026-12-03T15:59:00Z', null, '2026-12-03T16:05:00Z',
+    '2026-12-04', '2026-12-04T16:03:00Z']
   let results = [
-    { title: '去年的新闻', published_date: '2025-12-03' },
-    { title: '前一日的新闻', published_date: '2026-12-03T15:59:00Z' },
-    { title: '日期不明' },
-    { title: '当天的新闻', published_date: '2026-12-03T16:05:00Z' },
-    { title: '只标注刊发日', published_date: '2026-12-04' },
-    { title: '未来的日期', published_date: '2026-12-04T16:03:00Z' },
+    { title: '去年的新闻', published_date: '2026-12-04' },
+    { title: '前一日的新闻', published_date: '2026-12-04' },
+    { title: '日期不明', published_date: '2026-12-04' },
+    { title: '当天的新闻', published_date: '2026-12-03T15:59:00Z' },
+    { title: '只标注刊发日' },
+    { title: '未来的日期', published_date: '2026-12-04' },
   ]
-  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+  const tools = createBusinessTools(serviceConfig(), {
+    publisherReader: publisherDates(() => publisherDatesForResults),
+    fetchImpl: async (_address, init) => {
     requests.push(JSON.parse(init.body))
     return Response.json({ results: results.map((row, i) => ({
       url: `https://example.com/item-${i}`, content: '受控来源摘要', ...row,
@@ -274,7 +384,7 @@ test('today news uses a shared verbatim topic and excludes stale, undated and fu
   assert.deepEqual(result.sources.map(source => source.title), ['当天的新闻', '只标注刊发日'])
   assert.equal(result.sources[1].publishedAt, '2026-12-04')
   assert.deepEqual(requests[0], {
-    query: '科技新闻', topic: 'news', search_depth: 'basic', max_results: 3,
+    query: '2026-12-04 科技新闻', topic: 'news', search_depth: 'basic', max_results: 8,
     start_date: '2026-12-03', end_date: '2026-12-05',
     include_published_date: true, filter_by_published_date: true, include_answer: false, include_raw_content: false,
   })
@@ -326,9 +436,71 @@ test('news paraphrases must agree on the complete subject before public search',
   assert.equal(requests.length, 1)
 })
 
+test('news topic-about-subject phrasing is verified as one shared subject', async () => {
+  const scoped = { ...context(), publicSearch: true,
+    originalTask: '帮我查一下今天热门的科技新闻，关于英伟达的', transcript: '热门科技新闻，关于英伟达的' }
+  const args = currentNewsArgs(scoped)
+  assert.deepEqual(args, { query: '英伟达新闻', topic: 'news' })
+  assert.deepEqual(resolvePublicQuery(args, scoped), {
+    query: '英伟达', text: '热门科技新闻,关于英伟达的', news: true, verification: 'normalized', fact: undefined,
+  })
+  for (const overrides of [
+    { transcript: '热门科技新闻，关于法国英伟达的' },
+    { transcript: '热门科技新闻，关于英伟达的，还有AMD的' },
+    { originalTask: '上周热门的科技新闻，关于英伟达的', transcript: '上周热门的科技新闻，关于英伟达的' },
+    { originalTask: '查询内部热门的科技新闻，关于英伟达的' },
+    { publicSearch: false },
+  ]) {
+    assert.equal(currentNewsArgs({ ...scoped, ...overrides }), null)
+  }
+
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), { publisherReader: async url => ({ url, dates: ['2026-12-10T01:00:00Z'] }), fetchImpl: async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    return Response.json({ results: [{ title: '英伟达报道', url: 'https://example.com/nvidia',
+      content: '来源摘要。', published_date: '2026-12-10T01:00:00Z' }] })
+  } })
+  const result = await tools.execute('web_search', args, { ...scoped, now: new Date('2026-12-10T03:00:00Z') })
+  assert.equal(result.status, 'ok')
+  assert.equal(requests[0].query, '英伟达')
+  assert.equal(requests[0].topic, 'news')
+})
+
+test('news request prefixes are removed before comparing the shared subject', () => {
+  const cases = [
+    ['查一下今天的科技新闻', '我想了解一下今天的科技新闻。', '科技新闻'],
+    ['查一下今天的科技新闻，包括AI、芯片、互联网等领域的最新动态', '我想了解一下今天的科技新闻。', '科技新闻'],
+    ['了解今天最热门的科技新闻', '帮我了解一下今天最热门的科技新闻', '最热门的科技新闻'],
+    ['查询一下英伟达的新闻', '英伟达的新闻', '英伟达新闻'],
+    ['帮我查下英伟达的新闻', '英伟达的新闻', '英伟达新闻'],
+  ]
+  for (const [originalTask, transcript, query] of cases) {
+    const scoped = { ...context(), publicSearch: true, originalTask, transcript }
+    const args = currentNewsArgs(scoped)
+    assert.deepEqual(args, { query, topic: 'news' }, `${originalTask} -> ${transcript}`)
+    const resolved = resolvePublicQuery(args, scoped)
+    assert.equal(resolved.news, true)
+    assert.ok(resolved.text.length > 0)
+  }
+  assert.equal(currentNewsArgs({ ...context(), publicSearch: true,
+    originalTask: '查一下今天的科技新闻', transcript: '我想了解一下今天的法国科技新闻。' }), null)
+  const personConflict = { ...context(), publicSearch: true,
+    originalTask: '最近三个自然日有周润发的新闻吗', transcript: '最近三个自然日有周杰伦的新闻吗？' }
+  assert.equal(currentNewsArgs(personConflict), null)
+  for (const query of ['周润发新闻', '周杰伦新闻']) {
+    assert.throws(() => resolvePublicQuery({ query, topic: 'news' }, personConflict), { code: 'PUBLIC_SEARCH_RESTRICTED' })
+  }
+  const withExamples = { ...context(), publicSearch: true,
+    originalTask: '查一下今天的科技新闻，包括AI、芯片、互联网等领域的最新动态', transcript: '我想了解一下今天的科技新闻。' }
+  assert.throws(() => resolvePublicQuery({ query: '芯片新闻', topic: 'news' }, withExamples), { code: 'PUBLIC_SEARCH_RESTRICTED' })
+  assert.equal(currentNewsArgs({ ...withExamples, originalTask: withExamples.originalTask.replace('芯片', '内部资料') }), null)
+})
+
 test('Tavily aligns spoken news questions and preserves the requested local calendar day', async () => {
   const requests = []
-  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_url, init) => {
+  const tools = createBusinessTools(serviceConfig(), {
+    publisherReader: publisherDates(() => ({ '/today': '2026-12-10T01:00:00Z', '/yesterday': '2026-12-09T11:00:00Z' }), url => new URL(url).pathname),
+    fetchImpl: async (_url, init) => {
     requests.push(JSON.parse(init.body))
     return Response.json({ results: [
       { title: '当天的报道', url: 'https://example.com/today', content: '来源摘要。', published_date: '2026-12-10T01:00:00Z' },
@@ -341,7 +513,7 @@ test('Tavily aligns spoken news questions and preserves the requested local cale
   const result = await tools.execute('web_search', args, scoped)
   assert.equal(result.status, 'ok')
   assert.deepEqual(result.sources.map(source => source.title), ['当天的报道'])
-  assert.equal(requests[0].query, '科技圈')
+  assert.equal(requests[0].query, '2026-12-10 科技新闻')
   assert.equal(requests[0].topic, 'news')
   assert.deepEqual(result.data.publicationRange, {
     kind: 'today', start: '2026-12-09T16:00:00.000Z', end: '2026-12-10T07:16:36.000Z', timezone: 'Asia/Shanghai',
@@ -360,12 +532,95 @@ test('Tavily aligns spoken news questions and preserves the requested local cale
     ...scoped, originalTask: '查询今天科技新闻',
   })
   assert.equal(paraphrased.status, 'ok')
-  assert.equal(requests[1].query, '科技圈')
+  assert.equal(requests[1].query, '2026-12-10 科技新闻')
   const unqualified = await tools.execute('web_search', { ...args, query: '科技新闻' }, {
     ...scoped, originalTask: '查询今天法国科技新闻', transcript: '今天德国科技新闻？',
   })
   assert.equal(unqualified.errorCode, 'PUBLIC_SEARCH_RESTRICTED')
   assert.equal(requests.length, 2)
+})
+
+test('trending technology news skips an unrelated market headline even when its date is valid', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), {
+    publisherReader: async url => ({ url, dates: ['2026-12-11'] }),
+    fetchImpl: async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      return Response.json({ results: [
+        { url: 'https://example.com/market', title: '日经指数早盘下跌', content: '东京股市低开。' },
+        { url: 'https://example.com/digest', title: '早闻 | 美股大跌；济南明确科技创新工作', content: '每日新闻。' },
+        { url: 'https://example.com/market2', title: '三大指数同步走低', content: '科技股和机器人概念下跌。' },
+        { url: 'https://example.com/robots', title: '机器人服务有了新进展', content: '企业在会上发布了产品。' },
+      ] })
+    },
+  })
+  const scoped = { ...context(), now: new Date('2026-12-11T04:00:00Z'), publicSearch: true,
+    originalTask: '查今天科技圈的热门新闻', transcript: '今天科技圈有什么热门新闻？' }
+  const result = await tools.execute('web_search', currentNewsArgs(scoped), scoped)
+  assert.deepEqual(result.sources.map(source => source.title), ['机器人服务有了新进展'])
+  assert.equal(requests[0].query, '2026-12-11 科技热门新闻')
+})
+
+test('Live news preserves the explicit spoken natural-day range when delegation paraphrases its dates', async () => {
+  const requests = []
+  const tools = createBusinessTools(serviceConfig(), {
+    publisherReader: async url => ({ url, dates: ['2026-12-09'] }),
+    fetchImpl: async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      return Response.json({ results: [{ url: 'https://example.com/report', title: '周杰伦公开报道', content: '公开报道。' }] })
+    },
+  })
+  const scoped = { ...context(), now: new Date('2026-12-11T05:00:00Z'), publicSearch: true,
+    originalTask: '查询今天周杰伦的新闻', transcript: '最近三个自然日有周杰伦的新闻吗？', delegationId: 'live-turn' }
+  const result = await tools.execute('web_search', currentNewsArgs(scoped), scoped)
+  assert.equal(result.status, 'ok')
+  assert.equal(result.data.publicationRange.kind, 'last_calendar_days')
+  assert.equal(result.data.publicationRange.start, '2026-12-08T16:00:00.000Z')
+  assert.equal(requests[0].query, '周杰伦 新闻')
+  const conflict = await tools.execute('web_search', currentNewsArgs(scoped), { ...scoped, delegationId: undefined })
+  assert.equal(conflict.errorCode, 'SEARCH_RANGE_INVALID')
+  assert.equal(requests.length, 1)
+})
+
+test('Live public search grounds stock, company, trending, person and event questions in the current turn', () => {
+  const cases = [
+    ['查询英伟达最新股价', '我想查一下英伟达公司现在的股票价格，或者最近交易日的收盘价。', '英伟达公司现在的股票价格', 'quote'],
+    ['查英伟达最近交易日收盘价', '我想查一下英伟达公司现在的股票价格或者最近交易日的收盘价。', '英伟达公司 最近交易日的收盘价', 'close'],
+    ['查最近三天英伟达新闻', '英伟达公司最近三个自然日有什么新闻？请说一条和它的来源。', '英伟达公司'],
+    ['英伟达公司最近三个自然日有什么新闻，请说一条和它的来源', '请说一条，和他的来源。', '英伟达公司'],
+    ['查询今天热门科技新闻', '今天科技圈有什么热门新闻？', '科技圈'],
+    ['查看今天的热门娱乐新闻', '今天娱乐圈有哪些热门新闻？', '娱乐圈'],
+    ['查询最近三天有没有周杰伦的消息', '最近三个自然日有周杰伦的新闻吗？', '周杰伦'],
+    ['查询最近三天周杰伦的新闻', '最近三个自然日有周杰伦的新闻吗？', '周杰伦'],
+    ['查最近三天强流重离子加速器验收新闻', '查最近三个自然日关于强流重离子加速器验收的新闻，请说一条来源。', '强流重离子加速器验收'],
+  ]
+  for (const [originalTask, transcript, query, fact] of cases) {
+    const context = { originalTask, transcript, publicSearch: true }
+    const args = currentPublicSearchArgs(context)
+    assert.ok(args, originalTask)
+    const resolved = resolvePublicQuery(args, context)
+    assert.equal(resolved.query, query)
+    assert.equal(resolved.fact, fact)
+    assert.equal(resolved.news, !fact)
+  }
+  const restricted = [
+    ['查询法国科技热点新闻', '今天科技圈有什么热门新闻？', '科技新闻'],
+    ['查询台湾娱乐圈热门新闻', '今天大陆娱乐圈有哪些热门新闻？', '娱乐新闻'],
+    ['查询英伟达分公司最新股价', '英伟达公司现在的股票价格', '英伟达最新股价'],
+    ['查询伯克希尔（BRK.A）最新股价', '伯克希尔（BRK.B）现在的股票价格', '伯克希尔最新股价'],
+    ['查询今天科技新闻，包括AI、芯片、互联网等领域的最新动态', '今天科技圈有什么热门新闻？', '芯片新闻'],
+    ['查询最近三天周杰伦的新闻', '最近三个自然日有周杰伦的新闻吗？', '林俊杰的新闻'],
+    ['查询英伟达公司新闻', '请说一条AMD的新闻和来源。', '英伟达公司新闻'],
+    ['查询最近三天强流重离子加速器新闻', '查最近三个自然日关于强流重离子加速器验收的新闻', '强流重离子加速器新闻'],
+  ]
+  for (const [originalTask, transcript, query] of restricted) {
+    const context = { originalTask, transcript, publicSearch: true }
+    assert.throws(() => resolvePublicQuery({ query }, context), { code: 'PUBLIC_SEARCH_RESTRICTED' })
+  }
+  const stock = { publicSearch: true, originalTask: '查英伟达（NVIDIA，NVDA）现在的股票价格，或者最近交易日的收盘价' }
+  assert.equal(resolvePublicQuery(currentPublicSearchArgs(stock), stock).fact, 'quote')
+  const withTranscript = { ...stock, transcript: '我想查一下英伟达公司现在的股票价格，或者最近交易日的收盘价。' }
+  assert.equal(resolvePublicQuery(currentPublicSearchArgs(withTranscript), withTranscript).query, '英伟达公司现在的股票价格')
 })
 
 test('Tavily normalizes a public stock or history request without adding subjects or treating a quote as verified', async () => {
@@ -465,7 +720,9 @@ test('latest news defaults to dated recent results and archive searches retain b
 
 test('Tavily retains the native publication window when the aligned transcript omits it', async () => {
   const requests = []
-  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+  const tools = createBusinessTools(serviceConfig(), {
+    publisherReader: publisherDates(() => ({ '/older': '2026-11-25', '/current': '2026-11-26' }), url => new URL(url).pathname),
+    fetchImpl: async (_address, init) => {
     requests.push(JSON.parse(init.body))
     return Response.json({ results: [
       { title: '窗口外', published_date: '2026-11-25', url: 'https://example.test/older', content: '受控证据' },
@@ -477,7 +734,7 @@ test('Tavily retains the native publication window when the aligned transcript o
   const result = await tools.execute('web_search', { query: '科技' }, scoped)
   assert.equal(result.data.topic, 'news')
   assert.deepEqual(result.sources.map(source => source.title), ['窗口内'])
-  assert.equal(requests[0].query, '科技')
+  assert.equal(requests[0].query, '科技 新闻')
   assert.equal(result.data.publicationRange.kind, 'last_calendar_days')
   const conflict = await tools.execute('web_search', { query: '科技' }, { ...scoped, transcript: '昨天发布的科技新闻。' })
   assert.equal(conflict.errorCode, 'SEARCH_RANGE_INVALID')
@@ -485,7 +742,8 @@ test('Tavily retains the native publication window when the aligned transcript o
 })
 
 test('Tavily distinguishes rolling hours and local calendar days and rejects imprecise boundary dates', async () => {
-  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async () => Response.json({ results: [
+  const dates = ['2026-03-29', '2026-03-29T12:01:00+01:00', '2026-03-28T16:00:00Z', '2026-03-29T12:00:00']
+  const tools = createBusinessTools(serviceConfig(), { publisherReader: publisherDates(() => dates), fetchImpl: async () => Response.json({ results: [
     { title: '日期不足', published_date: '2026-03-29' },
     { title: '小时范围内', published_date: '2026-03-29T12:01:00+01:00' },
     { title: '仅在自然日内', published_date: '2026-03-28T16:00:00Z' },
@@ -505,7 +763,8 @@ test('Tavily distinguishes rolling hours and local calendar days and rejects imp
 
 test('public news uses the full cross-day window, previous civil week and verifiable morning timestamps', async () => {
   const requests = []
-  const tools = createBusinessTools(serviceConfig(), { fetchImpl: async (_address, init) => {
+  const dates = ['2026-03-30T10:30:00Z', '2026-03-30T11:15:00Z', '2026-03-30', '2026-03-29T07:15:00Z', '2026-03-30T11:29:00Z']
+  const tools = createBusinessTools(serviceConfig(), { publisherReader: publisherDates(() => dates), fetchImpl: async (_address, init) => {
     requests.push(JSON.parse(init.body))
     return Response.json({ results: [
       { title: '当天有可核对时刻', published_date: '2026-03-30T10:30:00Z' },

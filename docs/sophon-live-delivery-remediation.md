@@ -1,5 +1,25 @@
 # Sophon Live 委派结果归属与播报完整性
 
+## 人物新闻的 ACK 后漏播与过渡语
+
+2026-12-11 用原周杰伦 WAV 和同一份凤凰网报道固定结果直连实际 Live 服务。原生委派后 6.002 秒发送结果，收到 ACK 后原始 PCM 播报了「前天」、凤凰网及完整事件。6.652 秒及 8.504 秒发送相同结果，仍各获一次匹配 ACK，原始 PCM 只有查询提示。旧隔离漏播轮次在委派后 6.470 秒回传，实际成功轮次在 5.105 秒回传。复现链路不经过 VoiceChat Gateway 或浏览器。
+
+固定公开 V2 Gateway 在 websocket 收到 commentary 时先回 ACK，再在 0.6 秒合并窗后提交。默认 7 秒的空进度仍可能先占用同一个 `call_id`。受控单次消费对照复现了「结果在 7 秒前到、合并后才写入，空进度已先消费」。补丁在接到非空终态时立即取消尚未触发的定时器，默认关闭空进度，并让仅含 thinking 的更新等待最终结果。向引擎提交时记录会话、委派、原调用和返回值。真实部署的内部 Adapter/Bridge 日志未开放，现有 ACK 只能证实入口收件。
+
+VoiceChat 仅对 Live 确定只播一条的新闻并行核对原网页，首个日期核验成功后取消其余未完成的读取。多条或未取得可核实报道时沿用完整取证过程。单条新闻确认器对引号样式归一，按同轮 ACK 后完整渲染的音频、标题、发布方和刊发日核对。真实漏播仍显示未确认。
+
+两版会话提示词下的真实音轨均显示新闻、天气和分析使用固定的「我查一下」。固定发布包的推理网关在原生工具调用时直接把 `TOOL_FILL_ZH` 交给现有语音合成。补丁让 Live 的原生模型工具在生成任务时同时提供简短过渡语，推理网关校验长度、问法和主题，必要时按任务使用简短兜底表达。过渡语在调用交付前从推理内部参数移除，重试按原任务去重。后台收到的任务和公开 Live 事件完全沿用原格式。 [固定公开推理网关](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/gateway.py#L538)
+
+原始证据保存在 `state/voice-evaluation/2026-12-11-live-progress/`。补丁使用固定公开源码、受控单次消费引擎和模拟 Thinker 流式回包验证。Sophon 独立主机仍需授权才能核对运行版本、实际 Adapter 和推理网关指纹并以原录音复测。 [固定公开 Live Gateway](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py) · [上游补丁](../patches/sophon-v2-live-result.patch)
+
+## 生产端点回传时机与重复内容
+
+2026-12-10 对实际 Sophon Live 地址重放两条生产门户 WAV，天气与科技新闻各执行一次立即回传和一次延迟 8.5 秒回传。每轮只发送一条固定结果，四条 ACK 在 30–33 ms 返回。即时天气播报了小雨和零下三度，即时新闻说出了固定结果的报道来源和核心事件。晚回包时，天气第二段字幕比回传早 382 ms，原始语音播成多云和 18–26 度。晚回包新闻的第二段等待字幕比回传早 41 ms，原始语音没有固定结果。天气和新闻输入及每条回包在对应的两次试验保持一致。 [本轮语音复验](acceptance.md#2026-12-10-生产-live-查询复验与修复)
+
+公开 4-bit 构建的 model 模式默认在第 7 秒提交空进度结果，早、晚提交使用同一个内部 `call_id`。在单次消费的引擎上，空进度可先完成该调用的等待，后续真实结果仍会收到 Live ACK。生产时序与这条路径相符，是否经过同一 Adapter 和结果等待槽仍以实际服务的同轮内部日志为准。 [固定 Live Gateway 源码](https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B-4bit/blob/fcb44b637ba4b5be839af89ba353efdbf3759879/live/sophon_live_v2/gateway.py#L280)
+
+[Sophon 补丁](../patches/sophon-v2-live-result.patch) 基于固定快照中两份源码。Live 入口 `live/sophon_live_v2/gateway.py` 的 SHA-256 为 `db4814398486ed1c0e2b3d83124da97846ccbad024d6b4869f2b87e1e6471a23`。推理入口 `gateway.py` 的 SHA-256 为 `c9477ab231f7ce745d1006bed637d2dc1627e922ebc8f50355ea2091a5031247`。应用补丁后，在使用单次终态回传的 Sophon Live model 模式实例上设 `SOPHON_LIVE_IDLE_UPDATE=0`，禁止空进度占用结果通道。未应用补丁的版本会把 `0` 当成立即触发。补丁同时按类型和内容去除合并窗内的重复块。使用相同源码函数和单次消费的受控引擎对照，关闭空进度后，延迟真实结果消费一次，重复回包在合并内容内保留一份。真实候选需沿用原人物新闻录音复测 6.65 秒和 8.5 秒的迟到条件，按同一 `call_id` 核对终态提交、消费和完整原始音轨。
+
 ## 北京实况回传时机对照
 
 2026-12-10 用户确认 iPhone 未播报 `task_1` 的实际天气结果。为排除 VoiceChat 转发及浏览器的影响，用此前已授权的 Sophon 验收端点直连 `W01` 录音。四轮委派文本均为“查北京今天天气”。使用同一段 PCM 和同一个固定回包，测试真值为北京多云、零下六摄氏度。

@@ -225,6 +225,57 @@ test('an unambiguous clock task stays grounded when a transcript repeats a conne
   assert.match(result.answer, /伦敦时间.*星期日/u)
 })
 
+test('legacy routes a single-topic news request about a subject without the enhanced model', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(() => complete('unexpected model output'))
+  const calls = []
+  const events = []
+  const source = { title: '英伟达发布新一代芯片', url: 'https://example.test/nvidia', publishedAt: '2026-12-10' }
+  const run = createSdkRunner(configFor(fixture), { async execute(name, args) {
+    calls.push({ name, args })
+    return { ok: true, status: 'ok', data: { topic: 'news', timezone: 'Asia/Shanghai' }, sources: [source] }
+  } })
+  const originalTask = '帮我查一下今天热门的科技新闻，关于英伟达的'
+  const result = await run({ instruction: `当前任务\n${originalTask}`, signal: new AbortController().signal, context: {
+    ...context, originalTask, transcript: '热门科技新闻，关于英伟达的', publicSearch: true,
+    delegationId: 'probe-news', enabledTools: ['web_search'], record: (...entry) => events.push(entry),
+  } })
+  assert.equal(fixture.counts.llm, 0)
+  assert.deepEqual(calls, [{ name: 'web_search', args: { query: '英伟达新闻', topic: 'news' } }])
+  assert.equal(result.processingRoute, 'tool_query')
+  assert.equal(result.llmCalls, 0)
+  assert.match(result.answer, /英伟达/u)
+  const [, decision] = events.find(([name]) => name === 'backend.decision')
+  assert.equal(decision.decisionSource, 'verified_current_input')
+})
+
+test('legacy routes the observed popular-news phrasing without the enhanced model', async t => {
+  const fixture = await externalFixture(t)
+  fixture.setModel(() => complete('unexpected model output'))
+  const calls = []
+  const events = []
+  const source = { title: '今日热门科技报道', url: 'https://example.test/today', publishedAt: '2026-12-10' }
+  const other = { title: '本轮其余可选报道', url: 'https://example.test/other', publishedAt: '2026-12-10' }
+  const run = createSdkRunner(configFor(fixture), { async execute(name, args) {
+    calls.push({ name, args })
+    return { ok: true, status: 'ok', data: { topic: 'news', timezone: 'Asia/Shanghai' }, sources: [source, other] }
+  } })
+  const originalTask = '了解今天最热门的科技新闻'
+  const result = await run({ instruction: `当前任务\n${originalTask}`, signal: new AbortController().signal, context: {
+    ...context, originalTask, transcript: '帮我了解一下今天最热门的科技新闻', publicSearch: true,
+    delegationId: 'probe-popular-news', enabledTools: ['web_search'], record: (...entry) => events.push(entry),
+  } })
+  assert.equal(fixture.counts.llm, 0)
+  assert.deepEqual(calls, [{ name: 'web_search', args: { query: '最热门的科技新闻', topic: 'news' } }])
+  assert.equal(result.processingRoute, 'tool_query')
+  assert.equal(result.llmCalls, 0)
+  assert.match(result.answer, /热门科技/u)
+  assert.doesNotMatch(result.answer, /本轮其余可选报道/u)
+  assert.equal(result.sources.length, 2)
+  const [, decision] = events.find(([name]) => name === 'backend.decision')
+  assert.equal(decision.decisionSource, 'verified_current_input')
+})
+
 test('an incomplete analysis request cannot turn into an unrelated clock result', async t => {
   const fixture = await externalFixture(t)
   fixture.setModel(() => planQueries('REASONING', { tool: 'get_current_datetime', args: {} }))
@@ -553,6 +604,24 @@ test('native news can read two headlines from one requested source', () => {
   const speech = newsHeadlines([{ tool: 'web_search', value: { data: { topic: 'news' }, sources } }], { text }, false)
   assert.match(speech, /第一条新闻.*同来源第二条新闻/u)
   assert.doesNotMatch(speech, /不同来源新闻|other\.example\.org/u)
+  const single = newsHeadlines([{ tool: 'web_search', value: { data: { topic: 'news' }, sources } }],
+    { text: '这家公司有什么新闻？请说一条，和他的来源。' }, false)
+  assert.match(single, /example\.com.*第一条新闻/u)
+  assert.doesNotMatch(single, /不同来源新闻|同来源第二条新闻/u)
+  const defaultSpeech = newsHeadlines([{ tool: 'web_search', value: { data: { topic: 'news' }, sources } }],
+    { text: '查最近三个自然日的新闻', defaultNewsCount: 2 }, false)
+  assert.doesNotMatch(defaultSpeech, /同来源第二条新闻/u)
+  const three = newsHeadlines([{ tool: 'web_search', value: { data: { topic: 'news' }, sources } }],
+    { text: '查最近三个自然日的三条新闻', defaultNewsCount: 2 }, false)
+  assert.match(three, /同来源第二条新闻/u)
+  const yesterday = newsHeadlines([{ tool: 'web_search', value: {
+    data: { topic: 'news', timezone: 'Asia/Shanghai', fetchedAt: '2026-12-08T16:30:00Z' }, sources,
+  } }], { text: '说一条报道' }, false)
+  assert.match(yesterday, /昨天（2026-12-08）.*刊发.*第一条新闻/u)
+  const twoDaysAgo = newsHeadlines([{ tool: 'web_search', value: {
+    data: { topic: 'news', timezone: 'Asia/Shanghai', fetchedAt: '2026-12-09T16:30:00Z' }, sources,
+  } }], { text: '说一条报道' }, false)
+  assert.match(twoDaysAgo, /^前天（2026-12-08）.*刊发.*第一条新闻/u)
 })
 
 test('native keeps the public tool out of a private request, including a sibling call sent ahead of CueKB', async t => {

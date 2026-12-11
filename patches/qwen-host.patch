@@ -2215,3 +2215,134 @@ diff --git a/web/src/task-view.js b/web/src/task-view.js
    if (task.phase === 'cancelled') return t('这项工作已停止')
    if (task.phase === 'queued') return task.objective
    if (task.phase === 'finalizing') return t('项目结果已返回，协调 Agent 正在整理')
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -60,6 +60,7 @@
+     "./llm-backend-adapter": "./server/src/backend/adapters/llm/backend-adapter.mjs",
+     "./realtime-provider": "./server/src/voice/realtime-provider-extension.mjs",
+     "./web-retrieval": "./server/src/frontend/retrieval/providers/web-retrieval.mjs",
++    "./safe-url-fetcher": "./server/src/frontend/retrieval/safe-url-fetcher.mjs",
+     "./knowledge-provider": "./server/src/knowledge/provider.mjs",
+     "./memory-provider": "./server/src/memory/provider.mjs",
+     "./voicemem-provider": "./server/src/memory/providers/voicemem/provider.mjs",
+diff --git a/server/src/frontend/retrieval/safe-url-fetcher.mjs b/server/src/frontend/retrieval/safe-url-fetcher.mjs
+--- a/server/src/frontend/retrieval/safe-url-fetcher.mjs
++++ b/server/src/frontend/retrieval/safe-url-fetcher.mjs
+@@ -30,6 +30,13 @@
+   ['2001:db8::', 32],
+ ]) blockedIpv6Addresses.addSubnet(network, prefix, 'ipv6')
+
++const publicIpv6Addresses = new BlockList()
++publicIpv6Addresses.addSubnet('2000::', 3, 'ipv6')
++const specialIpv6Addresses = new BlockList()
++for (const [network, prefix] of [['2001::', 23], ['2002::', 16], ['3fff::', 20]]) {
++  specialIpv6Addresses.addSubnet(network, prefix, 'ipv6')
++}
++
+ const SUPPORTED_CONTENT_TYPES = [
+   'text/html',
+   'text/plain',
+@@ -47,7 +54,7 @@
+   }
+ }
+
+-function publicUrl(value) {
++function publicUrl(value, rawHtml) {
+   let url
+   try {
+     url = new URL(String(value || '').trim())
+@@ -59,6 +66,9 @@
+   }
+   if (url.username || url.password) {
+     throw new UrlFetchError('url_credentials_forbidden', '网址不能包含登录凭据。')
++  }
++  if (rawHtml && (url.protocol !== 'https:' || url.port || isIP(url.hostname.replace(/^\[(.*)]$/, '$1')))) {
++    throw new UrlFetchError('unsupported_article_url', '原文核验只读取公网 HTTPS 域名。')
+   }
+   url.hash = ''
+   return url
+@@ -97,7 +107,7 @@
+   }
+ }
+
+-async function resolvePublicAddress(hostname, { allowPrivateNetwork = false } = {}) {
++async function resolvePublicAddress(hostname, { allowPrivateNetwork = false, globalOnly = false } = {}) {
+   const normalizedHostname = String(hostname).replace(/^\[(.*)]$/, '$1')
+   const literalFamily = isIP(normalizedHostname)
+   const addresses = literalFamily
+@@ -112,7 +122,11 @@
+   ) {
+     throw new UrlFetchError('private_network_forbidden', '不能访问本机或内网网址。')
+   }
+-  return addresses[0]
++  if (globalOnly && addresses.some(({ address, family }) => family === 6
++    && (!publicIpv6Addresses.check(address, 'ipv6') || specialIpv6Addresses.check(address, 'ipv6')))) {
++    throw new UrlFetchError('private_network_forbidden', '不能访问非公网网址。')
++  }
++  return globalOnly ? addresses.find(({ family }) => family === 4) || addresses[0] : addresses[0]
+ }
+
+ function requestOnce(url, address, {
+@@ -120,6 +134,7 @@
+   timeoutMs,
+   maxBytes,
+   userAgent,
++  rawHtml,
+ }) {
+   return new Promise((resolve, reject) => {
+     const transport = url.protocol === 'https:' ? https : http
+@@ -131,6 +146,7 @@
+         'user-agent': userAgent,
+       },
+       lookup: createPinnedLookup(address),
++      ...(rawHtml && { agent: false }),
+     }, response => {
+       const chunks = []
+       let size = 0
+@@ -228,17 +244,21 @@
+     this.userAgent = userAgent
+   }
+
+-  async fetch(input, { signal } = {}) {
+-    let url = publicUrl(input)
++  async fetch(input, { signal, rawHtml = false } = {}) {
++    let url = publicUrl(input, rawHtml)
+     for (let redirects = 0; redirects <= this.maxRedirects; redirects += 1) {
++      signal?.throwIfAborted()
+       const address = await resolvePublicAddress(url.hostname, {
+-        allowPrivateNetwork: this.allowPrivateNetwork,
++        allowPrivateNetwork: !rawHtml && this.allowPrivateNetwork,
++        globalOnly: rawHtml,
+       })
++      signal?.throwIfAborted()
+       const response = await requestOnce(url, address, {
+         signal,
+         timeoutMs: this.timeoutMs,
+         maxBytes: this.maxBytes,
+         userAgent: this.userAgent,
++        rawHtml,
+       })
+       if (
+         response.statusCode >= 300
+@@ -248,7 +268,7 @@
+         if (redirects === this.maxRedirects) {
+           throw new UrlFetchError('too_many_redirects', '网页重定向次数过多。')
+         }
+-        url = publicUrl(new URL(response.headers.location, url).toString())
++        url = publicUrl(new URL(response.headers.location, url).toString(), rawHtml)
+         continue
+       }
+       if (response.statusCode < 200 || response.statusCode >= 300) {
+@@ -268,7 +288,10 @@
+         )
+       }
+       const isHtml = ['text/html', 'application/xhtml+xml'].includes(contentType)
+-      const content = (isHtml ? htmlToText(response.body) : response.body.trim())
++      if (rawHtml && !isHtml) {
++        throw new UrlFetchError('unsupported_content_type', '来源网址没有返回 HTML 页面。')
++      }
++      const content = rawHtml ? response.body : (isHtml ? htmlToText(response.body) : response.body.trim())
+         .slice(0, this.maxChars)
+       return {
+         status: 'ok',

@@ -30,6 +30,8 @@ node voice-evaluation/report.mjs state/voice-evaluation/baseline
 
 `eval-smoke`、`eval-completeness`、`eval-duplex`、`eval-tools`、`eval-ui` 运行对应子集。 `node voice-evaluation/run.mjs <输出目录> <用例ID...>` 可精确选择用例。当前五次重复用例为短问候与三要点完整性。音频目录包含每次实际使用的输入，续跑和对比时可用 `VOICE_EVAL_INPUT_DIR` 直接读取已授权的固定录音。目录名为逻辑用例 ID，文件名为 `input-1.wav`、`input-2.wav` 等。需要独立 ASR 处理浏览器接收分轨时，给 `transcribe.mjs` 添加 `--received`。
 
+`VOICE_EVAL_REQUIRE_LIVE=1 VOICE_EVAL_SCENARIOS=voice-evaluation/live-search-coverage.json` 覆盖指定公司股价、公司新闻、科技热点、娱乐热点、人物和事件。复测使用首轮 WAV 和用例版本。验收核对是否实际出站、原网页日期和最终数字播放。无法验证报价或刊发时间时，检查对应的语音反馈。
+
 专项用例使用 `VOICE_EVAL_SCENARIOS=voice-evaluation/realtime-interaction.json`，包含 200/600/1200 ms 停顿、指定时区、滚动新闻窗口及播放打断。`TIME-30MIN` 在同一个连接中等待 30 分钟，使用专用 Sophon 容量。`INT-STOP` 在 Chrome 观察到非静音后点击「停止播报」，记录同一浏览器时间基准下的清理回执及 Web Audio 播放尾部边界。 `SOPHON_PROBE_TRACE_FILE` 可令 `probe:sophon` 输出一份已替换服务端 ID、只含 PCM 活性数据的线路记录，请使用可公开复现的合成语音输入。
 
 ### Live 直连固定结果

@@ -31,6 +31,7 @@ const baseURL = target.origin
 function redact(value) {
   return String(value).replaceAll(target.hash, '#[redacted]')
     .replaceAll(target.hash.slice(3), '[redacted]')
+    .replace(/\b(?:set-cookie|cookie):[^\r\n\x1b]*/giu, 'cookie: [redacted]')
     .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, '[redacted authorization]')
 }
 mkdirSync(output, { recursive: true, mode: 0o700 })
@@ -231,7 +232,7 @@ async function collectMonitor(page, sessionId) {
   const rows = []
   for (let index = 1; ; index++) {
     const params = new URLSearchParams({ sessionId, hours: '1', page: String(index) })
-    const response = await page.request.get('/api/voicechat/turns.jsonl?' + params, { timeout: 5000 })
+    const response = await page.request.get('/api/voicechat/turns.jsonl?' + params, { timeout: 12000 })
     if (!response.ok()) return { http: response.status(), rows }
     const [meta, ...batch] = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
     rows.push(...batch.filter(row => row.sessionId === sessionId))

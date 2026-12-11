@@ -1,0 +1,204 @@
+diff --git a/live/sophon_live_v2/gateway.py b/live/sophon_live_v2/gateway.py
+--- a/live/sophon_live_v2/gateway.py
++++ b/live/sophon_live_v2/gateway.py
+@@ -48,13 +48,22 @@
+ DELEGATE = {
+     "zh": {"type": "function", "name": "delegate",
+            "description": "把需要后端完成的事交给后端助手：查实时或外部信息（时间、日期、天气、新闻、搜索）、查用户的记忆和资料、控制设备或调用任何功能、"
+-                          "看图。调用前先用一句很短的口语告诉用户你去处理一下。闲聊、常识和你自己就知道的知识直接回答，不要调用。",
+-           "parameters": {"type": "object", "properties": {"task": {"type": "string", "description": "一句话写清楚用户要什么"}}, "required": ["task"]}},
++                          "看图。只在委派时生成一句贴合当前问题的过渡语，填入 spoken_transition。闲聊、常识直接回答。"
++                          "等待时保持安静，收到结果后直接、完整转达。",
++           "parameters": {"type": "object", "properties": {
++               "task": {"type": "string", "description": "一句话写清用户要什么，保留人名、公司名、事件名和时间范围的原话"},
++               "spoken_transition": {"type": "string", "description": "一句自然的中文口语，最多十五字，不复述问题。按任务选择说法，"
++                   "例如「我看看当地的天气」「我看看今天的新消息」「我翻一下相关资料」「让我想一想」「稍等一下」"}
++           }, "required": ["task"]}},
+     "en": {"type": "function", "name": "delegate",
+            "description": "Hand work that needs the backend to the backend assistant: live or external information (time, date, weather, news, search), "
+-                          "the user's memories and profile, controlling devices or calling any function, looking at images. Before calling, say one very short spoken phrase that you're on it. Answer chit-chat, general "
+-                          "knowledge and anything you already know yourself without calling it.",
+-           "parameters": {"type": "object", "properties": {"task": {"type": "string", "description": "What the user wants, in one sentence"}}, "required": ["task"]}},
++                          "the user's memories and profile, controlling devices or calling any function, looking at images. When calling, supply a short, "
++                          "contextual spoken_transition. Stay quiet while waiting and answer directly from the result. Answer chit-chat and general knowledge directly.",
++           "parameters": {"type": "object", "properties": {
++               "task": {"type": "string", "description": "What the user wants, preserving their exact names and time range"},
++               "spoken_transition": {"type": "string", "description": "One short spoken sentence tied to the task. Avoid repeating the request. "
++                   "For example, say you'll check the weather, look for news, check the references, or think it through."}
++           }, "required": ["task"]}},
+ }
+ SPOKEN_RULE = {"zh": "\n\n你的回复会被直接合成为语音说出来：用自然的口语，一般一两句；只写要说出口的话，不要写括号说明、表情或格式符号。",
+                "en": "\n\nYour reply is spoken aloud: use natural spoken language, usually one or two sentences; write only the words to be "
+@@ -76,7 +85,7 @@
+                 "en": "The backend is still working (progress, not the result). Say one very short phrase asking the user to hold on; don't repeat "
+                       "what you just said and don't invent a result:\n{c}"}
+ DELEG_MODE = os.environ.get("SOPHON_LIVE_DELEG_MODE", "model")   # model: every backend update goes to the model, which decides to speak or <wait>; rules: gateway heuristics
+-IDLE_UPDATE_S = float(os.environ.get("SOPHON_LIVE_IDLE_UPDATE", "7.0"))   # model mode: no backend news by then -> tell the model once, it may say a short "hold on"
++IDLE_UPDATE_S = float(os.environ.get("SOPHON_LIVE_IDLE_UPDATE", "0.0"))   # progress is opt-in; it can consume a single-use result slot
+ UPDATE_FMT = {
+     "zh": ("【后端更新｜委派开始后 {t:.0f} 秒｜距你上次开口 {gap} 】\n{body}\n你最近说过：「{last}」\n\n"
+            "怎么回应：\n- 如果上面有用户要的新结果（答案、查到的内容、已经办好、或者没查到）：用你自己的口语自然地告诉用户，只依据上面的内容，"
+@@ -260,9 +269,14 @@
+         elif t in ("session.commentary.append", "session.thinking.append"):
+             did = ev.get("delegation_id"); content = str(ev.get("content") or "")
+             kind = "commentary" if t == "session.commentary.append" else "thinking"
++            d = self.deleg.get(did) if did else None
+             if kind == "commentary":
++                if d is not None and content.strip() and d.get("idle_timer") is not None:
++                    # A terminal update is already here. Do not let the idle
++                    # timer win during the quiet window before the merge.
++                    d["idle_timer"].cancel()
++                    d["idle_timer"] = None
+                 await self.send({"type": "session.commentary.appended", "start_ms": self.timeline_ms, "end_ms": self.timeline_ms, "client_event_id": ev.get("event_id")})
+-            d = self.deleg.get(did) if did else None
+             if d is None:
+                 log.warning("%s with unknown delegation_id=%s is accepted but has no effect", t, did); return
+             d["chunks"].append((kind, content))
+@@ -291,10 +305,19 @@
+         d = self.deleg.get(did)
+         if d is None or not d["chunks"]:
+             return
++        if IDLE_UPDATE_S <= 0 and not any(kind == "commentary" and content.strip() for kind, content in d["chunks"]):
++            # Retain thinking as context for the final commentary. Posting
++            # thinking by itself would use the same engine call as the result.
++            return
+         chunks, d["chunks"] = d["chunks"], []
+         sent = d.setdefault("sent", set())
+-        chunks = [(k, c) for k, c in chunks if c.strip() and c.strip() not in sent]
+-        sent.update(c.strip() for _, c in chunks)
++        fresh = []
++        for kind, content in chunks:
++            key = (kind, content.strip())
++            if key[1] and key not in sent:
++                sent.add(key)
++                fresh.append((kind, content))
++        chunks = fresh
+         if not chunks:
+             return
+         await self._post_update(did, chunks)
+@@ -314,7 +337,8 @@
+         if RESULT_EXTRA.get(self.lang):
+             out += "\n\n" + RESULT_EXTRA[self.lang]
+         ok = await self.engine.tool_result(d["call_id"], out, speak=True)
+-        log.info("delegation %s -> update posted ok=%s (%d commentary chars, %d thinking chars)", did, ok, len(com), len(thk))
++        log.info("session %s delegation %s call_id=%s -> %s posted ok=%s (%d commentary chars, %d thinking chars)",
++                 self.id, did, d["call_id"], "result" if com else "progress", ok, len(com), len(thk))
+
+     async def _idle_update(self, did: str) -> None:
+         d = self.deleg.get(did)
+@@ -532,7 +556,7 @@
+         did = "item_" + uuid.uuid4().hex[:16]
+         what = (e.get("arguments") or {}).get("task")
+         self.deleg[did] = {"call_id": e["call_id"], "chunks": [], "timer": None, "task": what, "t0": time.monotonic()}
+-        if DELEG_MODE == "model":
++        if DELEG_MODE == "model" and IDLE_UPDATE_S > 0:
+             self.deleg[did]["idle_timer"] = asyncio.get_running_loop().call_later(IDLE_UPDATE_S, lambda: asyncio.ensure_future(self._idle_update(did)))
+         await self.send({"type": "session.delegation.created", "offset_ms": self.timeline_ms,
+                          "delegation": {"id": did, "type": "delegation", "target": "client", "task": what}})
+diff --git a/gateway.py b/gateway.py
+--- a/gateway.py
++++ b/gateway.py
+@@ -202,6 +202,50 @@
+          "For arguments with a fixed set of values, use exactly one of the values in the tool definition.")
+ TOOL_ROUNDS, TOOL_WAIT, TBUD = int(E("TOOL_ROUNDS", 6)), float(E("TOOL_WAIT", 30)), int(E("TOOL_BUDGET", 1200))
+ TFILL = {"en": E("TOOL_FILL_EN", "Let me check."), "zh": E("TOOL_FILL_ZH", "我查一下。")}   # the one line spoken while a tool runs ("" = silent)
++DELEGATE_TRANSITIONS = {
++    "zh": (
++        (r"分析|推演|评估|比较|推理|归纳", r"想|梳理|分析|理清|琢磨", "让我想一想。"),
++        (r"天气|气温|降雨|实况|几度|下雨", r"天气|气温|降雨|实况|预报", "我看看当地的天气。"),
++        (r"新闻|报道|消息|热搜|股价|行情|资讯", r"新闻|报道|消息|动态|股价|行情|资讯", "我看看有什么新消息。"),
++        (r"知识|资料|文档|手册|记录|知识库", r"资料|文档|记录|手册|翻|了解", "我翻一下相关资料。"),
++    ),
++    "en": (
++        (r"\banaly[sz]|\bcompar|\bevaluat|\breason", r"\banaly[sz]|\bcompar|\bthink|\bwork", "Let me think that through."),
++        (r"\bweather|\bforecast|\brain|\btemperature", r"\bweather|\bforecast|\brain|\btemperature", "I'll check the local weather."),
++        (r"\bnews|\bheadlines|\bstock|\bbreaking", r"\bnews|\bheadlines|\bstock|\b(latest|updates?)\b", "I'll look for the latest updates."),
++        (r"\breferences?|\brecords?|\bmanual|\bdocuments?|\bknowledge", r"\breferences?|\brecords?|\bmanual|\bdocuments?|\blook", "I'll check the references."),
++    ),
++}
++
++def delegation_transition(task, proposed, lang):
++    task = str(task or "").casefold()
++    proposed = proposed.strip() if isinstance(proposed, str) else ""
++    fallback = "稍等一下。" if lang == "zh" else "One moment."
++    topic_check = ""
++    for task_check, transition_check, phrase in DELEGATE_TRANSITIONS[lang]:
++        if re.search(task_check, task):
++            fallback, topic_check = phrase, transition_check
++            break
++    sentence = proposed.rstrip("。！.!")
++    text_pattern = r"[\u3400-\u9fff，]{1,15}" if lang == "zh" else r"[A-Za-z'’]+(?:[ -][A-Za-z'’]+){0,9}"
++    lead = (r"^(?:好，)?(?:我(?:先|来|去|帮你|给你)?(?:看|查|核|找|翻|想|梳理|了解|确认|分析|理)|让我|稍等|等我)"
++            if lang == "zh" else r"^(?:i['’]ll |let me |give me |one moment\b|just a moment\b)")
++    task_words = re.sub(r"[\W_]+", "", task)
++    transition_words = re.sub(r"[\W_]+", "", sentence.casefold())
++    if (not re.fullmatch(text_pattern, sentence) or not re.search(lead, sentence.casefold())
++            or (task_words and task_words in transition_words)
++            or (topic_check and not re.search(topic_check, sentence.casefold()))):
++        return fallback
++    return sentence.rstrip("，") + ("。" if lang == "zh" else ".")
++
++def tool_call_payload(st, cl):
++    args = dict(cl["arguments"])
++    transition = None
++    if st.get("contextual_delegate") and cl["name"] == "delegate":
++        proposed = args.pop("spoken_transition", None)
++        transition = delegation_transition(args.get("task"), proposed, st["lang"])
++    return args, transition
++
+ TC_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.S); FN_RE = re.compile(r"<function=([^>\s]+)>(.*?)</function>", re.S); PA_RE = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.S)
+ def parse_calls(txt):
+     out = []
+@@ -274,7 +318,8 @@
+     for i_, m in enumerate(carry):   # calls already made for this user turn (merged reply, or chat history): never made twice
+         if m.get("role") == "assistant":
+             for cl in parse_calls(m.get("content") or ""):
+-                out_ = next((x.get("content") for x in carry[i_ + 1:] if x.get("role") == "tool"), None); dc[(cl["name"], json.dumps(cl["arguments"], sort_keys=True))] = out_
++                args, _ = tool_call_payload(st, cl)
++                out_ = next((x.get("content") for x in carry[i_ + 1:] if x.get("role") == "tool"), None); dc[(cl["name"], json.dumps(args, sort_keys=True))] = out_
+                 st["base"] += "[called %s(%s) -> %s]\n" % (cl["name"], json.dumps(cl["arguments"], ensure_ascii=False), str(out_)[:600])
+     msgs = [{"role": "system", "content": sp}] + hist_msgs(hist) + [{"role": "user", "content": UC(a64)}] + carry; st["tool_msgs"] = list(carry)
+     try:
+@@ -305,12 +350,14 @@
+             if st.get("return_calls"): st["calls_out"] = calls; st["reas_out"] = reas; break
+             tmsgs = [{"role": "assistant", "reasoning": reas, "content": cont}]
+             for cl in calls:
+-                key = (cl["name"], json.dumps(cl["arguments"], sort_keys=True))
++                args, transition = tool_call_payload(st, cl)
++                cl = dict(cl, arguments=args)
++                key = (cl["name"], json.dumps(args, sort_keys=True))
+                 if dc.get(key) is not None: out = dc[key]   # the same call was already made for this turn: reuse its result
+                 else:
+                     if st.get("released") is not None: await st["released"].wait()   # never act on a turn that has not been taken
+                     cid = "call_" + uuid.uuid4().hex[:12]; fut = asyncio.get_running_loop().create_future(); st["pending"][cid] = fut
+-                    st["calls"].append(dict(call_id=cid, **cl)); await st["on_call"](cid, cl)
++                    st["calls"].append(dict(call_id=cid, **cl)); await st["on_call"](cid, cl, transition)
+                     try: out = await asyncio.wait_for(fut, TOOL_WAIT)
+                     except asyncio.TimeoutError: out = "error: the tool did not answer in time"
+                     finally: st["pending"].pop(cid, None)
+@@ -446,6 +493,12 @@
+         s = self.s; a64 = r["a64"]; hist = list(self.hist); sysp = self.sysp or (SYS_ZH if self.lang == "zh" and SYS_ZH else SYS_EN)
+         _TS[0] += 1; st = dict(text="", ntok=0, closed=False, done=False, cut=False, sid="t%d" % _TS[0], emit=((lambda e: self.send(**e)) if (getattr(self, "tev", False) or os.environ.get("THOUGHT_EVENTS") == "1") else None),
+                                 tools=self.tools or None, sysp=self.sysp, pending=self.pending, calls=[], tool_msgs=[], base="", carry=self.carry, released=r["ev"]); tk = None; said = ""; info = dict(ev="reply"); tts = None; rid = None; sent = 0.0
++        st["lang"] = self.lang
++        st["contextual_delegate"] = any(
++            tool["function"].get("name") == "delegate"
++            and "spoken_transition" in ((tool["function"].get("parameters") or {}).get("properties") or {})
++            for tool in self.tools
++        )
+         try:
+             lvl = 1
+             if getattr(self, "pre_st", None): st.update(self.pre_st); st["tools"] = None; self.pre_st = None; tk = None; lvl = 1; info.update(pre=1)
+@@ -536,9 +589,10 @@
+             if st.get("tools"):
+                 # tool mode: nothing is spoken before the thinker has decided (a reply written before the decision invents the result).
+                 # A call: this response says one short line, carries the call and ends; the answer is written from the result as a new response.
+-                async def on_call(cid, cl):
++                async def on_call(cid, cl, transition):
+                     nonlocal started, tts, rid, said
+-                    args = json.dumps(cl["arguments"], ensure_ascii=False); r["tw"] = True; fl = "" if info.get("split") else TFILL.get(self.lang, TFILL["en"])
++                    args = json.dumps(cl["arguments"], ensure_ascii=False); r["tw"] = True
++                    fl = "" if info.get("split") else transition or TFILL.get(self.lang, TFILL["en"])
+                     if fl:
+                         await start(); said += fl + " "; await self.send(type="response.output_text.delta", response_id=rid, delta=fl); await u_set(fl, True); await seg_close()
+                     else:

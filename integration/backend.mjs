@@ -5,13 +5,13 @@ import { z } from 'zod'
 import { BackendEventType, backendEvent, defineBackendAdapter } from 'qwen-audio-agent/backend-adapter-sdk'
 import { toolDefinitions, toolFailure, toolNames } from './tools/index.mjs'
 import { currentDateTimeOnly, timeContext } from './time.mjs'
-import { businessStatus, canonicalFacts, canonicalWeather, isNewsOutcome, newsDetailLimit, newsHeadlines, outcomeMessage,
+import { businessStatus, canonicalFacts, canonicalWeather, isNewsOutcome, newsDetailLimit, newsHeadlines, newsReportLimits, newsReports, outcomeMessage,
   resultSources, runError, sourceSummary } from './agent/result.mjs'
 import { createNativeRunner } from './agent/runner.mjs'
 import { executionBudget } from './agent/budget.mjs'
 import { requestProfile } from './agent/policy.mjs'
 import { currentWeatherArgs } from './tools/weather.mjs'
-import { currentNewsArgs } from './tools/tavily.mjs'
+import { currentPublicSearchArgs } from './tools/tavily.mjs'
 
 const intentTool = {
   DATETIME: 'get_current_datetime', WEATHER: 'get_weather',
@@ -68,6 +68,8 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     const time = timeContext(context)
     context.record?.('backend.time.context', time)
     const enabled = context.enabledTools || []
+    const newsRequest = { text: context.transcript || instruction, nativeTask: context.originalTask,
+      defaultNewsCount: context.delegationId ? 1 : undefined }
     let llmCalls = 0
     const compatible = {
       name: 'private-llm',
@@ -109,6 +111,8 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
       activity({ id, kind: 'tool', label: name, status: 'running' })
       const result = await business.execute(name, args, {
         ...context, signal: toolSignal, privateKnowledge: privateKnowledge || context.isPrivate?.(),
+        preferFirstNewsSource: Boolean(context.delegationId && name === 'web_search' && args.topic === 'news'
+          && newsReportLimits(newsRequest).limit === 1),
         record: (event, details) => context.record?.(event, { ...details, callId: id }),
       })
       const status = toolSignal.aborted ? 'cancelled' : result.ok ? result.status : 'error'
@@ -149,7 +153,7 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
       if (profile.required.size === 1) {
         const [name] = profile.required
         const args = name === 'get_weather' ? currentWeatherArgs(context)
-          : name === 'web_search' ? currentNewsArgs(context) : null
+          : name === 'web_search' ? currentPublicSearchArgs(context) : null
         if (args) {
           decision = { route: 'tool_query', intent: profile.intent, calls: [{ tool: name, args }] }
           decisionSource = 'verified_current_input'
@@ -265,12 +269,15 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
       && (value.data.temperature || value.data.high || value.data.forecasts?.length))) {
       answer = canonicalWeather(verified, english)
     } else if (verified.every(isNewsOutcome)) {
-      const request = { text: context.transcript || instruction, nativeTask: context.originalTask }
-      const headlines = newsHeadlines(verified, request, english)
-      const limitation = headlines ? newsDetailLimit(request, english) : '本轮未取得可核对刊发日期的新闻标题。'
+      const reports = newsReports(verified, newsRequest, english)
+      const headlines = reports.map(report => report.speech).join(' ')
+      const limitation = headlines ? newsDetailLimit(newsRequest, english) : '本轮未取得可核对刊发日期的新闻标题。'
       if (limitation) messages.push(limitation)
-      return result(messages.length ? 'partial' : 'success', [headlines, ...messages].filter(Boolean).join(' '),
-        verified.map(({ value }) => value))
+      const [report] = reports
+      return { ...result(messages.length ? 'partial' : 'success', [headlines, ...messages].filter(Boolean).join(' '),
+        verified.map(({ value }) => value)),
+        ...(context.delegationId && !english && !messages.length && reports.length === 1 && report.spokenDay && report.publisher
+          && { currentNews: { title: report.title, publisher: report.publisher, spokenDay: report.spokenDay } }) }
     } else {
       if (llmCalls >= config.maxSteps) throw runError('AGENT_INCOMPLETE', '查询结果已返回，但本轮未完成整理。')
       const evidence = verified.map(({ tool, value }) => ({ tool, data: value.data, sources: value.sources }))
@@ -295,7 +302,10 @@ function createLegacyRunner(config, business, { fetchImpl = globalThis.fetch, ob
     }
     if (messages.length) answer = `已查到部分信息。${answer} ${messages.join(' ')}`
     const confirmedWeather = verified.filter(({ tool, value }) => tool === 'get_weather' && value.sources.length)
+    const currentWeather = !messages.length && decision.intent === 'WEATHER' && verified.length === 1
+      && confirmedWeather[0]?.value.data.observedAt ? confirmedWeather[0].value.data : null
     return { ...result(messages.length ? 'partial' : 'success', answer, verified.map(({ value }) => value)),
+      ...(currentWeather && { currentWeather }),
       ...(confirmedWeather.length === 1 && { confirmedWeather: { city: confirmedWeather[0].args.city } }) }
   }
 }

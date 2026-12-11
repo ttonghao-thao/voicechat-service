@@ -1,4 +1,4 @@
-import { spokenCount, spokenCountPattern } from '../time.mjs'
+import { addDays, calendarDate, spokenCount, spokenCountPattern } from '../time.mjs'
 
 export function runError(code, message, status = 'error') {
   return Object.assign(new Error(message), { code, publicMessage: true, businessStatus: status })
@@ -30,6 +30,7 @@ export function resultSources(outcomes) {
     ...(source.title ? { title: source.title } : {}),
     ...(source.url ? { url: source.url } : {}),
     ...(source.publishedAt ? { publishedAt: source.publishedAt } : {}),
+    ...(source.publisher ? { publisher: source.publisher } : {}),
     ...(source.document_id ? { documentId: source.document_id, chunkId: source.chunk_id } : {}),
   }))
 }
@@ -100,6 +101,7 @@ export function sourceSummary(outcomes, english) {
 export const isNewsOutcome = ({ tool, value }) => tool === 'web_search' && value.data?.topic === 'news'
 
 const newsCount = new RegExp(`(${spokenCountPattern})\\s*(?:条|篇|则)\\s*(?:科技|财经|体育|国际|国内)?(?:新闻|报道|要闻|头条)`, 'u')
+const countWithAttribution = new RegExp(`(?:说出?|讲|播报|告诉我|给我|列出)(${spokenCountPattern})\\s*(?:条|篇|则)[，,]?\\s*(?:和|及|以及)(?:它|他|其)的?来源`, 'u')
 const sourceCount = new RegExp(`(${spokenCountPattern})\\s*(?:条|个|家)\\s*(?:可靠|公开)?来源`, 'u')
 const englishNewsCount = /\b(\d+|one|two|three)\s+(?:news (?:items?|stories)|headlines?|reports?)\b/iu
 const englishSourceCount = /\b(\d+|one|two|three)\s+sources?\b/iu
@@ -117,19 +119,28 @@ function newsCountValue(match) {
   return requested > 0 ? requested : undefined
 }
 
-export function newsHeadlines(outcomes, request, english) {
+export function newsReportLimits(request) {
   // Sophon can insert a full stop between characters of a single phrase.
   const inputs = [request.text, request.nativeTask].filter(Boolean).map(text => text.normalize('NFKC').replaceAll('。', ''))
-  const requestedLimit = (chinese, english) => Math.min(Infinity,
-    ...inputs.map(text => newsCountValue(text.match(chinese) || text.match(english)) ?? Infinity))
+  const requestedLimit = (...patterns) => Math.min(Infinity,
+    ...inputs.flatMap(text => patterns.map(pattern => newsCountValue(text.match(pattern)) ?? Infinity)))
   const sourcesLimit = requestedLimit(sourceCount, englishSourceCount)
-  const newsLimit = requestedLimit(newsCount, englishNewsCount)
-  const limit = Number.isFinite(newsLimit) ? newsLimit : sourcesLimit
+  const newsLimit = requestedLimit(newsCount, englishNewsCount, countWithAttribution)
+  const limit = Number.isFinite(newsLimit) ? newsLimit
+    : Number.isFinite(sourcesLimit) ? sourcesLimit : request.defaultNewsCount ?? Infinity
+  return { limit, sourcesLimit }
+}
+
+export function newsReports(outcomes, request, english) {
+  const { limit, sourcesLimit } = newsReportLimits(request)
   const seenTitles = new Set()
   const seenHosts = new Set()
   const reports = []
   for (const { value } of outcomes.filter(isNewsOutcome)) {
-    for (const { url, title, publishedAt } of value.sources) {
+    const { fetchedAt, timezone, publicationRange } = value.data
+    const fetchedMs = Date.parse(fetchedAt)
+    const checkedOn = Number.isFinite(fetchedMs) ? calendarDate(fetchedMs, timezone) : null
+    for (const { url, title, publishedAt, publisher } of value.sources) {
       if (reports.length >= limit) break
       const host = typeof url === 'string' && URL.parse(url)?.hostname
       if (!host || !title || !publishedAt || seenTitles.has(title)
@@ -137,10 +148,21 @@ export function newsHeadlines(outcomes, request, english) {
       seenTitles.add(title)
       seenHosts.add(host)
       const date = publishedAt.length === 10 ? publishedAt : new Intl.DateTimeFormat('sv-SE', {
-        timeZone: value.data.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
       }).format(new Date(publishedAt))
-      reports.push(english ? `${host} published “${title}” on ${date}.` : `${host} 在 ${date} 刊发的报道，标题是《${title}》。`)
+      const source = publisher || host
+      const relative = checkedOn && (date === addDays(checkedOn, -1) ? '昨天'
+        : date === addDays(checkedOn, -2) ? '前天' : null)
+      const today = checkedOn ? date === checkedOn : publicationRange?.kind === 'today'
+      const speech = english ? `${source} published “${title}” on ${date}.`
+        : today ? `${source}今天发布的报道，标题是《${title}》。`
+          : relative ? `${relative}（${date}），${source}刊发的报道标题是《${title}》。`
+          : `${source}在${date}刊发的报道，标题是《${title}》。`
+      reports.push({ title, publisher, spokenDay: today ? '今天' : relative, speech })
     }
   }
-  return reports.join(' ')
+  return reports
 }
+
+export const newsHeadlines = (outcomes, request, english) =>
+  newsReports(outcomes, request, english).map(report => report.speech).join(' ')

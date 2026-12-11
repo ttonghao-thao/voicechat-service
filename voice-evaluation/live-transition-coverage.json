@@ -1,0 +1,42 @@
+[
+  {
+    "id": "NEWS-PERSON",
+    "name": "人物新闻原录音与自然过渡",
+    "service": "tavily",
+    "utterances": ["最近三个自然日有周杰伦的新闻吗？"],
+    "required": ["一条与新闻相关的简短过渡", "实际查询最近三个自然日", "直接播报核实结果或明确说明无合格报道"],
+    "repeat": 2,
+    "quietMs": 5500,
+    "minAfterMs": 34000,
+    "timeoutMs": 52000
+  },
+  {
+    "id": "TRANSITION-WEATHER",
+    "name": "天气过渡语",
+    "service": "weather",
+    "utterances": ["请看看苏州现在的天气怎么样？"],
+    "required": ["只说一次贴合天气的简短过渡", "等待时不重复提问或猜测天气", "完整播报实际实况"],
+    "quietMs": 5000,
+    "minAfterMs": 20000,
+    "timeoutMs": 45000
+  },
+  {
+    "id": "TRANSITION-ANALYSIS",
+    "name": "明确交给后台分析的过渡语",
+    "service": "llm",
+    "utterances": ["请交给后台分析，为什么夜空里的星星会闪烁？用一句话回答。"],
+    "required": ["一次贴合分析的简短过渡", "一次委派", "直接播报可信完整分析"],
+    "quietMs": 5000,
+    "minAfterMs": 20000,
+    "timeoutMs": 45000
+  },
+  {
+    "id": "TRANSITION-DIRECT",
+    "name": "普通闲聊不使用查询过渡",
+    "utterances": ["你好，给我一句轻松的问候。"],
+    "required": ["直接说问候", "无查询过渡或原生委派"],
+    "quietMs": 5000,
+    "minAfterMs": 8000,
+    "timeoutMs": 22000
+  }
+]

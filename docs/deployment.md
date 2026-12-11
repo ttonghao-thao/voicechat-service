@@ -429,6 +429,7 @@ Compose 为 Gateway、HTTPS、ACME 和 Certbot 的标准流配置 `json-file` �
 | `SOPHON_LIVE_PCM_RATE` | `16000` | Live 双向单声道 PCM16 采样率，按服务端选 `16000` 或 `24000` Hz，须与握手回执一致。 |
 | `SOPHON_LIVE_CAPTION_MERGE_MS` | `800` | 常规字幕合并间隔，接受 `120`–`1500` 整数毫秒。尚未完整且无独立轮次证据的句段可继续合并。重启 Gateway 生效。 |
 | `SOPHON_LIVE_RESULT_TTL_MS` | `30000` | 待交付结果有效期和发送后观测的绝对上限，接受 `1000`–`120000` 整数毫秒。重启 Gateway 生效。 |
+| `SOPHON_LIVE_RESULT_HANDOFF_MS` | `4500` | 普通 Live 查询已得到结果且同轮提示仍在播放时，超过该阈值即可回传。从原生委派起算，接受 `1000`–`6000` 整数毫秒。用户正在说话、停播或其他轮次待响应时仍按交付条件等待。重启 Gateway 生效。 |
 
 Live ASR 由 Sophon 服务端管理，原生委派可在没有 ASR 转写的情况下执行。
 
@@ -448,7 +449,7 @@ sudo docker compose --env-file .env exec -T voice-agent date '+%s %F %T %Z %z'
 
 使用 chrony 的主机可用 `chronyc tracking` 核对同步状态。两条 `date` 输出的 Unix 时间应只相差命令执行耗时，时区和 UTC 偏移应一致。会话时区在「角色与模式」保存，未填写时使用浏览器的有效 IANA 时区。
 
-Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可省略。升级前保存旧镜像标签和数据备份，在隔离入口验证 Live 麦克风、停止播报和真实工具。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [V2 Live 候选验证与回滚](#v2-live-候选验证与回滚)
+Live 的字幕和结果交付参数均可省略，省略时使用上表默认值。升级前保存旧镜像标签和数据备份，在隔离入口验证 Live 麦克风、停止播报和真实工具。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [V2 Live 候选验证与回滚](#v2-live-候选验证与回滚)
 
 `a596d62` 的真实 Live 证据来自隔离 Gateway。现有线上门户的 Web 指纹已记录，目标后端镜像与 Sophon 构建仍待核实。升级验收按待验清单记录镜像摘要、实际语音与回滚结果。 [待验收与顺序](acceptance.md#待验收与顺序)
 
@@ -478,6 +479,8 @@ Live 的 `SOPHON_LIVE_CAPTION_MERGE_MS` 与 `SOPHON_LIVE_RESULT_TTL_MS` 均可�
 | `TAVILY_API_KEY` | 空 | Tavily API Key。填入后公网检索默认开启，已保存的账号偏好优先。可在「角色与模式」关闭，恢复默认值会重新开启。 |
 
 CueKB 未接入时可省略全部 `CUEKB_*` 字段。角色、语言风格和公网检索偏好在新语音会话生效。
+
+带发布日期范围的新闻查询使用 Tavily 发现候选。Gateway 通过公网 HTTPS 读取原网页，以页面的明确发布日期筛选。每次至多核对 8 个候选，原页读取共用 2 秒预算。日期缺失、明确标注互相冲突、来源不可达或落在区间外的报道会被排除。容器需要能够解析并访问搜索结果的公网来源域名；定向日期查询从 `backend.tool.news_publication` 查看筛选计数，同轮授权诊断可核对每项来源和结果。
 
 使用目标增强模型的私有环境文件运行 `node --env-file=/path/to/authorized.env scripts/probe-llm.mjs`。L01–L08 和 L12 的核心能力通过后，再用相同模型配置在隔离环境运行 Native Gateway。探针使用合成请求，逐项记录工具调用、回传、结束原因、耗时和使用量。默认保持 `legacy`。复验期间可以通过切回 `legacy` 并重启隔离 Gateway 恢复基线。
 

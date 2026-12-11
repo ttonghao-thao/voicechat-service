@@ -160,6 +160,7 @@ export function loadConfig(env = process.env) {
     live: {
       captionMergeMs: integer(env, 'SOPHON_LIVE_CAPTION_MERGE_MS', 800, 120, 1500),
       deliveryTtlMs: integer(env, 'SOPHON_LIVE_RESULT_TTL_MS', 30000, 1000, 120000),
+      resultHandoffMs: integer(env, 'SOPHON_LIVE_RESULT_HANDOFF_MS', 4500, 1000, 6000),
     },
     agent: loadAgentConfig(env),
     tools,

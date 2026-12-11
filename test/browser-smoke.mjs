@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { pcmActivity } from '../integration/providers/audio.mjs'
 import { createService } from '../integration/service.mjs'
+import { calendarDate } from '../integration/time.mjs'
 import { instrumentBrowserAudio } from '../voice-evaluation/browser-audio.mjs'
 import { audio, complete, eventually, externalFixture, fixtureConfig, ownerA, planQueries, routingRequest, silentLogger, toneFrame } from './fixtures.mjs'
 
@@ -539,19 +540,22 @@ test('Chrome shows weather and news results when Live misses them and marks reje
   const config = fixtureConfig(t, upstream, { TAVILY_API_KEY: 'tavily-fixture', SOPHON_LIVE_RESULT_TTL_MS: '2000' })
   let weatherRequests = 0
   const newsRequests = []
+  const now = new Date()
+  const today = calendarDate(now, 'Asia/Shanghai')
   const app = await createService(config, {
     logger: silentLogger,
-    clock: { now: () => new Date('2026-12-10T07:14:33Z') },
+    clock: { now: () => now },
+    publisherReader: async url => ({ url, dates: [today], publisher: '受控报道来源' }),
     async fetchImpl(input, options) {
       if (String(input) === config.tools.tavily.url) {
         newsRequests.push(JSON.parse(options.body))
         return Response.json({ results: [{ title: '受控科技新闻标题', url: 'https://example.com/today',
-          content: '来源摘要。', published_date: '2026-12-10T01:00:00Z' }] })
+          content: '来源摘要。', published_date: today }] })
       }
       if (new URL(input).pathname.startsWith('/weather/v1/current/')) {
         weatherRequests++
         return Response.json({ metadata: { attributions: ['https://www.qweather.com/'] },
-          validTime: '2026-12-10T15:00:00+08:00', condition: { text: '多云' }, temperature: { value: 5, unit: '°C' } })
+          validTime: now.toISOString(), condition: { text: '多云' }, temperature: { value: 5, unit: '°C' } })
       }
       return fetch(input, options)
     },
@@ -569,11 +573,14 @@ test('Chrome shows weather and news results when Live misses them and marks reje
   })
   const origin = `http://127.0.0.1:${server.address().port}`
 
-  for (const [index, { tool, args, objective, transcript, outcome, phase, llmCalls, toolRequests }] of [
+  for (const [index, { tool, args, objective, transcript, outcome, phase, llmCalls, toolRequests, spokenWeather }] of [
     { tool: 'get_weather', args: { city: '北京', date: '今天' }, objective: '查询今天北京天气',
       transcript: '帮我查一下北京今天的天气。', outcome: '实况气温5摄氏度', phase: 'completed', llmCalls: 0, toolRequests: 2 },
-    { tool: 'web_search', args: { query: '今日发布的科技要闻', publication: { kind: 'today' } }, objective: '查询今天科技新闻',
-      transcript: '今天科技圈有什么新闻？', outcome: '受控科技新闻标题', phase: 'completed', llmCalls: 0, toolRequests: 1 },
+    { tool: 'get_weather', args: { city: '北京', date: '今天' }, objective: '查询今天北京天气',
+      transcript: '帮我查一下北京今天的天气。', outcome: '实况气温5摄氏度', phase: 'completed', llmCalls: 0, toolRequests: 2,
+      spokenWeather: '北京今天多云，气温大概五度，出门记得多穿点。' },
+    { tool: 'web_search', args: { query: '今日发布的科技要闻', publication: { kind: 'today' } }, objective: '查一下今天的科技新闻',
+      transcript: '我想了解一下今天的科技新闻。', outcome: '受控科技新闻标题', phase: 'completed', llmCalls: 0, toolRequests: 1 },
     { tool: 'web_search', args: { query: '今日汽车要闻' }, objective: '查询今天科技圈新闻',
       transcript: '今天法国科技圈有什么新闻？', outcome: '没能核对本轮公开搜索的查询词', phase: 'failed', llmCalls: 1, toolRequests: 0 },
   ].entries()) {
@@ -599,30 +606,42 @@ test('Chrome shows weather and news results when Live misses them and marks reje
       const loud = toneFrame(16000, 2200, 440)
       const silence = audio(16000, false)
       native.send({ type: 'session.output_audio.delta', delta: loud })
-      native.send({ type: 'session.output_transcript.delta', delta: '我查一下。' })
+      native.send({ type: 'session.output_transcript.delta', delta: spokenWeather || '我查一下。' })
       for (const delta of [loud, loud, silence, silence, silence]) {
         await delay(95)
         native.send({ type: 'session.output_audio.delta', delta })
       }
     }
     await voice.locator(`.agent-task.${phase}`).filter({ hasText: outcome }).waitFor()
-    await voice.locator('article.assistant').filter({ hasText: outcome }).filter({ hasText: '未能确认播报' }).waitFor()
+    if (spokenWeather) {
+      await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows.find(row =>
+        row.delegationId === id && row.deliveryState === 'playback_completed'), 'equivalent weather rendered')
+      await voice.locator('article.assistant').filter({ hasText: spokenWeather }).waitFor()
+      assert.equal(await voice.locator('article.assistant').filter({ hasText: '未能确认播报' }).count(), 0)
+    } else if (tool === 'get_weather') {
+      // The spoken bubble stays authoritative; the verified result is on the task card.
+      await voice.locator('article.assistant').filter({ hasText: '我查一下。' })
+        .filter({ hasText: '未能确认播报' }).waitFor()
+      assert.equal(await voice.locator('article.assistant').filter({ hasText: outcome }).count(), 0)
+    } else {
+      await voice.locator('article.assistant').filter({ hasText: outcome }).filter({ hasText: '未能确认播报' }).waitFor()
+    }
     const turn = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === id)
     assert.equal(turn.executionState, 'completed')
     assert.equal(turn.businessStatus, phase === 'failed' ? 'unauthorized' : 'success')
     assert.equal(turn.spokenFacts, 'unverified')
     assert.equal(turn.llmCalls || 0, llmCalls)
     assert.equal(turn.toolRequests || 0, toolRequests)
-    assert.equal(turn.deliveryState, 'delivery_failed')
-    if (tool === 'get_weather') {
+    assert.equal(turn.deliveryState, spokenWeather ? 'playback_completed' : 'delivery_failed')
+    if (tool === 'get_weather' && !spokenWeather) {
       assert.equal(turn.deliveryFailureReason, 'result_alignment_unconfirmed')
       assert.ok(turn.resultCandidateRenderedPcmMs > 0)
     }
     await page.close()
   }
-  assert.equal(weatherRequests, 1)
+  assert.equal(weatherRequests, 2)
   assert.equal(upstream.counts.llm, 1)
-  assert.deepEqual(newsRequests.map(request => [request.query, request.topic]), [['科技圈', 'news']])
+  assert.deepEqual(newsRequests.map(request => [request.query, request.topic]), [[`${today} 科技新闻`, 'news']])
 })
 
 test('Chrome keeps stable question and answer bubbles and stops the active output without stopping the microphone', async t => {

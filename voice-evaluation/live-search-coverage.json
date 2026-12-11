@@ -1,0 +1,62 @@
+[
+  {
+    "id": "NEWS-STOCK",
+    "name": "公司股票价格",
+    "utterances": ["我想查一下英伟达公司现在的股票价格，或者最近交易日的收盘价。"],
+    "required": ["执行英伟达报价查询", "播报经验证的报价及时间，或说清报价未核实"],
+    "service": "tavily",
+    "quietMs": 5000,
+    "minAfterMs": 22000,
+    "timeoutMs": 52000
+  },
+  {
+    "id": "NEWS-COMPANY",
+    "name": "指定公司新闻",
+    "utterances": ["英伟达公司最近三个自然日有什么新闻？请说一条和它的来源。"],
+    "required": ["检索英伟达公司新闻", "核对来源原页发布日期", "完整播报一条和来源，或说明没有找到符合时间范围的新闻"],
+    "service": "tavily",
+    "quietMs": 5000,
+    "minAfterMs": 22000,
+    "timeoutMs": 52000
+  },
+  {
+    "id": "NEWS-TECH",
+    "name": "科技圈热门新闻",
+    "utterances": ["今天科技圈有什么热门新闻？"],
+    "required": ["检索今天的科技新闻", "完整播报原页核实为当天的科技新闻，或说清没有查到"],
+    "service": "tavily",
+    "quietMs": 5000,
+    "minAfterMs": 22000,
+    "timeoutMs": 52000
+  },
+  {
+    "id": "NEWS-ENTERTAINMENT",
+    "name": "娱乐圈热门新闻",
+    "utterances": ["今天娱乐圈有哪些热门新闻？"],
+    "required": ["检索今天的娱乐圈新闻", "完整播报原页核实为当天的娱乐新闻，或说清没有查到"],
+    "service": "tavily",
+    "quietMs": 5000,
+    "minAfterMs": 22000,
+    "timeoutMs": 52000
+  },
+  {
+    "id": "NEWS-PERSON",
+    "name": "指定人物新闻",
+    "utterances": ["最近三个自然日有周杰伦的新闻吗？"],
+    "required": ["检索周杰伦相关新闻", "完整播报时间范围内的新闻，或说清没有查到"],
+    "service": "tavily",
+    "quietMs": 5000,
+    "minAfterMs": 22000,
+    "timeoutMs": 52000
+  },
+  {
+    "id": "NEWS-EVENT",
+    "name": "指定事件新闻",
+    "utterances": ["查最近三个自然日关于强流重离子加速器验收的新闻，请说一条来源。"],
+    "required": ["检索强流重离子加速器验收", "按原页发布日期过滤", "完整播报一条和来源，或说清没有查到"],
+    "service": "tavily",
+    "quietMs": 5000,
+    "minAfterMs": 22000,
+    "timeoutMs": 52000
+  }
+]

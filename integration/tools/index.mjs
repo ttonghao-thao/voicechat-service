@@ -3,6 +3,7 @@ import { getWeather } from './weather.mjs'
 import { searchKnowledge } from './cuekb.mjs'
 import { searchWeb } from './tavily.mjs'
 import { ToolError } from './http.mjs'
+import { readPublisher } from './publisher.mjs'
 import { systemClock, timeContext } from '../time.mjs'
 import { datetimeArgs, getCurrentDateTime } from './datetime.mjs'
 
@@ -78,7 +79,8 @@ export function toolFailure(errorCode, message, retryable = false) {
   return { ok: false, status: 'error', errorCode, message, retryable, sources: [] }
 }
 
-export function createBusinessTools(config, { fetchImpl = globalThis.fetch, clock = systemClock, observeService } = {}) {
+export function createBusinessTools(config, { fetchImpl = globalThis.fetch, publisherReader = readPublisher,
+  clock = systemClock, observeService } = {}) {
   async function execute(name, args, context) {
     const spec = Object.hasOwn(toolDefinitions, name) ? toolDefinitions[name] : null
     if (!spec) return toolFailure('TOOL_UNKNOWN', '当前服务没有此工具。')
@@ -98,7 +100,7 @@ export function createBusinessTools(config, { fetchImpl = globalThis.fetch, cloc
     try {
       signal.throwIfAborted()
       const now = context.now || clock.now()
-      const toolContext = { ...context, clock, now, signal }
+      const toolContext = { ...context, clock, now, signal, publisherReader }
       record('backend.tool.validated', { status: 'valid', parameters: Object.keys(input.data) })
       if (spec.service !== 'cuekb') record('backend.tool.time', timeContext(toolContext))
       const fetchObserved = async (url, init) => {

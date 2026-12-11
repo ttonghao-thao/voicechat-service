@@ -7,15 +7,16 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { createService } from '../integration/service.mjs'
 import { createLiveProtocol, sophonLiveMedia } from '../integration/providers/live.mjs'
+import { matchesCurrentWeatherCaption } from '../integration/providers/weather-caption.mjs'
 import { voiceSessionFactory } from '../integration/voice-session.mjs'
 import { buildConversationTurns, mergeConversationHistory, upsertAssistantTranscript, upsertVoiceSnapshot } from '../.build/qwen/web/src/message-order.js'
 import { answerKnowledge, audio, authRequest, complete, connectVoice, decide, eventually, externalFixture, fixtureConfig,
   kbId, nativeCalls, ownerA, ownerB, planQueries, routingRequest, silentLogger, toneFrame } from './fixtures.mjs'
 
-async function create(t, options, fetchImpl, clock) {
+async function create(t, options, fetchImpl, clock, publisherReader) {
   const upstream = await externalFixture(t)
   const config = fixtureConfig(t, upstream, options)
-  const app = await createService(config, { logger: silentLogger, fetchImpl, clock })
+  const app = await createService(config, { logger: silentLogger, fetchImpl, clock, publisherReader })
   const server = app.start()
   await once(server, 'listening')
   t.after(() => app.close())
@@ -31,6 +32,41 @@ function delegation(id, task) {
 function liveOutput(native, voiced = true) {
   native.send({ type: 'session.output_audio.delta', delta: audio(16000, voiced) })
 }
+
+test('Live current weather caption matching requires the same city, condition and temperature', () => {
+  const facts = { place: '南京，江苏省，中国', condition: '雾', temperature: { value: 3.01, unit: '°C' },
+    timezone: 'Asia/Shanghai', date: '2026-12-10' }
+  const now = new Date('2026-12-10T07:00:00Z')
+  for (const caption of ['南京今天有雾，气温三度左右，出门记得多穿点。', '南京今天有雾，气温三点零一摄氏度。',
+    '南京今天有雾，气温3度。']) {
+    assert.equal(matchesCurrentWeatherCaption(facts, caption, now), true, caption)
+  }
+  for (const caption of ['我查一下。', '南京今天有雾。', '南京今天有雾，气温4度。', '北京今天有雾，气温约3度。',
+    '南京今天无雾，气温约3度。', '南京明天有雾，气温约3度。', '南京今天有雾，气温约零下3度。',
+    '南京今天有雾，气温约3华氏度。', '南京今天有雾，气温约3到5度。', '南京今天有雾，气温约3度，其实气温5度。']) {
+    assert.equal(matchesCurrentWeatherCaption(facts, caption, now), false, caption)
+  }
+  assert.equal(matchesCurrentWeatherCaption(facts, '南京今天有雾，气温约3度。', new Date('2026-12-11T07:00:00Z')), false)
+  const fourDegrees = { ...facts, temperature: { value: 4.07, unit: '°C' } }
+  assert.equal(matchesCurrentWeatherCaption(fourDegrees, '我查一下。南京今天有雾，气温4度出头，挺冷的，出门记得多穿点。', now), true)
+  assert.equal(matchesCurrentWeatherCaption(fourDegrees, '南京今天有雾，气温三度出头。', now), false)
+  assert.equal(matchesCurrentWeatherCaption(facts, '南京今天有雾，气温四度出头。', now), false)
+  const combinedApproximation = { ...facts, condition: '阴', temperature: { value: 7.46, unit: '°C' } }
+  assert.equal(matchesCurrentWeatherCaption(combinedApproximation, '南京今天阴天，现在气温大概7度出头，挺冷的。', now), true)
+  assert.equal(matchesCurrentWeatherCaption(combinedApproximation, '南京今天阴天，现在气温大概8度出头。', now), false)
+  const spokenDecimal = { ...facts, place: '北京，北京市，中国', condition: '多云', temperature: { value: -3.52, unit: '°C' } }
+  assert.equal(matchesCurrentWeatherCaption(spokenDecimal, '北京今天多云，现在气温零下三度五，挺冷的。', now), true)
+  assert.equal(matchesCurrentWeatherCaption(spokenDecimal, '北京今天多云，现在气温零下3.5度。', now), true)
+  assert.equal(matchesCurrentWeatherCaption(spokenDecimal, '北京今天多云，现在气温零下三度六。', now), false)
+  assert.equal(matchesCurrentWeatherCaption(spokenDecimal, '北京今天多云，现在气温零下三度。', now), false)
+  const integerReading = { ...spokenDecimal, temperature: { value: -3.04, unit: '°C' } }
+  assert.equal(matchesCurrentWeatherCaption(integerReading, '北京今天多云，现在气温零下三度，挺冷的。', now), true)
+  const freezing = { ...facts, place: '北京，中国', temperature: { value: -6.13, unit: '°C' } }
+  assert.equal(matchesCurrentWeatherCaption(freezing, '北京今天有雾，现在气温零下六度左右，挺冷的。', now), true)
+  assert.equal(matchesCurrentWeatherCaption(freezing, '北京今天有雾，现在气温零下六度多，挺冷的。', now), true)
+  assert.equal(matchesCurrentWeatherCaption(freezing, '北京今天有雾，现在气温六度多。', now), false)
+  assert.equal(matchesCurrentWeatherCaption(freezing, '北京今天有雾，现在气温零下五度多。', now), false)
+})
 
 test('Live rejects mismatched negotiated formats and marks idle boundaries as local media', () => {
   const protocol = createLiveProtocol(16000)
@@ -104,7 +140,7 @@ test('authorized Monitor captures a news trace and commentary without exposing i
       { title: '有效的第二条', url: 'https://other.example.com/report', content: '另一项新闻。', published_date: publishedAt },
       { title: '范围外文章', url: 'https://example.com/old', content: '旧条目。', published_date: '2020-01-01' },
     ] })
-  }, { now: () => now })
+  }, { now: () => now }, async url => ({ url, dates: [url.endsWith('/old') ? '2020-01-01' : publishedAt] }))
   const path = '/api/voicechat/diagnostics/news-trace'
   assert.equal((await authRequest(origin, ownerB)(path, { method: 'POST' })).status, 403)
   assert.equal((await request(path, { method: 'POST' })).status, 200)
@@ -136,6 +172,7 @@ test('authorized Monitor captures a news trace and commentary without exposing i
   assert.equal(event('tavily_response').callId, 'news_tool_call')
   assert.equal(event('tavily_response').evidence.results.length, 3)
   assert.equal(event('tavily_response').evidence.results[0].url, 'https://example.com/report')
+  assert.deepEqual(event('news_publication').evidence.map(item => item.status), ['verified', 'verified', 'outside_window'])
   assert.equal(event('backend_result').evidence.answer, commentary.content)
   assert.equal(event('commentary').clientEventId, commentary.event_id)
   assert.equal(event('native_pcm').responseId, response.responseId)
@@ -343,6 +380,59 @@ test('Live removes the confirmed playback echo prefix and preserves a spoken cit
   caption([reply], Math.max(offsetNow(), followup + 600))
   await client.wait('transcript.final', event => event.role === 'user' && event.content === reply)
   assert.ok(native.wire.filter(event => event.type === 'session.input_audio.append').length >= 9)
+})
+
+test('Live suppresses a delegation created only by playback echo and keeps the ready result', async t => {
+  const { upstream, origin, app } = await create(t, { SOPHON_LIVE_RESULT_HANDOFF_MS: '1000' })
+  const client = await connectVoice(t, origin, ownerA, 'echo-delegation')
+  const readyAt = performance.now()
+  const native = upstream.connections[0]
+  const offsetNow = () => Math.round(performance.now() - readyAt)
+  let sequence = 0
+  const caption = (parts, start) => {
+    parts.forEach((delta, index) => native.send({
+      type: 'session.input_transcript.delta', event_id: `echo-delegation-${++sequence}`, delta,
+      start_ms: start + index * 140, end_ms: start + (index + 1) * 140,
+    }))
+  }
+  const answer = Promise.withResolvers()
+  upstream.setModel(() => answer.promise)
+  const inputStart = offsetNow()
+  caption(['查询今天', '热门的', '科技', '新闻'], inputStart)
+  native.send({ ...delegation('echo-original', '查询今天热门的科技新闻'), offset_ms: inputStart + 700 })
+  await eventually(() => upstream.all.length === 1, 'original query planning')
+  liveOutput(native)
+  const lead = await client.wait('response.started')
+  client.send({ type: 'playback.started', responseId: lead.responseId })
+  native.send({ type: 'session.output_transcript.delta', delta: '好的，我来查一下。' })
+  await eventually(() => app.monitor.detail(ownerA.owner_id, lead.turnId)?.playbackStartedAt, 'lead-in playback started')
+  const overlappingStart = Math.max(offsetNow(), inputStart + 800)
+  if (overlappingStart > offsetNow()) await delay(overlappingStart - offsetNow())
+  caption(['好的，', '我来', '查一', '下。'], overlappingStart)
+  native.send({ ...delegation('echo-duplicate', '查询今天热门的科技新闻'), offset_ms: overlappingStart + 700 })
+  const suppressed = await eventually(() => {
+    for (const row of app.monitor.list(ownerA.owner_id, {}).rows) {
+      const event = app.monitor.detail(ownerA.owner_id, row.id).events
+        .find(item => item.type === 'sophon.delegation.suppressed' && item.delegationId === 'echo-duplicate')
+      if (event) return { row, event }
+    }
+  }, 'playback echo delegation suppressed')
+  assert.equal(suppressed.event.reason, 'playback_echo')
+  const echoEvents = app.monitor.detail(ownerA.owner_id, suppressed.row.id).events
+  assert.ok(echoEvents.some(event => event.type === 'voice.input.playback_echo' && event.fullyRemoved === true))
+  assert.equal(app.services.taskManager.list({ ownerId: ownerA.owner_id }).length, 1)
+  assert.equal(upstream.counts.llm, 1)
+  assert.equal(native.wire.filter(event => event.type === 'session.commentary.append'
+    && event.delegation_id === 'echo-duplicate').length, 0)
+  answer.resolve(answerKnowledge('这是今天的新闻结果。'))
+  const commentary = await eventually(() => native.wire.find(event => event.type === 'session.commentary.append'
+    && event.delegation_id === 'echo-original'), 'original result delivered')
+  assert.match(commentary.content, /新闻结果/u)
+  const original = app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === 'echo-original')
+  const originalEvents = app.monitor.detail(ownerA.owner_id, original.id).events
+  assert.equal(originalEvents.some(event => event.type === 'backend.delivery.forbidden'
+    && event.reason === 'new_confirmed_turn'), false)
+  assert.equal(native.wire.filter(event => event.type === 'session.commentary.append').length, 1)
 })
 
 test('Live discards even quiet samples of a cancelled segment until native silence', () => {
@@ -691,6 +781,9 @@ test('Live registers client delegation only and binds a complete ASR-off task to
   assert.equal(start.session.tools, undefined)
   assert.equal(start.session.audio.format.rate, 16000)
   assert.equal(start.session.store, false)
+  assert.match(start.session.instructions, /按问题内容自然说一句过渡语.*十五个字.*同一后台任务只说一次/u)
+  assert.match(start.session.instructions, /发出委派后安静等候最终 commentary/u)
+  assert.match(start.session.instructions, /不委派的问题直接自然回答/u)
   client.send({ type: 'audio.append', audio: audio(16000) })
   await eventually(() => native.wire.find(event => event.type === 'session.input_audio.append'), 'live audio input')
   native.send(delegation('original-id', '解释 TCP 和 UDP 的差异'))
@@ -1023,7 +1116,7 @@ test('Live stops failed web searches and new delegation IDs until the user speak
       return Response.json({ results: [{
         url: 'https://example.com/latest', title: '本轮比特币新闻来源', content: '已核验的摘要。', published_date: publishedAt,
       }] })
-    })
+    }, undefined, async url => ({ url, dates: [publishedAt] }))
   assert.equal((await request('/api/voicechat/profile', {
     method: 'PUT', body: { ...config.defaults, publicSearch: true },
   })).status, 200)
@@ -1043,7 +1136,7 @@ test('Live stops failed web searches and new delegation IDs until the user speak
     { tool: 'web_search', args: { query: '科技新闻' } },
   ))
   await sendSpeech()
-  native.send(delegation('news-failed', '查询科技新闻'))
+  native.send(delegation('news-failed', '查询过去二十四小时科技新闻'))
   const failed = await eventually(() => native.wire.find(event => event.delegation_id === 'news-failed'), 'failed commentary')
   assert.match(failed.content, /公开搜索/)
   assert.equal(upstream.counts.llm, 1)
@@ -1067,8 +1160,8 @@ test('Live stops failed web searches and new delegation IDs until the user speak
   ) : complete('已经查到可核验的比特币新闻。'))
   await sendSpeech()
   native.send({ type: 'session.input_transcript.delta', event_id: 'news-input',
-    start_ms: 100, end_ms: 720, delta: '帮我查一下最新发布的关于比特币的新闻。' })
-  native.send(delegation('user-asked-again', '查询最新发布的报道关于比特币的新闻'))
+    start_ms: 100, end_ms: 720, delta: '帮我查一下过去二十四小时发布的关于比特币的新闻。' })
+  native.send(delegation('user-asked-again', '查询过去二十四小时发布的报道关于比特币的新闻'))
   const delivered = await eventually(() => native.wire.find(event => event.delegation_id === 'user-asked-again'), 'new input result')
   assert.match(delivered.content, /比特币新闻/)
   assert.equal(requests.length, 1)
@@ -1159,6 +1252,80 @@ test('Live retains a running task through a playback stop and delivers the resul
   assert.match(instruction, /尚未播出/u)
 })
 
+test('Live hands a ready result off before long lead-in playback reaches the gateway idle window', async t => {
+  const { upstream, origin, app } = await create(t, { SOPHON_LIVE_RESULT_HANDOFF_MS: '1000' })
+  const client = await connectVoice(t, origin, ownerA, 'handoff-query')
+  const native = upstream.connections[0]
+  const answer = Promise.withResolvers()
+  upstream.setModel(() => answer.promise)
+  native.send(delegation('handoff-query', '查一下今天的新闻'))
+  liveOutput(native)
+  const lead = await client.wait('response.started')
+  client.send({ type: 'playback.started', responseId: lead.responseId })
+  answer.resolve(answerKnowledge('这是今天的新闻结果。'))
+  const commentary = await eventually(() => native.wire.find(event => event.type === 'session.commentary.append'
+    && event.delegation_id === 'handoff-query'), 'result handed off during lead-in playback')
+  assert.match(commentary.content, /新闻结果/u)
+  assert.equal(client.events.some(event => event.type === 'voice.playback.completed'
+    && event.responseId === lead.responseId), false)
+  const row = await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows
+    .find(item => item.delegationId === 'handoff-query'), 'handoff turn row')
+  const handoff = app.monitor.detail(ownerA.owner_id, row.id).events
+    .find(event => event.type === 'backend.delivery.handoff')
+  assert.equal(handoff?.reason, 'result_handoff_deadline')
+  assert.ok(handoff.sinceDelegationMs >= 900)
+  client.send({ type: 'playback.ended', responseId: lead.responseId })
+  await eventually(() => app.monitor.detail(ownerA.owner_id, lead.turnId)?.playbackCompletedAt, 'lead-in playback completed')
+})
+
+test('Live confirms a dated news result in ongoing audio using only the rendered suffix after its ACK', async t => {
+  for (const [name, postAck] of [
+    ['post-ACK title is present', '今天测试通讯社发布了一篇报道，标题是《"低轨通信"试验成功》。'],
+    ['title appeared only before the ACK', '还在查，请稍等。'],
+    ['post-ACK title has the wrong publication day', '昨天测试通讯社发布了一篇报道，标题是《"低轨通信"试验成功》。'],
+  ]) {
+    await t.test(name, async child => {
+      const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date())
+      const query = Promise.withResolvers()
+      const { app, origin, upstream } = await create(child, {
+        TAVILY_API_KEY: 'tavily-fixture', SOPHON_LIVE_RESULT_HANDOFF_MS: '1000', SOPHON_LIVE_RESULT_TTL_MS: '1600',
+      }, async (url, init) => {
+        if (String(url) !== 'https://api.tavily.com/search') return fetch(url, init)
+        await query.promise
+        return Response.json({ results: [{ title: '“低轨通信”试验成功', url: 'https://example.com/report', content: '公开报道。' }] })
+      }, undefined, async url => ({ url, dates: [day], publisher: '测试通讯社' }))
+      const id = 'long-news-ack'
+      const client = await connectVoice(child, origin, ownerA, id)
+      const native = upstream.connections[0]
+      native.send(delegation(id, '查一下今天的科技新闻'))
+      liveOutput(native)
+      const lead = await client.wait('response.started')
+      client.send({ type: 'playback.started', responseId: lead.responseId })
+      const audibleResult = name === 'post-ACK title is present'
+      const leadIn = name === 'title appeared only before the ACK'
+        ? '今天测试通讯社发布了一篇报道，标题是《"低轨通信"试验成功》。' : '我查一下。'
+      native.send({ type: 'session.output_transcript.delta', delta: leadIn })
+      query.resolve()
+      const getRow = () => app.monitor.list(ownerA.owner_id, {}).rows.find(row => row.delegationId === id)
+      await eventually(() => getRow()?.resultAcknowledgedAt, 'matching result ACK during lead-in')
+      liveOutput(native)
+      native.send({ type: 'session.output_transcript.delta', delta: postAck })
+      for (let i = 0; i < 3; i++) liveOutput(native, false)
+      await client.wait('audio.done', event => event.responseId === lead.responseId)
+      client.send({ type: 'playback.ended', responseId: lead.responseId, renderedPcmMs: 400 })
+      const expected = audibleResult ? 'playback_completed' : 'delivery_failed'
+      const row = await eventually(() => getRow()?.deliveryState === expected && getRow(), 'news delivery observation')
+      assert.equal(row.resultCandidateRenderedPcmMs, 300)
+      if (audibleResult) {
+        assert.ok(app.monitor.detail(ownerA.owner_id, row.id).events.some(event =>
+          event.type === 'backend.delivery.playback_completed' && event.textAlignment === 'news_facts_match'))
+      } else {
+        assert.equal(row.deliveryFailureReason, 'result_alignment_unconfirmed')
+      }
+    })
+  }
+})
+
 test('Live delivers a backend failure after unclassified acoustic activity without needing a resume command', async t => {
   const { upstream, origin, app } = await create(t)
   const client = await connectVoice(t, origin, ownerA, 'delivery-acoustic')
@@ -1208,6 +1375,98 @@ test('Live records failed delivery if commentary has no matching ACK or produces
       assert.equal(app.monitor.detail(ownerA.owner_id, row.id).deliveryState, 'delivery_failed')
     })
   }
+})
+
+test('Live keeps one spoken bubble when the result cannot be text-aligned', async t => {
+  const { upstream, origin, app } = await create(t, { SOPHON_LIVE_RESULT_TTL_MS: '1200' })
+  const client = await connectVoice(t, origin, ownerA, 'delivery-alignment-bubble')
+  const native = upstream.connections[0]
+  const answer = Promise.withResolvers()
+  upstream.setModel(() => answer.promise)
+  native.send(delegation('alignment-bubble', '查北京今天天气'))
+
+  // Lead-in speech precedes the backend result and must not become the result
+  // candidate. The later response is what the user actually hears as the reply.
+  liveOutput(native)
+  const lead = await client.wait('response.started')
+  native.send({ type: 'session.output_transcript.delta', delta: '我查一下。' })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === lead.responseId)
+  client.send({ type: 'playback.ended', responseId: lead.responseId, renderedPcmMs: 300 })
+
+  answer.resolve(answerKnowledge('北京今天多云，最高十六度。'))
+  const commentary = await eventually(() => native.wire.find(event => event.type === 'session.commentary.append'
+    && event.delegation_id === 'alignment-bubble'), 'alignment commentary')
+
+  liveOutput(native)
+  const spoken = await client.wait('response.started', event => event.responseId !== lead.responseId)
+  native.send({ type: 'session.output_transcript.delta', delta: '北京今天晴，最高二十度。' })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === spoken.responseId)
+  client.send({ type: 'playback.ended', responseId: spoken.responseId, renderedPcmMs: 300 })
+
+  const failed = await client.wait('voice.message', event => event.status === 'failed'
+    && event.taskId === app.monitor.list(ownerA.owner_id, {}).rows
+      .find(row => row.delegationId === 'alignment-bubble')?.taskId)
+  assert.match(failed.content, /北京今天晴，最高二十度/u)
+  assert.match(failed.content, /查询结果已返回，语音未能确认播报/u)
+  assert.doesNotMatch(failed.content, /最高十六度|北京今天多云/u)
+  assert.ok(!failed.content.startsWith(`${commentary.content}\n`))
+  const assistantBubbles = new Set(client.events
+    .filter(event => event.type === 'voice.message' && event.role === 'assistant'
+      && /北京今天/u.test(event.content))
+    .map(event => event.messageId))
+  assert.equal(assistantBubbles.size, 1)
+  const row = app.monitor.list(ownerA.owner_id, {}).rows.find(item => item.delegationId === 'alignment-bubble')
+  assert.equal(row.deliveryFailureReason, 'result_alignment_unconfirmed')
+})
+
+test('Live keeps one bubble when playback overlap starts an untranscribed second response', async t => {
+  const { upstream, origin, app } = await create(t, { SOPHON_LIVE_RESULT_TTL_MS: '2000' })
+  const client = await connectVoice(t, origin, ownerA, 'delivery-overlap-bubble')
+  const native = upstream.connections[0]
+  const answer = Promise.withResolvers()
+  upstream.setModel(() => answer.promise)
+  native.send(delegation('overlap-bubble', '再给我查下南京天气'))
+  answer.resolve(answerKnowledge('南京今天白天晴，夜间少云，最高7度8，最低2度2，基本没降水。'))
+  const commentary = await eventually(() => native.wire.find(event => event.type === 'session.commentary.append'
+    && event.delegation_id === 'overlap-bubble'), 'overlap commentary')
+  const spokenText = '南京今天白天晴，最高七度八，最低二度二。'
+
+  liveOutput(native)
+  const first = await client.wait('response.started')
+  client.send({ type: 'playback.started', responseId: first.responseId })
+  native.send({ type: 'session.output_transcript.delta', delta: spokenText })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === first.responseId)
+
+  // The assistant's own playback leaks into the microphone and opens an
+  // acoustic turn without any transcript or delegation.
+  for (let i = 0; i < 2; i++) client.send({ type: 'audio.append', audio: audio(16000, true) })
+  for (let i = 0; i < 2; i++) client.send({ type: 'audio.append', audio: audio(16000, false) })
+
+  liveOutput(native)
+  const second = await client.wait('response.started', event => event.responseId !== first.responseId)
+  native.send({ type: 'session.output_transcript.delta', delta: spokenText })
+  for (let i = 0; i < 3; i++) liveOutput(native, false)
+  await client.wait('audio.done', event => event.responseId === second.responseId)
+  client.send({ type: 'playback.ended', responseId: second.responseId, renderedPcmMs: 300 })
+
+  const row = await eventually(() => app.monitor.list(ownerA.owner_id, {}).rows
+    .find(item => item.delegationId === 'overlap-bubble' && item.deliveryState === 'delivery_failed'),
+  'overlap delivery failure')
+  assert.equal(row.deliveryFailureReason, 'result_alignment_unconfirmed')
+  const failed = await client.wait('voice.message', event => event.status === 'failed' && event.taskId === row.taskId)
+  assert.match(failed.content, /南京今天白天晴/u)
+  assert.match(failed.content, /查询结果已返回，语音未能确认播报/u)
+  assert.doesNotMatch(failed.content, /夜间少云|基本没降水/u)
+  assert.equal(failed.content.match(/南京今天白天晴/gu)?.length, 1)
+  assert.ok(!failed.content.startsWith(`${commentary.content}\n`))
+  const bubbles = new Set(client.events
+    .filter(event => event.type === 'voice.message' && event.role === 'assistant'
+      && /南京今天白天晴/u.test(event.content))
+    .map(event => event.messageId))
+  assert.equal(bubbles.size, 1)
 })
 
 test('Live short acknowledgements preserve running work while a confirmed new question fences the old result', async t => {

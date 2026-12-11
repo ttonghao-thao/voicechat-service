@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { effectiveVoiceMode, providerKey, validTimeZone } from './config.mjs'
 import { pcmActivity } from './providers/audio.mjs'
 import { sophonLiveMedia, validLiveDelegationId } from './providers/live.mjs'
+import { matchesCurrentWeatherCaption } from './providers/weather-caption.mjs'
 import { calendarDaysIn, systemClock } from './time.mjs'
 import { enabledToolNames, toolDefinitions, toolFailure, toolNames } from './tools/index.mjs'
 
@@ -22,6 +23,21 @@ const businessFailure = new Set(['unauthorized', 'unsupported', 'error', 'timeou
 const captionKey = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 const resultCaptionKey = text => text.normalize('NFKC').toLowerCase()
   .replace(/[\s。！？、；，…“”‘’《》]|[.!?,;:](?!\d)/gu, '')
+
+function matchesNewsCaption(news, caption) {
+  if (!news) return false
+  const newsKey = text => resultCaptionKey(text).replace(/["'「」『』]/gu, '')
+  const normalized = newsKey(caption)
+  const title = newsKey(news.title)
+  const start = normalized.indexOf(title)
+  if (start < 0) return false
+  const attribution = normalized.slice(Math.max(0, start - 100), start)
+  const days = [...attribution.matchAll(/今天|今日|昨天|昨日|前天|明天|明日/gu)]
+    .map(([day]) => ({ 今日: '今天', 昨日: '昨天' })[day] || day)
+  return attribution.includes(newsKey(news.publisher)) && days.length > 0
+    && days.every(day => day === news.spokenDay)
+    && !/(?:并非|不是)(?:今天|今日|昨天|昨日|前天)|\d{4}(?:年|-)/u.test(attribution)
+}
 const sentenceEnd = /[。！？.!?]\s*$/u
 const terminalMessage = new Set(['completed', 'interrupted', 'failed'])
 const observingDelivery = new Set(['sent', 'acknowledged', 'audio_observed'])
@@ -56,6 +72,23 @@ function joinText(left, right, { contiguous = false } = {}) {
   if (sentenceEnd.test(left)) right = right.replace(/^\s*。+/u, '')
   const space = !contiguous && /[a-z\d]$/iu.test(left) && /^[a-z\d]/iu.test(right) ? ' ' : ''
   return left + space + right
+}
+
+// A second assistant response in the same turn can repeat the first one
+// verbatim. Keep one copy instead of rendering the same sentence twice.
+function appendAssistantText(left, right) {
+  const base = String(left || '')
+  const text = String(right || '')
+  if (!base) return text
+  if (!text) return base
+  const key = value => resultCaptionKey(value).replace(/[\s。！？!?，,、；;：:]+/gu, '')
+  const before = key(base)
+  const after = key(text)
+  if (before && after) {
+    if (before === after || before.endsWith(after)) return base
+    if (after.startsWith(before)) return text
+  }
+  return joinText(base, text, { contiguous: true })
 }
 
 function matchesPlaybackPrefix(prefix, anchor, played) {
@@ -267,8 +300,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const { response, id } = caption.playback
         const cleaned = removePlaybackPrefix(caption.text, response.caption || '')
         if (cleaned !== caption.text) {
+          caption.echoRemovedChars = caption.text.length - cleaned.length
+          caption.echoOnly = !cleaned.trim()
           record(caption.turn, 'voice.input.playback_echo', {
-            responseId: id, removedChars: caption.text.length - cleaned.length, remainingChars: cleaned.length,
+            responseId: id, removedChars: caption.echoRemovedChars, remainingChars: cleaned.length,
+            fullyRemoved: caption.echoOnly,
           })
           caption.text = cleaned
         }
@@ -549,22 +585,40 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         renderedPcmMs: entry.turn.resultCandidateRenderedPcmMs,
         renderedCaptionChars: entry.renderedCaption?.length })
       if (generation !== g || g.signal.aborted || !isActive() || getFrontend() !== g.frontend) return
-      const message = newMessage(entry.turn, 'assistant', clock.now().valueOf())
       const notice = ['success', 'partial'].includes(entry.turn.businessStatus)
         ? '查询结果已返回，语音未能确认播报。'
         : '本次查询的反馈未能确认播报。'
+      // A spoken bubble already represents what the user heard. Appending the
+      // delivery notice keeps that record in one place; the verified result
+      // remains available on the task card. Creating a second assistant bubble
+      // with the unspoken answer shows two conflicting weather texts.
+      const spoken = ['result_alignment_unconfirmed', 'playback_unconfirmed'].includes(reason)
+        ? (entry.lastRenderedResponseId && g.responses.get(entry.lastRenderedResponseId)?.message)
+          || g.assistantMessages.get(entry.turn.id)
+        : null
+      if (spoken?.content?.trim() && !terminalMessage.has(spoken.status)) {
+        publishMessage(g, entry.turn, spoken, {
+          content: `${spoken.content}\n${notice}`, status: 'failed', reason,
+          taskId: entry.taskId, delegationId: entry.id,
+        })
+        return
+      }
+      const message = newMessage(entry.turn, 'assistant', clock.now().valueOf())
       publishMessage(g, entry.turn, message, { content: answer ? `${answer}\n${notice}` : notice,
         status: 'failed', reason, taskId: entry.taskId, delegationId: entry.id })
     }
 
     function updateDeliveryObservation(g, entry) {
       if (!observingDelivery.has(entry.delivery)) return
-      if (entry.acknowledged && entry.commentaryKey && entry.renderedCaption?.includes(entry.commentaryKey)) {
+      const textAlignment = entry.commentaryKey && entry.renderedCaption?.includes(entry.commentaryKey)
+        ? 'caption_match' : entry.weatherCaptionMatched ? 'weather_facts_match'
+          : entry.newsCaptionMatched ? 'news_facts_match' : null
+      if (entry.acknowledged && textAlignment) {
         setDelivery(entry, 'playback_completed')
         closeDelivery(g, entry)
         record(entry.turn, 'backend.delivery.playback_completed', { taskId: entry.taskId, delegationId: entry.id,
           resultId: entry.resultId, responseId: entry.lastRenderedResponseId, attribution: 'candidate',
-          textAlignment: 'caption_match', spokenFacts: 'unverified' })
+          textAlignment, spokenFacts: 'unverified' })
         if (entry.clarificationMatched && entry.clarification?.missingFields?.length) {
           g.pendingClarification = {
             originalTask: entry.weatherContinuation?.originalTask || entry.transcript || entry.task,
@@ -637,8 +691,14 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       const awaitingCurrentReply = !entry.resumeRequested && !entry.control && topic && topic !== entry.turn
         && topic.startedMono >= entry.turn.startedMono && !topic.audioObserved && !topic.finishedAt
         && now - topic.startedMono < turnIdleMs
-      return !inputActive && !awaitingCurrentReply && !observingDelivery.has(g.liveResult?.delivery) && !browserPlaying(g)
-        && g.frontend.protocol?.outputIdle?.() !== false
+      const playbackBusy = browserPlaying(g) || g.frontend.protocol?.outputIdle?.() === false
+      // A long lead-in can outlast the Live gateway's idle update. Once an
+      // ordinary result has waited the handoff budget, send it while the model
+      // is still speaking; the gateway queues it against the same delegation.
+      const handoffDue = !entry.control && !entry.resumeRequested && browserPlaying(g, entry.turn)
+        && now - (entry.turn.delegatedMono ?? entry.turn.startedMono) >= config.live.resultHandoffMs
+      return !inputActive && !awaitingCurrentReply && !observingDelivery.has(g.liveResult?.delivery)
+        && (!playbackBusy || handoffDue)
     }
 
     function scheduleDelivery(g) {
@@ -668,6 +728,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               forbidResult(g, entry, 'task_no_longer_current')
               continue
             }
+          }
+          if (browserPlaying(g) && !entry.control && !entry.resumeRequested
+            && now - (entry.turn.delegatedMono ?? entry.turn.startedMono) >= config.live.resultHandoffMs) {
+            record(entry.turn, 'backend.delivery.handoff', { taskId: entry.taskId, delegationId: entry.id,
+              reason: 'result_handoff_deadline',
+              sinceDelegationMs: Math.round(now - (entry.turn.delegatedMono ?? entry.turn.startedMono)) })
           }
           // Native websocket send and all invalidations run on this event
           // loop. No await may separate the final guard from the send.
@@ -743,6 +809,18 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         && Math.abs(event.offsetMs - caption.end) <= 5000 && performance.now() - caption.received < 4000
       if (aligned) finishCaption(g, { seal: true })
       const transcript = aligned ? clip(caption.text, 1600) : ''
+      // Live can defer the assistant's own playback back as a new delegation.
+      // When the aligned caption was entirely removed as playback echo and no
+      // user text survives, there is no confirmed input to advance: keep the
+      // earlier result and its delivery instead of replacing it.
+      if (!intent && task && aligned && !transcript && caption.echoOnly && !caption.commandHandled) {
+        g.delegations.set(id, { id, turn: caption.turn, taskId: null })
+        record(caption.turn, 'sophon.delegation.suppressed', {
+          delegationId: id, reason: 'playback_echo', responseId: caption.playback?.id,
+          removedChars: caption.echoRemovedChars, taskChars: task.length,
+        }, `suppressed:${id}`)
+        return
+      }
       const closedSearch = g.closedSearch
       if (!intent && !transcript && closedSearch?.inputSequence === g.inputSequence) {
         const { turn, taskId } = closedSearch
@@ -868,6 +946,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             && (name !== 'web_search' || (settings.publicSearch && !g.privateKnowledge)),
           isToolConfigured: name => toolConfigured?.(toolDefinitions[name]?.service),
           onResult(result) {
+            entry.currentWeather = result.currentWeather
+            entry.currentNews = result.currentNews
             if (result.clarification && (weatherContinuation || weatherWords.test(transcript || objective))) {
               entry.clarification = result.clarification
             }
@@ -1012,7 +1092,12 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         const candidate = g.liveResult
         // Acoustic evidence can make a new PCM segment ambiguous without
         // invalidating the submitted result or any matching late ACK.
-        const newerInput = candidate && g.inputSequence !== candidate.sentInputSequence && g.liveTurn !== candidate.turn
+        // A turn created only by playback leaking into the microphone has no
+        // confirmed user input yet; keep the active result attached to it.
+        const overlapOnly = g.liveTurn?.playbackOverlap && !g.liveTurn.transcript
+          && !g.liveTurn.delegationId && g.liveTurn.behavior === 'unknown'
+        const newerInput = candidate && g.inputSequence !== candidate.sentInputSequence
+          && g.liveTurn !== candidate.turn && !overlapOnly
         const liveResult = candidate && !newerInput
           && performance.now() - (candidate.lastDeliveryProgressMono ?? candidate.turn.sentMono) < turnIdleMs ? candidate : null
         const liveTurn = liveResult?.turn || (recentSpeech ? g.liveTurn : null)
@@ -1072,7 +1157,7 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (diagnosticEnabled()) capture(response.turn, 'output_caption', { delta: event.delta },
           { responseId: id, messageId: response.message.messageId })
         publishMessage(g, response.turn, response.message, {
-          content: joinText(response.baseContent, response.text, { contiguous: true }).slice(0, 3200), status: 'streaming', pending: true,
+          content: appendAssistantText(response.baseContent, response.text).slice(0, 3200), status: 'streaming', pending: true,
           responseId: id, ...(response.liveResult ? { taskId: response.liveResult.taskId, delegationId: response.liveResult.id,
             attribution: 'candidate' } : {}), reason: 'output_transcript_delta',
         })
@@ -1083,7 +1168,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
         if (g.mode === 'live') {
           response.playbackQueued = true
           response.receivedPcmMs = (response.receivedPcmMs || 0) + (event.__sophonPcmMs || 0)
-          if (response.liveResult) response.liveResult.lastDeliveryProgressMono = performance.now()
+          if (response.liveResult) {
+            response.resultVoiced ||= voiced
+            response.liveResult.lastDeliveryProgressMono = performance.now()
+          }
         }
         if (voiced && g.mode === 'live') g.lastLiveOutputMono = performance.now()
         if (!response.voiced && voiced) {
@@ -1095,17 +1183,17 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
               inputEndedObserved: Boolean(turn.endedAt),
             } : {}),
           })
-          if (response.liveResult && !response.liveResult.followupAudioObserved) {
-            const entry = response.liveResult
-            entry.followupAudioObserved = true
-            entry.firstCandidateResponseId = id
-            turn.resultCandidateAudioMs = Math.round(performance.now() - turn.sentMono)
-            updateDeliveryObservation(g, entry)
-            record(turn, 'sophon.result.followup_audio_candidate', {
-              delegationId: entry.id, taskId: entry.taskId, responseId: id, attribution: 'candidate',
-              sinceSendMs: turn.resultCandidateAudioMs, afterAck: entry.acknowledged === true,
-            })
-          }
+        }
+        if (voiced && response.liveResult && !response.liveResult.followupAudioObserved) {
+          const entry = response.liveResult
+          entry.followupAudioObserved = true
+          entry.firstCandidateResponseId = id
+          turn.resultCandidateAudioMs = Math.round(performance.now() - turn.sentMono)
+          updateDeliveryObservation(g, entry)
+          record(turn, 'sophon.result.followup_audio_candidate', {
+            delegationId: entry.id, taskId: entry.taskId, responseId: id, attribution: 'candidate',
+            sinceSendMs: turn.resultCandidateAudioMs, afterAck: entry.acknowledged === true,
+          })
         }
       } else if (['response.output_audio_transcript.done', 'response.audio_transcript.done'].includes(event.type)) {
         if (!turn.answer) turn.answer = clip(event.transcript, 1600)
@@ -1278,6 +1366,9 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           }
           if (g.voiceMs >= 120 && (!g.turn || g.turn.endedAt || g.turn.finishedAt)) {
             newTurn(g, 'partial', g.voiceStart)
+            // Playback leaking into the microphone starts an acoustic turn but
+            // is not confirmed user input until a transcript or delegation arrives.
+            if (g.livePlayback) g.turn.playbackOverlap = true
           }
           if (inputStarted) {
             g.liveTurn = g.turn
@@ -1326,6 +1417,13 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           if (entry && !entry.acknowledged && observingDelivery.has(entry.delivery)) {
             entry.acknowledged = true
             entry.turn.resultAcknowledgedAt = Date.now()
+            const playback = g.responses.get(g.livePlayback)
+            if (playback?.turn === entry.turn && !playback.liveResult && !playback.outputClosed && !playback.invalidated
+              && !playback.playbackEnded && g.inputSequence === entry.sentInputSequence) {
+              playback.liveResult = entry
+              playback.resultPcmOffset = playback.receivedPcmMs || 0
+              playback.resultCaptionOffset = playback.text.length
+            }
             updateDeliveryObservation(g, entry)
             record(entry.turn, 'sophon.result.acknowledged', { delegationId: entry.id, taskId: entry.taskId,
               clientEventId: event.clientEventId, nativeEventId: validId(event.eventId) ? event.eventId : undefined,
@@ -1396,12 +1494,18 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
             if (g.livePlayback === id) g.livePlayback = null
           }
           if (response.liveResult && observingDelivery.has(response.liveResult.delivery)
-            && phase === 'completed' && response.voiced && response.renderedPcmMs > 0
+            && phase === 'completed' && response.resultVoiced
+            && response.renderedPcmMs > (response.resultPcmOffset || 0)
             && response.renderedPcmMs + 5 >= response.receivedPcmMs) {
             const entry = response.liveResult
-            entry.renderedCaption = ((entry.renderedCaption || '') + resultCaptionKey(response.text)).slice(-6000)
+            const caption = response.text.slice(response.resultCaptionOffset || 0)
+            entry.renderedCaption = ((entry.renderedCaption || '') + resultCaptionKey(caption)).slice(-6000)
+            entry.weatherCaptionMatched ||= response.outputClosed
+              && matchesCurrentWeatherCaption(entry.currentWeather, caption, clock.now())
+            entry.newsCaptionMatched ||= response.outputClosed && matchesNewsCaption(entry.currentNews, caption)
             entry.lastRenderedResponseId = id
-            entry.turn.resultCandidateRenderedPcmMs = (entry.turn.resultCandidateRenderedPcmMs || 0) + response.renderedPcmMs
+            entry.turn.resultCandidateRenderedPcmMs = (entry.turn.resultCandidateRenderedPcmMs || 0)
+              + response.renderedPcmMs - (response.resultPcmOffset || 0)
             entry.lastDeliveryProgressMono = performance.now()
             const missing = entry.clarification?.missingFields || []
             entry.clarificationMatched ||= (missing.includes('city')
@@ -1411,7 +1515,11 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
           }
           if (phase === 'interrupted') {
             response.invalidated = true
-            if (response.liveResult && observingDelivery.has(response.liveResult.delivery)) response.liveResult.renderedCaption = ''
+            if (response.liveResult && observingDelivery.has(response.liveResult.delivery)) {
+              response.liveResult.renderedCaption = ''
+              response.liveResult.weatherCaptionMatched = false
+              response.liveResult.newsCaptionMatched = false
+            }
             publishMessage(g, response.turn, response.message, { content: response.message.content,
               status: 'interrupted', responseId: id, reason: 'browser_stop_receipt' })
           }

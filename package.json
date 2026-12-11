@@ -21,6 +21,7 @@
   "dependencies": {
     "@ai-sdk/openai-compatible": "2.0.96",
     "ai": "6.0.339",
+    "htmlparser2": "12.0.0",
     "qwen-audio-agent": "file:.build/qwen",
     "ws": "8.23.0",
     "zod": "4.6.6"
