@@ -249,7 +249,7 @@ sudo docker compose --env-file .env --profile https exec -T https nginx -s reloa
 
 ## 后续版本升级
 
-沿用同一个项目目录、Compose 项目名、`voice-state` 数据卷、`.env` 和证书管理方式。将命令里的 `/opt/voicechat-service` 替换为原部署目录。先备份配置、记下当前 Git 版本和运行中的旧镜像，再快进到 GitHub `main`，比较模板后补齐现有 `.env`。
+沿用同一个项目目录、Compose 项目名、`voice-state` 数据卷、`.env` 和证书管理方式。将命令里的 `/opt/voicechat-service` 替换为原部署目录。先备份配置、记下当前 Git 版本和运行中的旧镜像，并核对已批准的发布分支和 SHA。以下命令假设工作树干净且发布分支为 `main`。Live 专项存在基于服务器工作树增量构建的历史镜像，部署前先核对已记录的未同步文件和运行镜像。若工作树有现场改动，单独备份和核对 Git 差异、与镜像的运行文件哈希，再在隔离 checkout 组装候选。保存原有配置及状态卷，待发布授权后切换。 [版本、历史差异与回滚索引](acceptance.md#最后一次记录的部署)
 
 ```sh
 cd /opt/voicechat-service
@@ -337,9 +337,9 @@ sudo docker compose --env-file .env up -d --no-build --wait
 sudo docker compose --env-file .env ps
 ```
 
-## 运维命令
+## 容器与证书运维
 
-从项目目录查看日志或重新执行一次续期检查。
+从项目目录查看日志或重新执行一次续期检查。应用日志、Monitor、权限和语音证据见 [运维](operations.md)。
 
 ```sh
 sudo docker compose --env-file .env logs --tail=100 acme https voice-agent
@@ -451,7 +451,7 @@ sudo docker compose --env-file .env exec -T voice-agent date '+%s %F %T %Z %z'
 
 Live 的字幕和结果交付参数均可省略，省略时使用上表默认值。升级前保存旧镜像标签和数据备份，在隔离入口验证 Live 麦克风、停止播报和真实工具。活动连接随 Gateway 重建重新建立，待播结果只存在原连接内。 [V2 Live 候选验证与回滚](#v2-live-候选验证与回滚)
 
-`a596d62` 的真实 Live 证据来自隔离 Gateway。现有线上门户的 Web 指纹已记录，目标后端镜像与 Sophon 构建仍待核实。升级验收按待验清单记录镜像摘要、实际语音与回滚结果。 [待验收与顺序](acceptance.md#待验收与顺序)
+`a596d62` 的真实 Live 证据来自隔离 Gateway。现有线上门户的 Web 指纹已记录，目标后端镜像与 Sophon 构建仍待核实。升级验收按待验清单记录镜像摘要、实际语音与回滚结果。 [待验收与顺序](archive/acceptance-through-2026-12-11.md#待验收与顺序)
 
 ### 增强模型与工具
 

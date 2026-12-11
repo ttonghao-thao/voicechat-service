@@ -24,6 +24,8 @@ openssl dgst -sha256 vendor/qwen-audio-agent-source.tar.gz
 
 同步更新 `scripts/upstream.mjs` 的提交和归档摘要、Dockerfile 的上游版本标签及本文的版本记录。检查归档文件与提交一致，再验证原部署命令的构建和容器启动。
 
+当前工作区的忽略目录 `.build/qwen` 是装配副本。其 `.voicechat-source` 记录的提交、补丁和归档摘要与仓库版本及文件一致。历史隔离 worktree `c4fbe5e` 单独保留在原验收目录。
+
 ## 装配补丁
 
 [补丁](../patches/qwen-host.patch)保留普通 Qwen 宿主的默认行为。Voicechat 使用以下注入点。
@@ -36,4 +38,17 @@ openssl dgst -sha256 vendor/qwen-audio-agent-source.tar.gz
 
 升级上游时核对 Provider、Gateway Access、TaskOperations 和 BackendPort 真实签名，检查补丁并运行验收记录中的测试。
 
-V2 专项继续使用上面固定的补丁。归档校验和补丁应用已通过。Chrome 验证了协商采样率、首帧缓冲、低振幅尾音、按响应 ID 清队列及稳定逻辑消息。公开 V2 Live 仍发送空闲零 PCM 且不提供稳定的语义响应 ID，保留本地分段、停止后的音频隔离、字幕偏移和回声过滤。删除其中任何一项需要目标 V2 的同源前后证据。 [本轮验收记录](acceptance.md#2026-12-10-sophon-v2-live-委派专项)
+V2 专项继续使用上面固定的补丁。归档校验和补丁应用已通过。Chrome 验证了协商采样率、首帧缓冲、低振幅尾音、按响应 ID 清队列及稳定逻辑消息。公开 V2 Live 仍发送空闲零 PCM 且不提供稳定的语义响应 ID，保留本地分段、停止后的音频隔离、字幕偏移和回声过滤。删除其中任何一项需要目标 V2 的同源前后证据。 [本轮验收记录](archive/acceptance-through-2026-12-11.md#2026-12-10-sophon-v2-live-委派专项)
+
+## Sophon 独立版本与候选补丁
+
+| 对象 | 版本、依据及状态 |
+| --- | --- |
+| Live 生产接入配置 | 2026-12-10 只读记录为 WSS Live Client Delegation、16 kHz、模型标签 `Sophon-Realtime-v2-29B-4bit`。标签和握手不能识别实际权重、进程源码、Adapter 或引擎版本。详见 [生产版本](acceptance.md#最后一次记录的部署)。 |
+| V2 公开源码快照 | `fcb44b637ba4b5be839af89ba353efdbf3759879`。Live 入口 `live/sophon_live_v2/gateway.py` SHA-256 为 `db4814398486ed1c0e2b3d83124da97846ccbad024d6b4869f2b87e1e6471a23`；推理入口 `gateway.py` 为 `c9477ab231f7ce745d1006bed637d2dc1627e922ebc8f50355ea2091a5031247`。 |
+| 历史 Sophon v1.6.3 | 源码参考 `f0fe89c52f7112e4b7779c75d9713c31ab82b354`。12 月 7–8 日的独立服务证据按当时批次保留。 [历史协议与缺陷记录](archive/sophon-live-delivery-remediation.md) |
+| Sophon 候选 | [sophon-v2-live-result.patch](../patches/sophon-v2-live-result.patch) 已在 `db05a1c` 入库。包含内部自然过渡语、空进度计时保护和合并窗重复块去重。固定公开源码应用、编译和受控验证已有记录，真实 Sophon 验收 **BLOCKED**。VoiceChat 的构建只应用 Qwen 补丁。 |
+
+应用 Sophon 补丁前需经授权核对实际两个文件指纹、启动进程、实际 Adapter/引擎、配置及权重，再在隔离实例验证。补丁版 `SOPHON_LIVE_IDLE_UPDATE=0` 关闭空进度，未补丁版本会将 `0` 当作立即触发。该值属于 Sophon 服务侧。T02、T03 分别验收，保留原公开 Live 事件格式及一次终态语义。 [历史时序与补丁证据](archive/sophon-live-delivery-remediation.md#人物新闻的-ack-后漏播与过渡语)
+
+历史 12 月 10 日实际运行的服务器工作树包含未同步的 `integration/voice-session.mjs`、`integration/tools/tavily.mjs`。其后在服务器基线上增量发布并留有范围外文件哈希、独立备份与回滚标签。当前服务器差异、备份可用性和运行修订待目标运维只读核实，操作入口见 [升级](deployment.md#后续版本升级)。

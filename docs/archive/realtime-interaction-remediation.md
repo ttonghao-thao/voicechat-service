@@ -1,6 +1,8 @@
 # 实时语音交互专项整改
 
-2026-12-05。首轮实施提交 `d1e1970`，首轮证据提交 `d9a80ef`，定向复验后的修复提交 `a596d62`。沿用现有 Gateway、Provider、BackendPort、ToolLoopAgent、TaskManager 与 Web 播放器。 [总体方案](../sophon_qwen_audio_agent_codex_design.md)
+> 历史快照（代码基线 `db05a1c`）。现行规则和状态从 [文档入口](../../README.md) 查阅。
+
+2026-12-05。首轮实施提交 `d1e1970`，首轮证据提交 `d9a80ef`，定向复验后的修复提交 `a596d62`。沿用现有 Gateway、Provider、BackendPort、ToolLoopAgent、TaskManager 与 Web 播放器。 [总体方案](v1-design.md)
 
 ## 真实验收汇总
 
@@ -13,7 +15,7 @@
 | 停播与切题 | 按钮三次均清理旧 ID，确认后零帧，新问独立成轮。切题两次听到 12 | 按钮完整通过 1/3，两次新 ID 重说旧主题。切题 2/3，另一次缺旧播报。短确认仍缺对照证据 |
 | 业务工具 | 现有线上权限探测通过，两条 Tavily 任务完成 | 线上三条工具语音均未完成可核对播报。隔离缺工具配置，增强分析仍有漏委派 |
 
-逐项结果、错版录音更正及各批次分母已入库。完整修复矩阵、最终确认、定向补测及现有线上分别取证。 [逐项复验报告](live-retest-2026-12-05.md) · [待验收与顺序](acceptance.md#待验收与顺序)
+逐项结果、错版录音更正及各批次分母已入库。完整修复矩阵、最终确认、定向补测及现有线上分别取证。 [逐项复验报告](live-retest-2026-12-05.md) · [待验收与顺序](acceptance-through-2026-12-11.md#待验收与顺序)
 
 ## 首轮实施顺序
 
@@ -37,7 +39,7 @@ JavaScript 锁定 `ai@6.0.339`、`@ai-sdk/openai-compatible@2.0.96`、`ws@8.21.3
 | 问题 | 基线复现及文件级根因 |
 | --- | --- |
 | 时间与工具日期 | 受控基线中 `get_current_datetime` 返回 `TOOL_UNKNOWN`，无会话时区的「伦敦明天」在地理解析前返回 `WEATHER_TIMEZONE_REQUIRED`。`voice-session.mjs` 在委派构造时拼接日期，`weather.mjs` 从执行时刻和会话时区计算预报日，`tavily.mjs` 对部分自然周期使用固定天数，小时窗会接受仅有日期的结果。 |
-| 气泡 | 两段间隔 200ms 的「我想问一下」「上海明天天气。」触发两个 final 和两个 turn ID。`voice-session.mjs` 按 120ms 的 ASR 片段间隔建轮并在 350ms 收口，Web 以物理 response ID 持有助手消息，再在渲染时做临时合并。历史线上短问候出现 5/5 拆分，详见 [12 月 4 日基线](../voice-evaluation/baselines/2026-12-04-live.md)。 |
+| 气泡 | 两段间隔 200ms 的「我想问一下」「上海明天天气。」触发两个 final 和两个 turn ID。`voice-session.mjs` 按 120ms 的 ASR 片段间隔建轮并在 350ms 收口，Web 以物理 response ID 持有助手消息，再在渲染时做临时合并。历史线上短问候出现 5/5 拆分，详见 [12 月 4 日基线](live-baseline-2026-12-04.md)。 |
 | 打断与迟到结果 | 模拟浏览器播放清理后下一帧旧 PCM 仍从 Live Provider 输出。Gateway 的 `cancel({ reason: 'user_interruption' })` 给全双工协议传 `stop: false`，旧段仍接收 PCM。另一次受控复现中，新输入已连续上行时旧任务完成并立即发送 commentary；历史在完成时直接写入完整答复。 |
 
 基线 `npm test` 28/28，`npm run test:browser` 4/4。固定 Sophon Gateway 在内部识别 barge-in 时清空 PCM 并截短尚未释放的文字，WebSocket 不发送中断标识。输入转写按时间范围提供文字增量；委派的 `offset_ms` 可能在等待 ASR 后取值，缺少输入 ID。连续输出 PCM 无响应 ID，包含空闲零帧。commentary ACK 在引擎回传前产生，只证明收到命令。[固定 Sophon Live Gateway](https://github.com/adventists-ai/sophon-realtime/blob/dda9d97a963e4efb407a6843c75f042c603578a3/live/sophon_live/gateway.py)
@@ -73,13 +75,13 @@ JavaScript 锁定 `ai@6.0.339`、`@ai-sdk/openai-compatible@2.0.96`、`ws@8.21.3
 | `playback.received`、`queued`、`started`、`ended`、`cancelled` | Gateway 与浏览器之间的内部播放阶段。浏览器以同一单调时钟测量确认后清理耗时。运行中的 source 进度仅代表 Web Audio 时间线。 |
 | `session.close` / `session.closed` | 关闭旧连接及后台执行，重连产生新的运行代次。Sophon 的模型端详细音文截断与无损续播能力仍待验证。 |
 
-原始线路夹具记录了一次伦敦时间和插话尝试。会话 `24 kHz`，第一批输入在探针 `2964 ms` 到达，原生转写范围 `2420–4800 ms`。第二批在 `5610 ms` 到达，原生范围 `2400–4976 ms`。`8126 ms` 发送算术追问，随后输出提及 `16 点 46 分` 和伦敦。当时伦敦约为 `08:46`。该会话共有 209 个音频帧、41 帧非静音、22 个输入转写和 23 个输出转写，原生委派为 0。插话未取得可靠的旧语音播放前提。 [脱敏真实线路夹具](../test/fixtures/sophon-live-time-overlap.json)
+原始线路夹具记录了一次伦敦时间和插话尝试。会话 `24 kHz`，第一批输入在探针 `2964 ms` 到达，原生转写范围 `2420–4800 ms`。第二批在 `5610 ms` 到达，原生范围 `2400–4976 ms`。`8126 ms` 发送算术追问，随后输出提及 `16 点 46 分` 和伦敦。当时伦敦约为 `08:46`。该会话共有 209 个音频帧、41 帧非静音、22 个输入转写和 23 个输出转写，原生委派为 0。插话未取得可靠的旧语音播放前提。 [脱敏真实线路夹具](../../test/fixtures/sophon-live-time-overlap.json)
 
 在隔离 Gateway 的真实北京时间请求中，收到请求的 UTC 锚点是 `08:54:32.043Z`，真实 Sophon 在 `08:54:39.126Z` 委派，时钟随后采样 `08:54:39.136Z`，BackendPort 完成时钟任务并生成 `北京时间 16:54`。Gateway 在 `08:54:40.446Z` 发送，`08:54:40.474Z` 收到匹配 ACK，`08:54:41.455Z` 观察到候选有声输出。这一次可见字幕在关键时刻前截断。伦敦请求采样 `08:54:55.584Z`，工具返回伦敦 `08:54` 和星期六，候选字幕同样没有覆盖完整关键值。这两条只计原生委派、工具和回执成功。
 
 ## 部署与回滚
 
-生产按[部署指南](deployment.md#后续版本升级)先留存旧镜像和状态卷备份，再走隔离入口验证。`SOPHON_LIVE_CAPTION_MERGE_MS` 默认为 `800`，范围 `120–1500`。`SOPHON_LIVE_RESULT_TTL_MS` 默认为 `30000`，范围 `1000–120000`。两项都可省略，单位为毫秒。Compose 使用现有 `.env` 和持久化卷。容器上线前在宿主核验 NTP/chrony，再核对容器 UTC。旧镜像按原标签及数据卷回滚，浏览器重新建链。
+生产按[部署指南](../deployment.md#后续版本升级)先留存旧镜像和状态卷备份，再走隔离入口验证。`SOPHON_LIVE_CAPTION_MERGE_MS` 默认为 `800`，范围 `120–1500`。`SOPHON_LIVE_RESULT_TTL_MS` 默认为 `30000`，范围 `1000–120000`。两项都可省略，单位为毫秒。Compose 使用现有 `.env` 和持久化卷。容器上线前在宿主核验 NTP/chrony，再核对容器 UTC。旧镜像按原标签及数据卷回滚，浏览器重新建链。
 
 生产放量需要完整播报正确性、可靠消息归属和真实浏览器打断证据。建议先用隔离账号与独占 Sophon 容量验证 ASR 开关、完整时段和现场声学条件，完成至少 60 条带人工逻辑轮标注的语音样本。P95 从同一浏览器采样，硬件缓冲尾音用真实设备单独测量。跨进程只比较 UTC 事件时间或同源单调耗时。
 

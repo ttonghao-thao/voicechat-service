@@ -1,5 +1,7 @@
 # VoiceChat Live 复验与修复结果
 
+> 历史快照（代码基线 `db05a1c`）。现行规则和状态从 [文档入口](../../README.md) 查阅。
+
 2026-12-05，Asia/Shanghai。生产验收未通过。基线为 `d9a80ef`，复验后的修复提交为 `a596d62`，最终候选差异的 SHA-256 前缀为 `e054ac4fa1e6`。Chrome 为 `158.0.8127.108`。隔离环境使用 `gpt-live-1` 请求标签和 24 kHz PCM，观测到了 ASR 事件。线上 Gateway 镜像和 Sophon 构建未核实。线上与隔离 Web 的 JS 和 CSS SHA-256 一致。
 
 ## 逐项实测
@@ -61,4 +63,4 @@ VOICE_EVAL_WHISPER_MODEL=/absolute/models/ggml-small.bin node voice-evaluation/t
 node voice-evaluation/report.mjs "$OUT"
 ```
 
-[专项整改与历史证据](realtime-interaction-remediation.md) · [待验收与顺序](acceptance.md#待验收与顺序)
+[专项整改与历史证据](realtime-interaction-remediation.md) · [待验收与顺序](acceptance-through-2026-12-11.md#待验收与顺序)

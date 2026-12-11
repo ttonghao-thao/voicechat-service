@@ -1,8 +1,10 @@
 # Sophon 全双工语音 Agent 总体方案
 
+> 历史快照（代码基线 `db05a1c`）。现行规则和状态从 [文档入口](../../README.md) 查阅。
+
 ## 当前架构与实施状态
 
-当前专项面向 Sophon-Realtime V2 29B-4bit，使用 GPT-Live Client Delegation。应用继续装配固定版 qwen-audio-agent 和同进程 Vercel AI SDK。Sophon 独立负责全双工音频理解、接话、自主回答、委派与语音生成。后台保留现有 TaskManager、BackendPort、业务工具及 SQLite。Live 部署的增强模型配置可以为空，完整业务验收须启用增强模型。历史模式偏好在 Live 部署仅影响已保存记录，新会话仍使用 Live。 [生产验证规范](docs/production-validation-plan.md) · [部署方式](docs/deployment.md)
+当前专项面向 Sophon-Realtime V2 29B-4bit，使用 GPT-Live Client Delegation。应用继续装配固定版 qwen-audio-agent 和同进程 Vercel AI SDK。Sophon 独立负责全双工音频理解、接话、自主回答、委派与语音生成。后台保留现有 TaskManager、BackendPort、业务工具及 SQLite。Live 部署的增强模型配置可以为空，完整业务验收须启用增强模型。历史模式偏好在 Live 部署仅影响已保存记录，新会话仍使用 Live。 [生产验证规范](live-v2-and-native-agent-proposal.md) · [部署方式](../deployment.md)
 
 | 路径 | 当前设计 |
 | --- | --- |
@@ -194,7 +196,7 @@ Web 对话页待命时连接 Gateway。点击「开启麦克风」后，通过 `
 
 Live 输入转写的会话偏移与客户端已确认的播放区间重合时，Gateway 在转写收束后核对上一段助手播报。只移除具备连续字面匹配、可容许少量漏字且落在分句边界的前缀，保留后续用户文字。显示和委派参考转写共用该结果。运维事件 `voice.input.playback_echo` 记录关联的播放 ID 和字符数。
 
-每个会话最多执行一项后台查询。明确取消、改查和关闭会话通过现有 TaskOperations、BackendPort 和 AbortSignal 处理。播放停止或普通插话保留后台执行。结果具有独立交付状态，停播或后续实质性输入可使交付暂缓。Gateway 在麦克风与播放窗口空闲时，重新核验账号、连接代次、委派、Task 状态、结果期限与幂等键，再同步发送 commentary。明确续问可交付仍有效的保留结果。Live 当前只能记录 commentary 回执和候选播报，模型上下文截断、无损续播及最终语音归属尚无稳定线路信号。详见[专项整改报告](docs/realtime-interaction-remediation.md)。
+每个会话最多执行一项后台查询。明确取消、改查和关闭会话通过现有 TaskOperations、BackendPort 和 AbortSignal 处理。播放停止或普通插话保留后台执行。结果具有独立交付状态，停播或后续实质性输入可使交付暂缓。Gateway 在麦克风与播放窗口空闲时，重新核验账号、连接代次、委派、Task 状态、结果期限与幂等键，再同步发送 commentary。明确续问可交付仍有效的保留结果。Live 当前只能记录 commentary 回执和候选播报，模型上下文截断、无损续播及最终语音归属尚无稳定线路信号。详见[专项整改报告](realtime-interaction-remediation.md)。
 
 ### 5. 后台增强 Agent：Vercel AI SDK
 
@@ -461,7 +463,7 @@ session.disconnected / error
 
 #### 9.3 部署入口
 
-`compose.yaml` 装配 Gateway、HTTPS 入口和 ACME 验证入口，应用默认监听容器 `1801`，数据由 `voice-state` 卷保存。健康检查覆盖本地 Gateway，真实 Sophon 和业务依赖使用独立探针。配置填写、启动命令、宿主同步检查、备份与回滚统一维护在部署指南。 [Compose](compose.yaml) · [部署指南](docs/deployment.md) · [环境变量模板](.env.example)
+`compose.yaml` 装配 Gateway、HTTPS 入口和 ACME 验证入口，应用默认监听容器 `1801`，数据由 `voice-state` 卷保存。健康检查覆盖本地 Gateway，真实 Sophon 和业务依赖使用独立探针。配置填写、启动命令、宿主同步检查、备份与回滚统一维护在部署指南。 [Compose](../../compose.yaml) · [部署指南](../deployment.md) · [环境变量模板](../../.env.example)
 
 ### 10. 测试策略与验收标准
 

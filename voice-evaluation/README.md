@@ -1,6 +1,6 @@
 # VoiceChat 独立线上验收
 
-本轮 V2 专项使用 `VOICE_EVAL_REQUIRE_LIVE=1`。评估器在输入任何语音前检查授权和当前模式。使用同一输出目录续跑时会保留已完成的用例，之前中断且未写入终态的用例保存到新目录。对环境阻塞的用例重测时使用独立批次。
+Live Client Delegation 专项使用 `VOICE_EVAL_REQUIRE_LIVE=1`。评估器在输入任何语音前检查授权和当前模式。使用同一输出目录续跑时会保留已完成的用例，之前中断且未写入终态的用例保存到新目录。对环境阻塞的用例重测时使用独立批次。
 
 以 Playwright 打开真实 Gateway 门户。会话凭据只用于浏览器认证。用例串行执行，每个用例使用独立浏览器上下文。脚本使用当前账号的语音模式及工具权限。报告中的语音内容以浏览器播放录音、独立 ASR 和页面证据共同判断。
 
@@ -12,7 +12,7 @@
 | 真实语音闭环 | 合成中文与稳态噪声样本、真实 WSS、送入浏览器采集链路、录制浏览器输出、保存接收音轨和页面截图。 |
 | 规则与独立评审 | 记录语音活性和时序。Whisper.cpp 形成独立转录。人工或 Codex 依据用例预期复核结果，写入 `judgments.json`。 |
 | 探索与回归 | 本机 Ollama 根据实际播放的独立转录生成同会话后续追问，最多三轮。复测用例与同环境版本对比使用相同输入素材和 ID。 |
-| 扩展验收 | 真机声学、多浏览器、Realtime、双账号、多噪声级别、现场服务端观测、隔离故障和压力供应各自所需证据。首轮以实际可测维度出报告。 |
+| 扩展验收 | 真机声学、多浏览器、双账号、多噪声级别、现场服务端观测、隔离故障和容量分别记录。Realtime 由独立任务验收。 |
 
 ## 本机运行
 
@@ -82,7 +82,7 @@ docker compose -f voice-evaluation/compose.yaml run --rm --build evaluation /res
 | T6 | 页面真实 Web Audio 播放调度后，在 destination 入口旁路采样，保留静音、间隙和停止。首音频以采样块估计，块长随浏览器采样率变化。外放、操作系统输出和声学链路需设备验收。 |
 | T7 | DOM 消息、事件、浏览器错误、移动布局与截图。 |
 
-用例和报告保存在被 Git 忽略的 `state/`。报告记录工具状态及实质播放，时延首包使用客户端时钟，首音频分布保留提前、缺失和样本数。附件中的 380 条建议规模、真实设备测试、隔离网络故障、压测和安全测试需要各自的数据与环境。
+用例和报告保存在被 Git 忽略的 `state/`。报告记录工具状态及实质播放，时延首包使用客户端时钟，首音频分布保留提前、缺失和样本数。样本量、真实设备、隔离故障和容量遵循 [现行验收规范](../docs/production-validation-plan.md)。
 
 ## 授权会话联合诊断
 
@@ -104,4 +104,4 @@ VOICE_EVAL_BROWSER=webkit node voice-evaluation/run.mjs state/voice-evaluation/w
 
 同源复验时，把原 `case.json` 与 `input-*.wav` 一并放入输入场景目录，运行器会核对场景 ID 和问题版本。每条测试输入还会记录 WAV 的 SHA-256。只有 WAV 的输入保留 `wav_only` 标记，场景版本需要另行核对。
 
-有权读取 Sophon 服务端日志时，将同用例的脱敏事件写入 `sophon.jsonl`。每行携带 `nativeSessionId`、`delegationId`、`callId`、`stage`、`type` 和 `at`。`thinker` 的 `done` 事件记录完整 `text` 与 `finishReason`。报告只关联原生会话 ID 和委派 ID 均匹配的记录。通过 `judgments.json` 记录独立复核的 `completeness`、`facts`、`faultModule` 以及按 `turnId` 索引的 `chainComparisons`，再运行 `report.mjs` 更新。 [Sophon 日志点位](../docs/sophon-live-delivery-remediation.md)
+有权读取 Sophon 服务端日志时，将同用例的脱敏事件写入 `sophon.jsonl`。每行携带 `nativeSessionId`、`delegationId`、`callId`、`stage`、`type` 和 `at`。`thinker` 的 `done` 事件记录完整 `text` 与 `finishReason`。报告只关联原生会话 ID 和委派 ID 均匹配的记录。通过 `judgments.json` 记录独立复核的 `completeness`、`facts`、`faultModule` 以及按 `turnId` 索引的 `chainComparisons`，再运行 `report.mjs` 更新。 [Sophon 日志点位](../docs/archive/sophon-live-delivery-remediation.md)

@@ -1,5 +1,7 @@
 # 2026-12-04 线上 Live 基线
 
+> 历史快照（代码基线 `db05a1c`）。现行规则和状态从 [文档入口](../../README.md) 查阅。
+
 2026-12-04 14:21–14:36 Asia/Shanghai。使用已部署门户、真实 Live 模型与单 Chrome 158 浏览器串行执行。页面显示 Sophon-Realtime-32B-Flash-4bit。线上 iframe JS、CSS 和外层门户 JS、CSS 的 SHA-256 均与本地 `d85ba60` 构建一致。部署后端镜像版本未取得。运行报告在 `state/voice-evaluation/2026-12-04-live/report.html` 和 `report.json`，其中包含录音、独立 ASR、网关事件、任务详情和布局截图。
 
 | 项目 | 实测 |
