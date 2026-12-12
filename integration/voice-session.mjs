@@ -524,6 +524,8 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       record(entry.turn, 'sophon.result.sent', { delegationId: entry.id, taskId: entry.taskId, clientEventId: eventId,
         resultId: entry.resultId, businessStatus: entry.turn.businessStatus,
         commentaryChars: content.length,
+        sinceDelegationMs: entry.turn.delegatedMono === undefined ? undefined : Math.round(entry.turn.sentMono - entry.turn.delegatedMono),
+        sinceTaskFinishedMs: entry.finishedMono === undefined ? undefined : Math.round(entry.turn.sentMono - entry.finishedMono),
         sinceInputEndedMs: entry.turn.endedMono === undefined ? undefined : Math.round(entry.turn.sentMono - entry.turn.endedMono) })
       const observationMs = Math.min(turnIdleMs, config.live.deliveryTtlMs)
       const observeDelivery = () => {
@@ -1028,8 +1030,10 @@ export function voiceSessionFactory({ config, monitor, executionContexts, logger
       if (task.status === 'completed' && businessFailure.has(turn.businessStatus)) turn.status = 'error'
       if (task.status === 'failed') turn.answer ??= task.error
       turn.finishedAt = Date.now()
+      entry.finishedMono = performance.now()
       if (task.status === 'failed' || entry.searchStopped) g.closedSearch = entry
-      record(turn, `backend.task.${task.status}`, { taskId: task.id, errorCode: turn.errorCode })
+      record(turn, `backend.task.${task.status}`, { taskId: task.id, errorCode: turn.errorCode,
+        sinceDelegationMs: turn.delegatedMono === undefined ? undefined : Math.round(entry.finishedMono - turn.delegatedMono) })
       if (task.status === 'cancelled') forbidResult(g, entry, 'cancelled')
       if (task.status === 'completed' && entry.delivery !== 'forbidden') {
         if (entry.confirmedWeather) g.confirmedWeather = { ...entry.confirmedWeather,

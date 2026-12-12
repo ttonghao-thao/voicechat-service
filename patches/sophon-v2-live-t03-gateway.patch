@@ -1,0 +1,278 @@
+diff --git a/live/sophon_live/gateway.py b/live/sophon_live/gateway.py
+--- a/live/sophon_live/gateway.py
++++ b/live/sophon_live/gateway.py
+@@ -25,7 +25,7 @@
+ from websockets.http11 import Response
+ from websockets.datastructures import Headers
+
+-from .adapters import VllmOmniAdapter, make_engine
++from .adapters import V2Adapter, VllmOmniAdapter, make_engine
+ from .realtime import RealtimeSession
+
+ log = logging.getLogger("sophon_live")
+@@ -149,7 +149,7 @@
+         self.instructions = ""
+         self.started = False
+         self.closed = False
+-        self.engine: VllmOmniAdapter | None = None
++        self.engine: V2Adapter | VllmOmniAdapter | None = None
+         self.timeline_ms = 0
+         self.play: deque = deque()                     # (np.int16 samples at client rate, rid)
+         self.play_buf = np.zeros(0, np.int16)
+@@ -251,6 +251,9 @@
+         elif t in ("session.commentary.append", "session.thinking.append"):
+             did = ev.get("delegation_id"); content = str(ev.get("content") or "")
+             kind = "commentary" if t == "session.commentary.append" else "thinking"
++            if isinstance(self.engine, V2Adapter):
++                await self._on_v2_update(did, kind, content, ev.get("event_id"))
++                return
+             if kind == "commentary":
+                 await self.send({"type": "session.commentary.appended", "start_ms": self.timeline_ms, "end_ms": self.timeline_ms, "client_event_id": ev.get("event_id")})
+             d = self.deleg.get(did) if did else None
+@@ -271,6 +274,69 @@
+         else:
+             await self.error("invalid_request_error", f"Unknown event type: {t!r}")
+
++    def _trace_v2_delegation(self, stage: str, did: str | None, d: dict | None, **fields) -> None:
++        now = time.monotonic()
++        log.info("%s", json.dumps({
++            "event": f"live.delegation.{stage}", "session_id": self.id,
++            "engine_session_id": self.engine.session_id, "delegation_id": did,
++            "call_id": d["call_id"] if d else None,
++            "wall_ms": round(time.time() * 1000), "mono_ms": round(now * 1000),
++            "since_delegation_ms": round((now - d["t0"]) * 1000) if d else None,
++            **fields,
++        }))
++
++    async def _on_v2_update(self, did, kind: str, content: str, event_id) -> None:
++        did = did if isinstance(did, str) and re.fullmatch(r"[\w.:-]{1,180}", did) else None
++        trace_id = event_id if isinstance(event_id, str) and re.fullmatch(r"[\w.:-]{1,180}", event_id) else None
++        d = self.deleg.get(did)
++        if kind == "commentary":
++            self._trace_v2_delegation("commentary_received", did, d, client_event_id=trace_id)
++            await self.send({"type": "session.commentary.appended", "start_ms": self.timeline_ms,
++                             "end_ms": self.timeline_ms, "client_event_id": event_id})
++            if not self.closed:
++                self._trace_v2_delegation("ack_sent", did, d, client_event_id=trace_id)
++        if self.closed or d is None or d.get("final_submitted"):
++            if self.closed:
++                reason = "session_closed"
++            else:
++                reason = "unknown_delegation" if d is None else "final_already_submitted"
++            self._trace_v2_delegation("update_ignored", did, d, client_event_id=trace_id, reason=reason)
++            return
++        key = (kind, content.strip())
++        seen = d.setdefault("queued_keys", set())
++        if not key[1]:
++            return
++        if key in seen or (trace_id and trace_id in d.get("commentary_ids", [])):
++            self._trace_v2_delegation("update_ignored", did, d, client_event_id=trace_id, reason="duplicate")
++            return
++        seen.add(key)
++        d["chunks"].append((kind, content))
++        if kind == "thinking":
++            return  # context for the result; a V2 call has one result slot
++        d.setdefault("commentary_ids", []).append(trace_id)
++        if d["timer"] is not None:
++            d["timer"].cancel()
++        loop = asyncio.get_running_loop()
++        timer = loop.call_later(DELEG_QUIET_S, lambda: asyncio.create_task(self._flush_v2(did, timer)))
++        d["timer"] = timer
++        self._trace_v2_delegation("result_buffered", did, d, client_event_id=trace_id)
++
++    async def _flush_v2(self, did: str, timer: asyncio.TimerHandle) -> None:
++        d = self.deleg.get(did)
++        if self.closed or d is None or d["timer"] is not timer or d.get("final_submitted"):
++            return
++        d["timer"] = None
++        d["final_submitted"] = True  # claim before the first await, including on send failure
++        chunks, d["chunks"] = d["chunks"], []
++        d.pop("queued_keys", None)
++        self._trace_v2_delegation("result_flush", did, d, client_event_ids=d["commentary_ids"])
++        if DELEG_MODE == "model":
++            sent = await self._post_update(did, chunks)
++        else:
++            sent = await self._post(did, chunks, progress=False)
++        self._trace_v2_delegation("result_sent" if sent else "result_send_failed", did, d,
++                                  client_event_ids=d["commentary_ids"])
++
+     async def _flush_deleg(self, did: str) -> None:
+         if DELEG_MODE == "model":
+             return await self._flush_model(did)
+@@ -290,7 +356,7 @@
+             return
+         await self._post_update(did, chunks)
+
+-    async def _post_update(self, did: str, chunks: list) -> None:
++    async def _post_update(self, did: str, chunks: list) -> bool:
+         d = self.deleg[did]
+         if d.get("idle_timer") is not None:
+             d["idle_timer"].cancel(); d["idle_timer"] = None
+@@ -303,11 +369,13 @@
+         out = UPDATE_FMT[self.lang].format(t=time.monotonic() - d["t0"], gap=gap_s, body=body, last=(self.last_said or "")[-80:])
+         d["posted_any"] = True
+         ok = await self.engine.tool_result(d["call_id"], out, speak=True)
+-        log.info("delegation %s -> update posted ok=%s (%d commentary chars, %d thinking chars)", did, ok, len(com), len(thk))
++        if not isinstance(self.engine, V2Adapter):
++            log.info("delegation %s -> update posted ok=%s (%d commentary chars, %d thinking chars)", did, ok, len(com), len(thk))
++        return ok
+
+     async def _idle_update(self, did: str) -> None:
+         d = self.deleg.get(did)
+-        if d is None or d.get("posted_any"):
++        if isinstance(self.engine, V2Adapter) or d is None or d.get("posted_any"):
+             return
+         await self._post_update(did, [])
+
+@@ -390,7 +458,7 @@
+         await self._post(did, d["held"], progress=True)
+         d["held"] = [x for x in d["held"] if x[0] == "thinking"]
+
+-    async def _post(self, did: str, chunks: list, progress: bool) -> None:
++    async def _post(self, did: str, chunks: list, progress: bool) -> bool:
+         d = self.deleg[did]
+         com = "".join(c for k, c in chunks if k == "commentary").strip()
+         thk = "\n".join(c for k, c in chunks if k == "thinking").strip()
+@@ -400,7 +468,9 @@
+         else:
+             out = "\n\n".join(x for x in (fmt_c.format(c=com) if com else "", fmt_t.format(c=thk) if thk else "") if x)
+         ok = await self.engine.tool_result(d["call_id"], out, speak=True)
+-        log.info("delegation %s -> %s posted ok=%s (%d commentary chars, %d thinking chars)", did, "progress" if progress else "result", ok, len(com), len(thk))
++        if not isinstance(self.engine, V2Adapter):
++            log.info("delegation %s -> %s posted ok=%s (%d commentary chars, %d thinking chars)", did, "progress" if progress else "result", ok, len(com), len(thk))
++        return ok
+
+     # ------------------------------------------------------------- input transcript
+     def _user(self, a: np.ndarray) -> None:
+@@ -516,14 +586,23 @@
+                 await asyncio.wait_for(asyncio.shield(task), 3)
+             except Exception:  # noqa: BLE001
+                 pass
++        if self.closed:
++            return
+         did = "item_" + uuid.uuid4().hex[:16]
+         what = (e.get("arguments") or {}).get("task")
+-        self.deleg[did] = {"call_id": e["call_id"], "chunks": [], "timer": None, "task": what, "t0": time.monotonic()}
+-        if DELEG_MODE == "model":
+-            self.deleg[did]["idle_timer"] = asyncio.get_running_loop().call_later(IDLE_UPDATE_S, lambda: asyncio.ensure_future(self._idle_update(did)))
++        call_id = e["call_id"]
++        if isinstance(self.engine, V2Adapter) and (not call_id or any(d["call_id"] == call_id for d in self.deleg.values())):
++            return
++        d = self.deleg[did] = {"call_id": call_id, "chunks": [], "timer": None, "task": what, "t0": time.monotonic()}
++        if isinstance(self.engine, V2Adapter):
++            self._trace_v2_delegation("created", did, d, response_id=e.get("rid"), quiet_s=DELEG_QUIET_S,
++                                      mode=DELEG_MODE, idle_update_s=0)
++        elif DELEG_MODE == "model":
++            d["idle_timer"] = asyncio.get_running_loop().call_later(IDLE_UPDATE_S, lambda: asyncio.ensure_future(self._idle_update(did)))
+         await self.send({"type": "session.delegation.created", "offset_ms": self.timeline_ms,
+                          "delegation": {"id": did, "type": "delegation", "target": "client", "task": what}})
+-        log.info("session %s delegation %s task=%r", self.id, did, what)
++        if not isinstance(self.engine, V2Adapter):
++            log.info("session %s delegation %s task=%r", self.id, did, what)
+
+     # ------------------------------------------------------------- output pump (continuous, real time)
+     async def _pump(self) -> None:
+@@ -591,6 +670,10 @@
+         if self.closed:
+             return
+         self.closed = True
++        if isinstance(self.engine, V2Adapter):
++            for d in self.deleg.values():
++                if d["timer"] is not None:
++                    d["timer"].cancel()
+         for t in self.tasks:
+             t.cancel()
+         try:
+diff --git a/live/sophon_live/adapters.py b/live/sophon_live/adapters.py
+--- a/live/sophon_live/adapters.py
++++ b/live/sophon_live/adapters.py
+@@ -16,6 +16,7 @@
+ import json
+ import logging
+ import os
++import time
+ import uuid
+
+ import aiohttp
+@@ -180,17 +181,26 @@
+     def __init__(self, url: str):
+         self.url = url
+         self.ws = None
++        self.session_id = None
+         self.q: asyncio.Queue = asyncio.Queue()
+         self.cfg: dict = {}
+         self._tasks: list = []
+         self._closed = False
+         self._ack: asyncio.Future | None = None
+
++    def _trace(self, stage: str, **fields) -> None:
++        log.info("%s", json.dumps({
++            "event": f"v2.adapter.{stage}", "engine_session_id": self.session_id,
++            "wall_ms": round(time.time() * 1000), "mono_ms": round(time.monotonic() * 1000),
++            **fields,
++        }))
++
+     async def start(self, *, instructions: str, voice: str, lang: str, tools: list, history: list) -> None:
+         self.ws = await websockets.connect(self.url, max_size=None, compression=None, open_timeout=15)
+         while True:
+             e = json.loads(await asyncio.wait_for(self.ws.recv(), 30))
+             if e.get("type") == "session.created":
++                self.session_id = (e.get("session") or {}).get("id")
+                 break
+             if e.get("type") == "error":
+                 raise RuntimeError(f"engine refused the session: {e.get('error')}")
+@@ -225,20 +235,24 @@
+         if self.ws is not None and not self._closed:
+             try:
+                 await self.ws.send(json.dumps({"type": "response.cancel"}))
++                self._trace("cancel_sent")
+             except Exception as e:  # noqa: BLE001
+                 log.warning("cancel failed: %s", e)
+
+     async def tool_result(self, call_id: str | None, output: str, speak: bool = True) -> bool:
+         if not call_id or self.ws is None or self._closed:
++            self._trace("tool_result_send_failed", call_id=call_id, reason="missing_call_or_closed")
+             return False
+         try:
+             await self.ws.send(json.dumps({"type": "tool_result", "call_id": call_id, "output": output if speak else self.SILENT + output}, ensure_ascii=False))
++            self._trace("tool_result_sent", call_id=call_id)
+             return True
+         except Exception as e:  # noqa: BLE001
+-            log.warning("tool_result failed: %s", e)
++            self._trace("tool_result_send_failed", call_id=call_id, error_type=type(e).__name__)
+             return False
+
+     async def _recv(self) -> None:
++        pcm_bytes = {}
+         try:
+             async for raw in self.ws:
+                 e = json.loads(raw); t = e.get("type", "")
+@@ -246,12 +260,19 @@
+                 if t == "response.output_audio.delta":
+                     b = base64.b64decode(e.get("delta") or "")
+                     if b:
++                        if rid not in pcm_bytes:
++                            self._trace("first_pcm_received", response_id=rid, bytes=len(b))
++                        pcm_bytes[rid] = pcm_bytes.get(rid, 0) + len(b)
+                         await self.q.put({"t": "audio", "pcm": np.frombuffer(b, "<i2").astype(np.float32) / 32768.0, "sr": int(e.get("sample_rate_hz") or 24000), "rid": rid})
+                 elif t in ("response.output_audio_transcript.delta", "response.output_text.delta", "response.text.delta"):
+                     if e.get("delta"):
+                         await self.q.put({"t": "text", "delta": e["delta"], "rid": rid})
+                 elif t == "response.done":
+-                    await self.q.put({"t": "done", "rid": rid, "status": (e.get("response") or {}).get("status", "completed")})
++                    status = (e.get("response") or {}).get("status", "completed")
++                    self._trace("response_done_received", response_id=rid, status=status, pcm_bytes=pcm_bytes.pop(rid, 0))
++                    await self.q.put({"t": "done", "rid": rid, "status": status})
++                elif t == "response.function_call_arguments.done":
++                    self._trace("transition_done", response_id=rid, call_id=e.get("call_id"))
+                 elif t == "audio.cancelled":
+                     await self.q.put({"t": "cancel"})
+                 elif t == "tool_call":
+@@ -270,6 +291,7 @@
+             pass
+         finally:
+             if not self._closed:
++                self._trace("engine_disconnected")
+                 await self.q.put({"t": "error", "message": "engine connection closed"})
+
+     async def close(self) -> None:

@@ -1,0 +1,155 @@
+diff --git a/gateway.py b/gateway.py
+--- a/gateway.py
++++ b/gateway.py
+@@ -265,6 +265,16 @@
+     if st.get("emit"):
+         try: await st["emit"](dict(type="thought.done", sid=st.get("sid")))
+         except Exception: pass
++def log_tool_delivery(stage, session_id, **fields):
++    row = dict(ev=f"tool_delivery.{stage}", session_id=session_id, wall_ms=round(time.time() * 1000),
++               mono_ms=round(time.monotonic() * 1000), **fields)
++    try:
++        LOG.write(json.dumps(row) + "\n")
++        LOG.flush()
++    except OSError:
++        pass
++
++
+ async def thinker_tools(s, hist, a64, st):
+     """Tool mode: think; if the thinker ends with a tool call, hand it out (st["on_call"]), wait for the result, think again (at most TOOL_ROUNDS).
+     st["text"] collects the thought, the calls and their results, so the speaker writes from the result. With st["return_calls"] (chat completions)
+@@ -309,11 +319,25 @@
+                 if dc.get(key) is not None: out = dc[key]   # the same call was already made for this turn: reuse its result
+                 else:
+                     if st.get("released") is not None: await st["released"].wait()   # never act on a turn that has not been taken
+-                    cid = "call_" + uuid.uuid4().hex[:12]; fut = asyncio.get_running_loop().create_future(); st["pending"][cid] = fut
+-                    st["calls"].append(dict(call_id=cid, **cl)); await st["on_call"](cid, cl)
+-                    try: out = await asyncio.wait_for(fut, TOOL_WAIT)
+-                    except asyncio.TimeoutError: out = "error: the tool did not answer in time"
+-                    finally: st["pending"].pop(cid, None)
++                    cid = "call_" + uuid.uuid4().hex[:12]
++                    fut = asyncio.get_running_loop().create_future()
++                    st["pending"][cid] = fut
++                    st["calls"].append(dict(call_id=cid, **cl))
++                    called_at = time.monotonic()
++                    try:
++                        await st["on_call"](cid, cl)
++                        try:
++                            out = await asyncio.wait_for(fut, TOOL_WAIT)
++                        except asyncio.TimeoutError:
++                            out = "error: the tool did not answer in time"
++                            log_tool_delivery("expired", st["session_id"], call_id=cid)
++                        else:
++                            st["consumed_calls"].append(cid)
++                            log_tool_delivery("consumed", st["session_id"], call_id=cid,
++                                              since_call_ms=round((time.monotonic() - called_at) * 1000),
++                                              output_chars=len(out))
++                    finally:
++                        st["pending"].pop(cid, None)
+                     dc[key] = str(out)
+                 tmsgs.append({"role": "tool", "content": str(out)})
+                 st["base"] += "%s\n[called %s(%s) -> %s]\n" % (reas.strip(), cl["name"], json.dumps(cl["arguments"], ensure_ascii=False), str(out)[:600]); reas = ""
+@@ -358,7 +382,8 @@
+         self.ws, self.s = ws, app["s"]; self.lang = "en"; self.sysp = None; self.hist = []; self.last_said = ""
+         self.noise = 0.003; self.voiced = 0; self.in_utt = False; self.utt = []; self.pre = []; self.speech_ms = 0.0; self.sil_ms = 0.0; self.next_check = 0; self.gen = 0
+         self.check_task = None; self.reply = None; self.rem = np.zeros(0, np.float32); self.t_sil = 0.0; self.nresp = 0; self.max_pf = 0.0
+-        self.manual = False; self.mbuf = []; self.pend = []; self.tools = []; self.pending = {}; self.carry = []   # tools: declared by the client; pending: call_id -> future of its result   # half duplex: audio since the last commit; committed / typed user parts not answered yet
++        self.manual = False; self.mbuf = []; self.pend = []; self.tools = []; self.carry = []   # half duplex: audio since the last commit; committed / typed user parts not answered yet
++        self.session_id = f"sess_{id(self)}"
+     async def send(self, **e):
+         try: await self.ws.send_str(json.dumps(e))
+         except Exception: pass
+@@ -445,7 +470,10 @@
+     async def run_reply(self, r):
+         s = self.s; a64 = r["a64"]; hist = list(self.hist); sysp = self.sysp or (SYS_ZH if self.lang == "zh" and SYS_ZH else SYS_EN)
+         _TS[0] += 1; st = dict(text="", ntok=0, closed=False, done=False, cut=False, sid="t%d" % _TS[0], emit=((lambda e: self.send(**e)) if (getattr(self, "tev", False) or os.environ.get("THOUGHT_EVENTS") == "1") else None),
+-                                tools=self.tools or None, sysp=self.sysp, pending=self.pending, calls=[], tool_msgs=[], base="", carry=self.carry, released=r["ev"]); tk = None; said = ""; info = dict(ev="reply"); tts = None; rid = None; sent = 0.0
++                                tools=self.tools or None, sysp=self.sysp, pending=r.setdefault("pending", {}),
++                                session_id=self.session_id, consumed_calls=[], calls=[], tool_msgs=[], base="",
++                                carry=self.carry, released=r["ev"]); tk = None; said = ""; info = dict(ev="reply"); tts = None; rid = None; sent = 0.0
++        pcm_bytes = 0
+         try:
+             lvl = 1
+             if getattr(self, "pre_st", None): st.update(self.pre_st); st["tools"] = None; self.pre_st = None; tk = None; lvl = 1; info.update(pre=1)
+@@ -456,7 +484,7 @@
+             info["level"] = lvl; buf_end = None; first = None; ncl = 0; seen = 0; started = False; fill = 0; held = False; nend = 0; pre = None; tdone = lambda: st["done"] or st["closed"]
+             box = dict(key=None, text="", pt=None, last=0.0, fed=0.0, keys=[], nseg=0)
+             async def start():
+-                nonlocal started, tts, rid, tk
++                nonlocal started, tts, rid, tk, pcm_bytes
+                 if started: return
+                 started = True
+                 await r["ev"].wait()
+@@ -465,17 +493,22 @@
+                 # the reply waits LONG_HOLD s before its first sound: if the user goes on, it is withdrawn silently and merged. Short questions are not delayed.
+                 if LONG_HOLD > 0 and isinstance(a64, str) and a64 and len(a64) * 3 / 4 / 32000 >= LONG_S: info["long_hold"] = LONG_HOLD; await asyncio.sleep(LONG_HOLD)
+                 self.nresp += 1; rid = f"resp_{id(self) % 100000}_{self.nresp}"; await self.send(type="response.created", response={"id": rid, "status": "in_progress"})
++                pcm_bytes = 0
++                if st["consumed_calls"] and not r.get("tw"):
++                    log_tool_delivery("response_created", self.session_id, call_ids=st["consumed_calls"],
++                                      response_id=rid)
+                 info["spec_to_rel"] = round(r["t_rel"] - r["t0"], 3); info["rel_to_here"] = round(time.monotonic() - r["t_rel"], 3); t_c = time.monotonic()
+                 tts = await s.ws_connect(TTS, max_msg_size=0); await tts.send_str(json.dumps({"type": "session.config", "voice": getattr(self, "bvoice", None) or VOICE, "response_format": "pcm", "split_granularity": "none", "stream_audio": True, "non_streaming_mode": False, "max_new_tokens": 4000}))
+                 info["t_ttsconn"] = round(time.monotonic() - t_c, 3)
+             async def pump():
+-                nonlocal first, buf_end, sent
++                nonlocal first, buf_end, sent, pcm_bytes
+                 while True:
+                     m = await asyncio.wait_for(tts.receive(), 40)
+                     if m.type == aiohttp.WSMsgType.BINARY:
+                         now = time.monotonic()
+                         if first is None: first = now; info["first_audio"] = round(first - r["t_rel"], 3); info["first_after_sil"] = round(first - r["t_rel"] + r["wait"], 3)
+                         d = len(m.data) / 48000; buf_end = max(now, buf_end or now) + d; sent += d; r["sent"] = sent; box["last"] = now
++                        pcm_bytes += len(m.data)
+                         await self.send(type="response.output_audio.delta", response_id=rid, delta=base64.b64encode(m.data).decode())
+                     elif m.type == aiohttp.WSMsgType.TEXT:
+                         if json.loads(m.data).get("type") in ("session.done", "error"): break
+@@ -548,6 +581,7 @@
+                     await self.send(type="response.function_call_arguments.done", response_id=rid, item_id=item["id"], output_index=0, call_id=cid, name=cl["name"], arguments=args)
+                     await self.send(type="response.output_item.done", response_id=rid, output_index=0, item=item)
+                     await self.send(type="tool_call", call_id=cid, name=cl["name"], arguments=cl["arguments"])
++                    log_tool_delivery("call_announced", self.session_id, call_id=cid, response_id=rid)
+                     if fl: await self.send(type="response.output_audio.done", response_id=rid)
+                     await self.send(type="response.done", response={"id": rid, "status": "completed", "output": [item]})
+                     if tts is not None: await tts.close()
+@@ -647,6 +681,9 @@
+             if rid: await self.send(type="response.done", response={"id": rid, "status": "failed"})
+         finally:
+             if tk is not None and not tk.done(): tk.cancel()
++            if st["consumed_calls"]:
++                log_tool_delivery("response_finished", self.session_id, call_ids=st["consumed_calls"],
++                                  response_id=rid, status=info.get("status"), pcm_bytes=pcm_bytes if rid else 0)
+             try:
+                 if box["pt"] is not None and not box["pt"].done(): box["pt"].cancel()
+                 for k_ in box["keys"]: mb_put(k_, "", True)   # interrupted: tell the talker the text is complete
+@@ -660,7 +697,7 @@
+             if self.reply is r: self.reply = None
+             info.update(wait=r.get("wait"), why=r.get("why_rel"), merged=bool(r.get("merged")), user_sec=round(len(base64.b64decode(a64)) / 32000, 1) if isinstance(a64, str) and a64 else 0, text_in=(a64.get("text") or "")[:200] if isinstance(a64, dict) else None, reply=said[:600], thought=st["text"][-400:], calls=st.get("calls") or None); LOG.write(json.dumps(info, ensure_ascii=False) + "\n"); LOG.flush()
+ async def realtime(req):
+-    ws = web.WebSocketResponse(max_msg_size=0); await ws.prepare(req); se = Sess(ws, req.app); await se.send(type="session.created", session={"id": f"sess_{id(se)}"})
++    ws = web.WebSocketResponse(max_msg_size=0); await ws.prepare(req); se = Sess(ws, req.app); await se.send(type="session.created", session={"id": se.session_id})
+     try:
+         async for m in ws:
+             if m.type != aiohttp.WSMsgType.TEXT: continue
+@@ -705,8 +742,19 @@
+             elif ty == "input_audio_buffer.clear":
+                 se.mbuf = []; se.in_utt = False; se.utt = []; se.voiced = 0; se.sil_ms = 0.0; await se.send(type="input_audio_buffer.cleared")
+             elif ty == "tool_result" or (ty == "conversation.item.create" and (e.get("item") or {}).get("type") == "function_call_output"):
+-                it = e if ty == "tool_result" else e["item"]; fut = se.pending.get(it.get("call_id"))
+-                if fut is not None and not fut.done(): fut.set_result(str(it.get("output", "")))
++                it = e if ty == "tool_result" else e["item"]
++                call_id = it.get("call_id")
++                # Lookup is against the active reply at receipt. stop_reply() detaches it before
++                # cancelling the tasks, so a result arriving during cleanup cannot be accepted.
++                pending = se.reply.get("pending", {}) if se.reply else {}
++                fut = pending.get(call_id) if isinstance(call_id, str) else None
++                accepted = fut is not None and not fut.done()
++                if accepted:
++                    fut.set_result(str(it.get("output", "")))
++                if ty == "tool_result":
++                    reason = None if accepted else "no_pending_call" if fut is None else "already_settled"
++                    log_tool_delivery("received", se.session_id, call_id=call_id if isinstance(call_id, str) else None,
++                                      accepted=accepted, reason=reason)
+                 if ty != "tool_result": await se.send(type="conversation.item.created", item={"id": it.get("id") or "item_" + uuid.uuid4().hex[:12], "type": "function_call_output", "call_id": it.get("call_id"), "output": str(it.get("output", ""))})
+             elif ty == "conversation.item.create":
+                 it = e.get("item") or {}; role = it.get("role") or "user"; parts = it.get("content") or []; iid = it.get("id") or "item_" + uuid.uuid4().hex[:12]
